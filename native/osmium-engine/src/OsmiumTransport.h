@@ -104,6 +104,23 @@ namespace osmium
         void GetPacketStats(uint64_t& outReceived, uint64_t& outLost) const;
         uint32_t GetRecentLossPercentX100() const { return m_RecentLossX100.load(std::memory_order_relaxed); }
 
+        struct DiagStats
+        {
+            uint64_t txErrCount = 0;
+            int32_t lastTxErr = 0;
+            uint64_t rxErrCount = 0;
+            int32_t lastRxErr = 0;
+            uint64_t decryptFailCount = 0;
+            int32_t lastDecryptFailStage = 0;
+            uint32_t lastDecryptNtStatus = 0;
+            uint64_t seqRejectCount = 0;
+            uint64_t relayQueueDropCount = 0;
+            uint64_t kcpTxSegs = 0;
+            uint64_t kcpRxSegs = 0;
+            uint64_t maxRecvSeq = 0;
+        };
+        DiagStats GetDiagStats() const;
+
     private:
         bool ResolveIPv4(const char* host, uint16_t port, sockaddr_in& outAddr);
         std::vector<CandidateEndpoint> ParseCandidatesJson(const char* jsonStr);
@@ -175,6 +192,18 @@ namespace osmium
         std::atomic<uint32_t> m_RecentLossX100{0};
         std::atomic<uint64_t> m_RecvPacketCount{0};
         std::atomic<uint64_t> m_LostPacketCount{0};
+        std::atomic<uint64_t> m_TxErrCount{0};
+        std::atomic<int32_t> m_LastTxErr{0};
+        std::atomic<uint64_t> m_RxErrCount{0};
+        std::atomic<int32_t> m_LastRxErr{0};
+        std::atomic<uint64_t> m_DecryptFailCount{0};
+        std::atomic<int32_t> m_LastDecryptFailStage{0};
+        std::atomic<uint32_t> m_LastDecryptNtStatus{0};
+        std::atomic<uint64_t> m_SeqRejectCount{0};
+        std::atomic<uint64_t> m_RelayQueueDropCount{0};
+        std::atomic<uint64_t> m_KcpTxSegCount{0};
+        std::atomic<uint64_t> m_KcpRxSegCount{0};
+        std::atomic<uint64_t> m_MaxRecvSeqAtomic{0};
 
         std::atomic<bool> m_RelayMode{false};
         std::mutex m_RelaySendMutex;

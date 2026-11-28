@@ -763,6 +763,9 @@ public sealed partial class RemoteSessionWindow : Window
             : _manualBitrateKbps;
         _requestedBitrateKbps = Math.Clamp(bitrate, 500, GetSessionBitrateLimitKbps());
 
+        App.Engine.Logging.Info(
+            $"Client SendUpdatedVideoParams: send={sendW}x{sendH} (native={nativeW}x{nativeH}), fps={_currentFps}, bitrate={_requestedBitrateKbps}kbps, hdr={(_hostStatus.HostHdrEnabled && _enableHdr ? 1 : 0)}, yuv444={(_enableYuv444 ? 1 : 0)}");
+
         NativeMethods.Osmium_ClientUpdateVideoParams(
             _clientHandle,
             sendW,

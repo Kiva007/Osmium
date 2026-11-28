@@ -43,6 +43,16 @@ public sealed class CloudRelayTransport : IDisposable
     private int _droppedVideoGroupId;
     private int _disposed;
 
+    private long _diagTxBytes;
+    private long _diagDropPFrames;
+    private long _diagEvictKeyframes;
+    private long _diagRxBatches;
+    private long _diagRxBytes;
+    private long _diagRxOverflows;
+    private long _diagPushFails;
+    private long _diagMaxSendMs;
+    private long _diagLastLogMs;
+
     private OsmiumRelaySendDelegate? _sendDelegate;
     private Task? _sendTask;
     private Task? _recvTask;
@@ -303,6 +313,16 @@ public sealed class CloudRelayTransport : IDisposable
                     if (!targetIsKeyframe)
                     {
                         Volatile.Write(ref _droppedVideoGroupId, targetGroup);
+                        Interlocked.Increment(ref _diagDropPFrames);
+                    }
+                    else
+                    {
+                        long ev = Interlocked.Increment(ref _diagEvictKeyframes);
+                        if (ev <= 5 || (ev % 20) == 0)
+                        {
+                            _log.Warn(
+                                $"CloudRelayTransport evicted queued keyframe group={targetGroup} for incoming group={dropGroupId} (evicts={ev}, queuedBytes={_queuedVideoBytes})");
+                        }
                     }
 
                     while (_videoQueue.Count > 0 && _videoQueue.Peek().GroupId == targetGroup)
@@ -488,8 +508,17 @@ public sealed class CloudRelayTransport : IDisposable
                         break;
                     }
 
+                    long sendT0 = Environment.TickCount64;
                     await _ws.SendAsync(new ArraySegment<byte>(batchBuf, 0, offset),
                         WebSocketMessageType.Binary, endOfMessage: true, ct);
+                    long sendElapsed = Environment.TickCount64 - sendT0;
+                    Interlocked.Add(ref _diagTxBytes, offset);
+                    if (sendElapsed > Volatile.Read(ref _diagMaxSendMs))
+                    {
+                        Volatile.Write(ref _diagMaxSendMs, sendElapsed);
+                    }
+
+                    MaybeLogRelayDiag(sendT0);
                 }
             }
         }
@@ -525,10 +554,16 @@ public sealed class CloudRelayTransport : IDisposable
                     if (result.MessageType == WebSocketMessageType.Binary && result.Count >= 10)
                     {
                         _peerReadyTcs.TrySetResult(true);
+                        Interlocked.Increment(ref _diagRxBatches);
+                        Interlocked.Add(ref _diagRxBytes, result.Count);
                         if (Volatile.Read(ref _disposed) == 0)
                         {
-                            NativeMethods.Osmium_PushTransportRelayBatch(_nativeTransport, recvBuf, result.Count);
+                            if (NativeMethods.Osmium_PushTransportRelayBatch(_nativeTransport, recvBuf, result.Count) == 0)
+                            {
+                                Interlocked.Increment(ref _diagPushFails);
+                            }
                         }
+                        MaybeLogRelayDiag(Environment.TickCount64);
                     }
                     else if (result.MessageType == WebSocketMessageType.Text && result.Count > 0)
                     {
@@ -569,7 +604,15 @@ public sealed class CloudRelayTransport : IDisposable
                     }
                 }
 
-                if (overflowed) continue;
+                if (overflowed)
+                {
+                    long ov = Interlocked.Increment(ref _diagRxOverflows);
+                    if (ov <= 5 || (ov % 20) == 0)
+                    {
+                        _log.Warn($"CloudRelayTransport incoming WS frame exceeded {MaxIncomingFrameBytes} bytes (overflows={ov})");
+                    }
+                    continue;
+                }
 
                 if (result.MessageType == WebSocketMessageType.Text)
                 {
@@ -585,11 +628,17 @@ public sealed class CloudRelayTransport : IDisposable
                 if (result.MessageType == WebSocketMessageType.Binary && frameMs.Length >= 10)
                 {
                     _peerReadyTcs.TrySetResult(true);
+                    Interlocked.Increment(ref _diagRxBatches);
+                    Interlocked.Add(ref _diagRxBytes, frameMs.Length);
                     if (Volatile.Read(ref _disposed) == 0)
                     {
-                        NativeMethods.Osmium_PushTransportRelayBatch(_nativeTransport, frameMs.GetBuffer(),
-                            (int)frameMs.Length);
+                        if (NativeMethods.Osmium_PushTransportRelayBatch(_nativeTransport, frameMs.GetBuffer(),
+                                (int)frameMs.Length) == 0)
+                        {
+                            Interlocked.Increment(ref _diagPushFails);
+                        }
                     }
+                    MaybeLogRelayDiag(Environment.TickCount64);
                 }
             }
         }
@@ -607,6 +656,25 @@ public sealed class CloudRelayTransport : IDisposable
         {
             _peerReadyTcs.TrySetResult(false);
         }
+    }
+
+    private void MaybeLogRelayDiag(long nowMs)
+    {
+        long prev = Volatile.Read(ref _diagLastLogMs);
+        if (prev != 0 && nowMs - prev < 2000) return;
+        if (Interlocked.CompareExchange(ref _diagLastLogMs, nowMs, prev) != prev) return;
+
+        long txBytes = Interlocked.Read(ref _diagTxBytes);
+        long rxBytes = Interlocked.Read(ref _diagRxBytes);
+        long rxBatches = Interlocked.Read(ref _diagRxBatches);
+        long dropP = Interlocked.Read(ref _diagDropPFrames);
+        long evictK = Interlocked.Read(ref _diagEvictKeyframes);
+        long ov = Interlocked.Read(ref _diagRxOverflows);
+        long pushFails = Interlocked.Read(ref _diagPushFails);
+        long maxSendMs = Interlocked.Exchange(ref _diagMaxSendMs, 0);
+        int qBytes = Volatile.Read(ref _queuedVideoBytes);
+        _log.Info(
+            $"CloudRelay diag ({EndpointLabel}): txBytes={txBytes}, rxBytes={rxBytes} (batches={rxBatches}), qVidB={qBytes}, maxSendMs={maxSendMs}, dropP={dropP}, evictKey={evictK}, rxOverflow={ov}, pushFail={pushFails}");
     }
 
     private void HandleControlText(string text)

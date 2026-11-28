@@ -70,6 +70,25 @@ namespace osmium
         int GetVideoWidth() const { return m_VideoWidth; }
         int GetVideoHeight() const { return m_VideoHeight; }
 
+        struct DiagStats
+        {
+            uint32_t needsKeyRejects = 0;
+            uint32_t sendPktErrors = 0;
+            uint32_t recvFrameErrors = 0;
+            uint32_t eagainNoOutputs = 0;
+            uint32_t flushes = 0;
+            uint32_t actualPresents = 0;
+            uint32_t presentHwFails = 0;
+            uint32_t presentSwFails = 0;
+            uint32_t swapPresentFails = 0;
+            int32_t lastSendErr = 0;
+            int32_t lastRecvErr = 0;
+            uint32_t lastPresentHr = 0;
+            uint32_t lastResizeHr = 0;
+            bool needsKeyframeNow = false;
+        };
+        DiagStats GetDiagStats() const;
+
     private:
         bool CreateD3DDevice();
         bool InitD3D11Hwnd(HWND hwnd);
@@ -171,6 +190,22 @@ namespace osmium
         bool m_IsHardware = false;
         std::string m_DecoderName = "Uninitialized";
         std::string m_CodecName = "H.264";
+
+        std::atomic<uint32_t> m_DiagNeedsKeyRejects{0};
+        std::atomic<uint32_t> m_DiagSendPktErrors{0};
+        std::atomic<uint32_t> m_DiagRecvFrameErrors{0};
+        std::atomic<uint32_t> m_DiagEagainNoOutputs{0};
+        std::atomic<uint32_t> m_DiagFlushes{0};
+        std::atomic<uint32_t> m_DiagActualPresents{0};
+        std::atomic<uint32_t> m_DiagPresentHwFails{0};
+        std::atomic<uint32_t> m_DiagPresentSwFails{0};
+        std::atomic<uint32_t> m_DiagSwapPresentFails{0};
+        std::atomic<int32_t> m_DiagLastSendErr{0};
+        std::atomic<int32_t> m_DiagLastRecvErr{0};
+        std::atomic<uint32_t> m_DiagLastPresentHr{0};
+        std::atomic<uint32_t> m_DiagLastResizeHr{0};
+        std::atomic<bool> m_DiagNeedsKeyframe{true};
+        uint64_t m_LastErrLogMs = 0;
 
         std::mutex m_RenderMutex;
     };

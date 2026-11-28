@@ -1213,7 +1213,19 @@ namespace osmium
             Sleep(0);
             sent = sendto(sock, ptr, iLen, 0, reinterpret_cast<const sockaddr*>(&target), addrLen);
         }
-        return sent == iLen;
+        if (sent != iLen)
+        {
+            const int err = (sent == SOCKET_ERROR) ? WSAGetLastError() : 0;
+            m_LastTxErr.store(err, std::memory_order_relaxed);
+            const uint64_t cnt = m_TxErrCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (cnt <= 5 || (cnt % 200) == 0)
+            {
+                OSM_LOG_WARN("OsmiumTransport RawSendTo failed (count=%llu, len=%d, sent=%d, wsa=%d)",
+                             cnt, iLen, sent, err);
+            }
+            return false;
+        }
+        return true;
     }
 
     bool OsmiumTransport::EncryptFrameWithEncKey(const uint8_t* plain, size_t plainLen, uint8_t* outWire,
@@ -1326,6 +1338,7 @@ namespace osmium
                 m_RecvWindowMask = (m_RecvWindowMask << adv) | 1ULL;
             }
             m_MaxRecvSeq = seq;
+            m_MaxRecvSeqAtomic.store(seq, std::memory_order_relaxed);
             if (newlyLost > 0) m_LostPacketCount.fetch_add(newlyLost, std::memory_order_relaxed);
         }
         else
@@ -1333,6 +1346,7 @@ namespace osmium
             uint64_t diff = m_MaxRecvSeq - seq;
             if (diff >= 4096)
             {
+                m_SeqRejectCount.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
             if (diff < 64)
@@ -1340,6 +1354,7 @@ namespace osmium
                 const uint64_t bit = 1ULL << diff;
                 if ((m_RecvWindowMask & bit) != 0)
                 {
+                    m_SeqRejectCount.fetch_add(1, std::memory_order_relaxed);
                     return false;
                 }
                 m_RecvWindowMask |= bit;
@@ -1430,6 +1445,8 @@ namespace osmium
             hdr->version != proto::kVersion ||
             hdr->msgType != static_cast<uint8_t>(proto::WireMsgType::EncryptedData))
         {
+            m_LastDecryptFailStage.store(1, std::memory_order_relaxed);
+            m_DecryptFailCount.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
 
@@ -1438,15 +1455,24 @@ namespace osmium
                                              : static_cast<uint8_t>(proto::PeerRole::Client);
         if (hdr->nonce[4] != expectedPeerRole)
         {
+            m_LastDecryptFailStage.store(2, std::memory_order_relaxed);
+            m_DecryptFailCount.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
 
         const uint64_t seq = (static_cast<uint64_t>(hdr->flags) << 32) | static_cast<uint64_t>(hdr->sequence);
-        if (seq == 0) return false;
+        if (seq == 0)
+        {
+            m_LastDecryptFailStage.store(3, std::memory_order_relaxed);
+            m_DecryptFailCount.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
         for (int i = 0; i < 6; ++i)
         {
             if (hdr->nonce[5 + i] != static_cast<uint8_t>((seq >> (i * 8)) & 0xFFU))
             {
+                m_LastDecryptFailStage.store(3, std::memory_order_relaxed);
+                m_DecryptFailCount.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
         }
@@ -1456,7 +1482,12 @@ namespace osmium
 
         {
             std::lock_guard<std::mutex> lock(m_RecvCryptoMutex);
-            if (!m_DecKey) return false;
+            if (!m_DecKey)
+            {
+                m_LastDecryptFailStage.store(4, std::memory_order_relaxed);
+                m_DecryptFailCount.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
 
             BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO authInfo;
             BCRYPT_INIT_AUTH_MODE_INFO(authInfo);
@@ -1480,11 +1511,27 @@ namespace osmium
                 &cbResult,
                 0);
 
-            if (!BCRYPT_SUCCESS(st)) return false;
+            if (!BCRYPT_SUCCESS(st))
+            {
+                m_LastDecryptFailStage.store(5, std::memory_order_relaxed);
+                m_LastDecryptNtStatus.store(static_cast<uint32_t>(st), std::memory_order_relaxed);
+                const uint64_t cnt = m_DecryptFailCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (cnt <= 5 || (cnt % 100) == 0)
+                {
+                    OSM_LOG_WARN("OsmiumTransport BCryptDecrypt failed (count=%llu, st=0x%08X, wireLen=%zu, seq=%llu)",
+                                 cnt, static_cast<uint32_t>(st), wireLen, seq);
+                }
+                return false;
+            }
             outPlain.resize(cbResult);
         }
 
-        return RecordReceivedSequence(seq);
+        if (!RecordReceivedSequence(seq))
+        {
+            m_LastDecryptFailStage.store(6, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
     }
 
     bool OsmiumTransport::EnableRelay(
@@ -1563,6 +1610,11 @@ namespace osmium
             std::lock_guard<std::mutex> ql(m_RelayRecvMutex);
             if (m_RelayRecvQueue.size() >= 1024)
             {
+                const uint64_t drops = m_RelayQueueDropCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (drops <= 5 || (drops % 100) == 0)
+                {
+                    OSM_LOG_WARN("OsmiumTransport relay recv queue overflow (drops=%llu)", drops);
+                }
                 auto dropped = std::move(m_RelayRecvQueue.front());
                 m_RelayRecvQueue.pop_front();
                 if (m_RelayFreePool.size() < 128 && dropped.capacity() <= 36864)
@@ -1741,6 +1793,7 @@ namespace osmium
         for (const auto& seg : segments)
         {
             if (seg.empty()) continue;
+            m_KcpTxSegCount.fetch_add(1, std::memory_order_relaxed);
             if (seg.size() <= 2048)
             {
                 memset(pktBuf, 0, sizeof(proto::AppPacketHeader));
@@ -1821,6 +1874,7 @@ namespace osmium
         {
             return false;
         }
+        m_KcpRxSegCount.fetch_add(1, std::memory_order_relaxed);
         if (!m_KcpActive.load(std::memory_order_acquire))
         {
             SetKcpEnabled(true);
@@ -2034,7 +2088,19 @@ namespace osmium
                 SwitchToThread();
                 sent = send(sendSock, ptr, iLen, 0);
             }
-            return sent == iLen;
+            if (sent != iLen)
+            {
+                const int err = (sent == SOCKET_ERROR) ? WSAGetLastError() : 0;
+                m_LastTxErr.store(err, std::memory_order_relaxed);
+                const uint64_t cnt = m_TxErrCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (cnt <= 5 || (cnt % 200) == 0)
+                {
+                    OSM_LOG_WARN("OsmiumTransport UDP send failed (count=%llu, len=%d, sent=%d, wsa=%d)",
+                                 cnt, iLen, sent, err);
+                }
+                return false;
+            }
+            return true;
         }
 
         return RawSendTo(sendSock, m_PeerDirectAddr, m_PeerDirectAddrLen, wireBuf, wireLen);
@@ -2147,6 +2213,13 @@ namespace osmium
                 int wsaErr = WSAGetLastError();
                 if (wsaErr != WSAEWOULDBLOCK)
                 {
+                    m_LastRxErr.store(wsaErr, std::memory_order_relaxed);
+                    const uint64_t cnt = m_RxErrCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (cnt <= 5 || (cnt % 200) == 0)
+                    {
+                        OSM_LOG_WARN("OsmiumTransport UDP recv error (count=%llu, wsa=%d, closed=%d)",
+                                     cnt, wsaErr, m_Closed.load() ? 1 : 0);
+                    }
                     return m_Closed.load() ? -1 : 0;
                 }
                 if (nonBlocking) return 0;
@@ -2270,5 +2343,23 @@ namespace osmium
     {
         outReceived = m_RecvPacketCount.load(std::memory_order_relaxed);
         outLost = m_LostPacketCount.load(std::memory_order_relaxed);
+    }
+
+    OsmiumTransport::DiagStats OsmiumTransport::GetDiagStats() const
+    {
+        DiagStats d{};
+        d.txErrCount = m_TxErrCount.load(std::memory_order_relaxed);
+        d.lastTxErr = m_LastTxErr.load(std::memory_order_relaxed);
+        d.rxErrCount = m_RxErrCount.load(std::memory_order_relaxed);
+        d.lastRxErr = m_LastRxErr.load(std::memory_order_relaxed);
+        d.decryptFailCount = m_DecryptFailCount.load(std::memory_order_relaxed);
+        d.lastDecryptFailStage = m_LastDecryptFailStage.load(std::memory_order_relaxed);
+        d.lastDecryptNtStatus = m_LastDecryptNtStatus.load(std::memory_order_relaxed);
+        d.seqRejectCount = m_SeqRejectCount.load(std::memory_order_relaxed);
+        d.relayQueueDropCount = m_RelayQueueDropCount.load(std::memory_order_relaxed);
+        d.kcpTxSegs = m_KcpTxSegCount.load(std::memory_order_relaxed);
+        d.kcpRxSegs = m_KcpRxSegCount.load(std::memory_order_relaxed);
+        d.maxRecvSeq = m_MaxRecvSeqAtomic.load(std::memory_order_relaxed);
+        return d;
     }
 }

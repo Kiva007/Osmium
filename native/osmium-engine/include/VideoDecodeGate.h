@@ -11,7 +11,7 @@ namespace osmium
 {
     inline constexpr std::uint64_t kVideoReorderGraceMs = 30;
     inline constexpr std::size_t kVideoMaxOrderedBacklog = 4;
-    inline constexpr std::size_t kVideoMaxQueuedFrames = 12;
+    inline constexpr std::size_t kVideoMaxQueuedFrames = 48;
 
     // The host emits no B-frames. Feed contiguous frame IDs to the decoder
     // and skip a missing reference only when an IDR can restart the stream.
@@ -65,6 +65,13 @@ namespace osmium
         {
             if (queue.empty()) return false;
 
+            if (waitingForKeyframe && m_HasFedFrame && queue.front().frameId == m_LastFedFrameId + 1)
+            {
+                // The delayed frame arrived before a replacement keyframe; the reference chain is intact again.
+                waitingForKeyframe = false;
+                m_GapSinceMs = 0;
+            }
+
             if (!waitingForKeyframe && queue.front().frameId != m_LastFedFrameId + 1)
             {
                 if (m_GapSinceMs == 0) m_GapSinceMs = nowMs;
@@ -97,6 +104,10 @@ namespace osmium
             waitingForKeyframe = false;
             return true;
         }
+
+        bool HasFedFrame() const { return m_HasFedFrame; }
+        std::uint32_t LastFedFrameId() const { return m_LastFedFrameId; }
+        std::uint64_t GapSinceMs() const { return m_GapSinceMs; }
 
     private:
         bool m_HasFedFrame = false;

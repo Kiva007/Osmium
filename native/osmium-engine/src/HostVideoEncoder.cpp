@@ -493,7 +493,7 @@ namespace osmium
     }
 
     bool HostVideoEncoder::TryOpenCandidate(const EncoderCandidate& cand, int fps, int bitrateKbps, bool wantHdr,
-                                            bool wantYuv444, ID3D11Device* captureDevice)
+                                            bool wantYuv444, ID3D11Device* captureDevice, bool compatMode)
     {
         const AVCodec* codec = avcodec_find_encoder_by_name(cand.ffmpegName);
         if (!codec) return false;
@@ -565,17 +565,23 @@ namespace osmium
         }
 
         std::string name(cand.ffmpegName);
-        if (name.find("nvenc") != std::string::npos)
+        const bool isNvenc = (name.find("nvenc") != std::string::npos);
+        if (isNvenc)
         {
-            av_opt_set(ctx->priv_data, "preset", fps > 120 ? "p2" : "p3", 0);
-            av_opt_set(ctx->priv_data, "tune", "ull", 0);
+            av_opt_set(ctx->priv_data, "preset", (compatMode || fps > 120) ? "p2" : "p3", 0);
+            av_opt_set(ctx->priv_data, "tune", compatMode ? "ll" : "ull", 0);
             av_opt_set(ctx->priv_data, "rc", "vbr", 0);
             av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
             av_opt_set(ctx->priv_data, "delay", "0", 0);
             av_opt_set(ctx->priv_data, "forced-idr", "1", 0);
             av_opt_set(ctx->priv_data, "b_ref_mode", "disabled", 0);
-            av_opt_set(ctx->priv_data, "spatial-aq", "1", 0);
-            av_opt_set(ctx->priv_data, "aq-strength", "8", 0);
+            // Older GTX GPUs (e.g. Maxwell GTX 9xx HEVC) reject spatial-aq at nvEncInitializeEncoder
+            // because FFmpeg does not capability-check spatial AQ; retry without it in compatMode.
+            if (!compatMode)
+            {
+                av_opt_set(ctx->priv_data, "spatial-aq", "1", 0);
+                av_opt_set(ctx->priv_data, "aq-strength", "8", 0);
+            }
             if (yuv444Used && name == "hevc_nvenc")
             {
                 av_opt_set(ctx->priv_data, "profile", "rext", 0);
@@ -592,6 +598,7 @@ namespace osmium
             av_opt_set(ctx->priv_data, "rc", "vbr_latency", 0);
             av_opt_set(ctx->priv_data, "vbaq", "1", 0);
             av_opt_set(ctx->priv_data, "header_insertion_mode", "idr", 0);
+            av_opt_set_int(ctx->priv_data, "forced_idr", 1, 0);
         }
         else if (name.find("qsv") != std::string::npos)
         {
@@ -617,9 +624,16 @@ namespace osmium
             av_opt_set_int(ctx->priv_data, "preset", 11, 0);
         }
 
-        if (captureDevice && supportsD3D11 && chosenFmt == AV_PIX_FMT_NV12 && !wantHdr && !wantYuv444 &&
+        const UINT captureVendorId = DetectD3d11VendorId(captureDevice);
+        const bool isD3dCapableEncoder =
             (name.find("amf") != std::string::npos || name.find("nvenc") != std::string::npos ||
-                name.find("qsv") != std::string::npos))
+                name.find("qsv") != std::string::npos);
+        const bool d3dVendorMatches = (captureVendorId == 0) ||
+            (name.find("nvenc") != std::string::npos && captureVendorId == 0x10DE) ||
+            (name.find("amf") != std::string::npos && captureVendorId == 0x1002) ||
+            (name.find("qsv") != std::string::npos && captureVendorId == 0x8086);
+        if (captureDevice && supportsD3D11 && chosenFmt == AV_PIX_FMT_NV12 && !wantHdr && !wantYuv444 &&
+            isD3dCapableEncoder && d3dVendorMatches)
         {
             ctx->hw_frames_ctx = CreateD3D11Nv12Frames(captureDevice, m_OutWidth, m_OutHeight);
             if (ctx->hw_frames_ctx) ctx->pix_fmt = AV_PIX_FMT_D3D11;
@@ -628,7 +642,14 @@ namespace osmium
         {
             const bool retryWithCpuFrames = captureDevice && ctx->pix_fmt == AV_PIX_FMT_D3D11;
             avcodec_free_context(&ctx);
-            if (retryWithCpuFrames) return TryOpenCandidate(cand, fps, bitrateKbps, wantHdr, wantYuv444, nullptr);
+            if (isNvenc && !compatMode)
+            {
+                if (TryOpenCandidate(cand, fps, bitrateKbps, wantHdr, wantYuv444, captureDevice, true)) return true;
+            }
+            if (retryWithCpuFrames && !compatMode)
+            {
+                return TryOpenCandidate(cand, fps, bitrateKbps, wantHdr, wantYuv444, nullptr, false);
+            }
             return false;
         }
 

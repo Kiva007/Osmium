@@ -852,6 +852,12 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             hr = m_SwapChain->ResizeBuffers(0, static_cast<UINT>(m_WindowWidth), static_cast<UINT>(m_WindowHeight),
                                             targetFmt, 0);
         }
+        m_DiagLastResizeHr.store(static_cast<uint32_t>(hr), std::memory_order_relaxed);
+        if (FAILED(hr))
+        {
+            OSM_LOG_WARN("ClientVideoDecoder ResizeBuffers(%dx%d) failed: hr=0x%08X",
+                         m_WindowWidth, m_WindowHeight, static_cast<uint32_t>(hr));
+        }
 
         bool prevHdr = m_SwapChainIsHdr;
         if (hdrModeChanged || FAILED(hr))
@@ -1028,6 +1034,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         m_VideoWidth = width;
         m_VideoHeight = height;
         m_NeedsKeyframe = false;
+        m_DiagNeedsKeyframe.store(false, std::memory_order_relaxed);
         m_ConsecutiveNoOutput = 0;
         m_DecoderName = std::string(decoder->name) + (m_IsHardware ? " (D3D11VA)" : " (Software)");
         OSM_LOG_INFO("ClientVideoDecoder opened: %s (%dx%d)", m_DecoderName.c_str(), width, height);
@@ -1059,6 +1066,14 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         // repeating "Could not find ref with POC" warnings; wait for the IDR.
         if (m_NeedsKeyframe && !isKeyFrame)
         {
+            m_DiagNeedsKeyframe.store(true, std::memory_order_relaxed);
+            const uint32_t rej = m_DiagNeedsKeyRejects.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t nowMs = NowMillis();
+            if (rej <= 3 || (nowMs - m_LastErrLogMs) >= 2000ULL)
+            {
+                m_LastErrLogMs = nowMs;
+                OSM_LOG_WARN("ClientVideoDecoder waiting for keyframe (rejects=%u, pktLen=%zu)", rej, len);
+            }
             return false;
         }
 
@@ -1070,12 +1085,24 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         int err = avcodec_send_packet(m_CodecCtx, m_Pkt);
         if (err < 0)
         {
+            m_DiagLastSendErr.store(err, std::memory_order_relaxed);
+            const uint32_t sErrs = m_DiagSendPktErrors.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t nowMs = NowMillis();
+            if (sErrs <= 5 || (nowMs - m_LastErrLogMs) >= 2000ULL)
+            {
+                m_LastErrLogMs = nowMs;
+                OSM_LOG_WARN("ClientVideoDecoder avcodec_send_packet failed: err=%d (count=%u, key=%d, len=%zu)",
+                             err, sErrs, isKeyFrame ? 1 : 0, len);
+            }
             m_ConsecutiveNoOutput++;
             if (m_ConsecutiveNoOutput >= 4)
             {
                 avcodec_flush_buffers(m_CodecCtx);
                 m_ConsecutiveNoOutput = 0;
                 m_NeedsKeyframe = true;
+                m_DiagNeedsKeyframe.store(true, std::memory_order_relaxed);
+                const uint32_t fl = m_DiagFlushes.fetch_add(1, std::memory_order_relaxed) + 1;
+                OSM_LOG_WARN("ClientVideoDecoder flushed after send errors (flushes=%u, lastErr=%d)", fl, err);
             }
             return false;
         }
@@ -1086,6 +1113,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         if (isKeyFrame)
         {
             m_NeedsKeyframe = false;
+            m_DiagNeedsKeyframe.store(false, std::memory_order_relaxed);
         }
 
         bool renderedAny = false;
@@ -1098,12 +1126,24 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             }
             if (err < 0)
             {
+                m_DiagLastRecvErr.store(err, std::memory_order_relaxed);
+                const uint32_t rErrs = m_DiagRecvFrameErrors.fetch_add(1, std::memory_order_relaxed) + 1;
+                const uint64_t nowMs = NowMillis();
+                if (rErrs <= 5 || (nowMs - m_LastErrLogMs) >= 2000ULL)
+                {
+                    m_LastErrLogMs = nowMs;
+                    OSM_LOG_WARN("ClientVideoDecoder avcodec_receive_frame failed: err=%d (count=%u, key=%d)",
+                                 err, rErrs, isKeyFrame ? 1 : 0);
+                }
                 m_ConsecutiveNoOutput++;
                 if (m_ConsecutiveNoOutput >= 4)
                 {
                     avcodec_flush_buffers(m_CodecCtx);
                     m_ConsecutiveNoOutput = 0;
                     m_NeedsKeyframe = true;
+                    m_DiagNeedsKeyframe.store(true, std::memory_order_relaxed);
+                    const uint32_t fl = m_DiagFlushes.fetch_add(1, std::memory_order_relaxed) + 1;
+                    OSM_LOG_WARN("ClientVideoDecoder flushed after receive errors (flushes=%u, lastErr=%d)", fl, err);
                 }
                 return renderedAny;
             }
@@ -1119,16 +1159,39 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             {
                 if (!PresentD3D11Frame(m_Frame, srcHdr, statsSnapshot, forceImmediatePresent))
                 {
+                    const uint32_t hwFails = m_DiagPresentHwFails.fetch_add(1, std::memory_order_relaxed) + 1;
                     av_frame_unref(m_SwFrame);
-                    if (av_hwframe_transfer_data(m_SwFrame, m_Frame, 0) >= 0)
+                    const int xferErr = av_hwframe_transfer_data(m_SwFrame, m_Frame, 0);
+                    if (xferErr >= 0)
                     {
-                        PresentSoftwareFrame(m_SwFrame, srcHdr, statsSnapshot, forceImmediatePresent);
+                        if (!PresentSoftwareFrame(m_SwFrame, srcHdr, statsSnapshot, forceImmediatePresent))
+                        {
+                            const uint32_t swFails = m_DiagPresentSwFails.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (swFails <= 5 || (swFails % 60) == 0)
+                            {
+                                OSM_LOG_WARN("ClientVideoDecoder SW fallback present failed (hwFails=%u, swFails=%u)",
+                                             hwFails, swFails);
+                            }
+                        }
+                    }
+                    else if (hwFails <= 5 || (hwFails % 60) == 0)
+                    {
+                        OSM_LOG_WARN("ClientVideoDecoder PresentD3D11Frame failed and hwframe_transfer failed (%d, hwFails=%u)",
+                                     xferErr, hwFails);
                     }
                 }
             }
             else
             {
-                PresentSoftwareFrame(m_Frame, srcHdr, statsSnapshot, forceImmediatePresent);
+                if (!PresentSoftwareFrame(m_Frame, srcHdr, statsSnapshot, forceImmediatePresent))
+                {
+                    const uint32_t swFails = m_DiagPresentSwFails.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (swFails <= 5 || (swFails % 60) == 0)
+                    {
+                        OSM_LOG_WARN("ClientVideoDecoder PresentSoftwareFrame failed (swFails=%u, fmt=%d)",
+                                     swFails, m_Frame->format);
+                    }
+                }
             }
             renderedAny = true;
             av_frame_unref(m_Frame);
@@ -1138,16 +1201,22 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         {
             m_ConsecutiveNoOutput = 0;
             m_NeedsKeyframe = false;
+            m_DiagNeedsKeyframe.store(false, std::memory_order_relaxed);
             return true;
         }
         if (err == AVERROR(EAGAIN))
         {
+            const uint32_t eag = m_DiagEagainNoOutputs.fetch_add(1, std::memory_order_relaxed) + 1;
             m_ConsecutiveNoOutput++;
             if (m_ConsecutiveNoOutput >= 4)
             {
                 avcodec_flush_buffers(m_CodecCtx);
                 m_ConsecutiveNoOutput = 0;
                 m_NeedsKeyframe = true;
+                m_DiagNeedsKeyframe.store(true, std::memory_order_relaxed);
+                const uint32_t fl = m_DiagFlushes.fetch_add(1, std::memory_order_relaxed) + 1;
+                OSM_LOG_WARN("ClientVideoDecoder flushed after 4x EAGAIN no-output (flushes=%u, eagainTotal=%u, key=%d, len=%zu)",
+                             fl, eag, isKeyFrame ? 1 : 0, len);
                 return false;
             }
             return true;
@@ -1262,8 +1331,12 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             m_VideoContext->VideoProcessorSetStreamDestRect(m_Vp.Get(), 0, TRUE, &dstRect);
             m_VideoContext->VideoProcessorSetOutputTargetRect(m_Vp.Get(), TRUE, &dstRect);
             stream.pInputSurface = inputView.Get();
-            if (FAILED(m_VideoContext->VideoProcessorBlt(m_Vp.Get(), m_BackbufferVpOutView.Get(), 0, 1, &stream)))
+            const HRESULT retryBltHr =
+                m_VideoContext->VideoProcessorBlt(m_Vp.Get(), m_BackbufferVpOutView.Get(), 0, 1, &stream);
+            if (FAILED(retryBltHr))
             {
+                OSM_LOG_WARN("ClientVideoDecoder VideoProcessorBlt failed after reinit: hr=0x%08X",
+                             static_cast<uint32_t>(retryBltHr));
                 m_BackbufferVpOutView.Reset();
                 return false;
             }
@@ -1274,7 +1347,21 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             DrawOverlay(*stats);
         }
 
-        m_SwapChain->Present(syncInterval, 0);
+        const HRESULT presentHr = m_SwapChain->Present(syncInterval, 0);
+        m_DiagLastPresentHr.store(static_cast<uint32_t>(presentHr), std::memory_order_relaxed);
+        if (FAILED(presentHr))
+        {
+            const uint32_t pf = m_DiagSwapPresentFails.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (pf <= 5 || (pf % 60) == 0)
+            {
+                OSM_LOG_WARN("ClientVideoDecoder HW SwapChain::Present failed: hr=0x%08X (fails=%u, sync=%u)",
+                             static_cast<uint32_t>(presentHr), pf, syncInterval);
+            }
+        }
+        else
+        {
+            m_DiagActualPresents.fetch_add(1, std::memory_order_relaxed);
+        }
         return true;
     }
 
@@ -1394,7 +1481,21 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             DrawOverlay(*stats);
         }
 
-        m_SwapChain->Present(syncInterval, 0);
+        const HRESULT presentHr = m_SwapChain->Present(syncInterval, 0);
+        m_DiagLastPresentHr.store(static_cast<uint32_t>(presentHr), std::memory_order_relaxed);
+        if (FAILED(presentHr))
+        {
+            const uint32_t pf = m_DiagSwapPresentFails.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (pf <= 5 || (pf % 60) == 0)
+            {
+                OSM_LOG_WARN("ClientVideoDecoder SW SwapChain::Present failed: hr=0x%08X (fails=%u, sync=%u)",
+                             static_cast<uint32_t>(presentHr), pf, syncInterval);
+            }
+        }
+        else
+        {
+            m_DiagActualPresents.fetch_add(1, std::memory_order_relaxed);
+        }
         return true;
     }
 
@@ -1517,5 +1618,25 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
     void ClientVideoDecoder::UpdateOverlayStats(const OsmiumClientStats&)
     {
+    }
+
+    ClientVideoDecoder::DiagStats ClientVideoDecoder::GetDiagStats() const
+    {
+        DiagStats d{};
+        d.needsKeyRejects = m_DiagNeedsKeyRejects.load(std::memory_order_relaxed);
+        d.sendPktErrors = m_DiagSendPktErrors.load(std::memory_order_relaxed);
+        d.recvFrameErrors = m_DiagRecvFrameErrors.load(std::memory_order_relaxed);
+        d.eagainNoOutputs = m_DiagEagainNoOutputs.load(std::memory_order_relaxed);
+        d.flushes = m_DiagFlushes.load(std::memory_order_relaxed);
+        d.actualPresents = m_DiagActualPresents.load(std::memory_order_relaxed);
+        d.presentHwFails = m_DiagPresentHwFails.load(std::memory_order_relaxed);
+        d.presentSwFails = m_DiagPresentSwFails.load(std::memory_order_relaxed);
+        d.swapPresentFails = m_DiagSwapPresentFails.load(std::memory_order_relaxed);
+        d.lastSendErr = m_DiagLastSendErr.load(std::memory_order_relaxed);
+        d.lastRecvErr = m_DiagLastRecvErr.load(std::memory_order_relaxed);
+        d.lastPresentHr = m_DiagLastPresentHr.load(std::memory_order_relaxed);
+        d.lastResizeHr = m_DiagLastResizeHr.load(std::memory_order_relaxed);
+        d.needsKeyframeNow = m_DiagNeedsKeyframe.load(std::memory_order_relaxed);
+        return d;
     }
 }

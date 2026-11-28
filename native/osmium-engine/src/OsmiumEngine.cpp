@@ -809,6 +809,9 @@ namespace
         uint32_t freshCaptureCount = 0;
         uint64_t lastTimingMs = lastStatsMs;
         uint32_t lastTimingEncodedFrames = 0;
+        uint32_t timingIdrCount = 0;
+        size_t timingMaxFrameBytes = 0;
+        size_t timingMaxKeyBytes = 0;
         CapturedFrame capFrame;
         std::vector<EncodedPacket> encodedPackets;
         std::vector<uint8_t> chunkBuf;
@@ -1212,8 +1215,11 @@ namespace
 
                             ctx->framesEncodedWindow.fetch_add(1);
                             ctx->totalEncodedFrames.fetch_add(1);
+                            timingMaxFrameBytes = std::max(timingMaxFrameBytes, ep.data.size());
                             if (ep.isKeyFrame)
                             {
+                                ++timingIdrCount;
+                                timingMaxKeyBytes = std::max(timingMaxKeyBytes, ep.data.size());
                                 ctx->lastKeyFrameEmitMs.store(NowMillis(), std::memory_order_relaxed);
                             }
                             sentAnyPacket = true;
@@ -1268,15 +1274,21 @@ namespace
             {
                 const double seconds = (nowMs - lastTimingMs) / 1000.0;
                 const uint32_t encoded = ctx->totalEncodedFrames.load();
-                OSM_LOG_INFO("Host video timing (%s): target=%d fps, fresh=%.1f fps, encoded=%.1f fps, "
-                             "capture=%.2f/%.2f ms, convert+encode=%.2f/%.2f ms, send=%.2f/%.2f ms (avg/max)",
-                             ctx->encoder.GetEncoderName().c_str(), activeFps, freshCaptureCount / seconds,
-                             (encoded - lastTimingEncodedFrames) / seconds, captureTiming.MeanMs(),
+                OSM_LOG_INFO("Host video timing (%s, route=%d, eff=%dkbps, cong=%d): target=%d fps, fresh=%.1f fps, encoded=%.1f fps, "
+                             "idr=%u, maxFrame=%zuB, maxKey=%zuB, capture=%.2f/%.2f ms, convert+encode=%.2f/%.2f ms, send=%.2f/%.2f ms (avg/max)",
+                             ctx->encoder.GetEncoderName().c_str(), ctx->transport->GetTransportRoute(),
+                             effectiveBitrateKbps, ctx->congestionLevel.load(std::memory_order_relaxed),
+                             activeFps, freshCaptureCount / seconds,
+                             (encoded - lastTimingEncodedFrames) / seconds, timingIdrCount,
+                             timingMaxFrameBytes, timingMaxKeyBytes, captureTiming.MeanMs(),
                              captureTiming.MaxMs(), encodeTiming.MeanMs(), encodeTiming.MaxMs(),
                              sendTiming.MeanMs(), sendTiming.MaxMs());
                 lastTimingMs = nowMs;
                 lastTimingEncodedFrames = encoded;
                 freshCaptureCount = 0;
+                timingIdrCount = 0;
+                timingMaxFrameBytes = 0;
+                timingMaxKeyBytes = 0;
                 captureTiming = {};
                 encodeTiming = {};
                 sendTiming = {};
@@ -1705,6 +1717,17 @@ namespace
 
     using SessionVideoDecodeGate = osmium::VideoDecodeGate<AssembledVideoFrame>;
 
+    struct ReassemblyDiag
+    {
+        std::atomic<uint32_t> assembledKey{0};
+        std::atomic<uint32_t> assembledP{0};
+        std::atomic<uint32_t> invalidChunk{0};
+        std::atomic<uint32_t> dupChunk{0};
+        std::atomic<uint32_t> evictedKey{0};
+        std::atomic<uint32_t> evictedP{0};
+        uint64_t lastEvictKeyLogMs = 0;
+    };
+
     bool TryAssembleVideoChunk(
         std::map<uint32_t, PendingFrameChunks>& pending,
         uint32_t& lastCompletedKeyFrameId,
@@ -1712,10 +1735,12 @@ namespace
         const uint8_t* dataPtr,
         size_t dataBytes,
         uint64_t nowMs,
-        AssembledVideoFrame& outFrame)
+        AssembledVideoFrame& outFrame,
+        ReassemblyDiag* diag = nullptr)
     {
         if (hdr->totalChunks == 0 || hdr->chunkIndex >= hdr->totalChunks)
         {
+            if (diag) diag->invalidChunk.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         const bool isKey = hdr->isKeyFrame != 0;
@@ -1725,6 +1750,7 @@ namespace
         // turning packet reordering into a permanent gap.
         if (isKey && hdr->frameId <= lastCompletedKeyFrameId)
         {
+            if (diag) diag->dupChunk.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
 
@@ -1741,12 +1767,17 @@ namespace
 
             if (isKey)
             {
+                if (diag) diag->assembledKey.fetch_add(1, std::memory_order_relaxed);
                 lastCompletedKeyFrameId = hdr->frameId;
                 for (auto it = pending.begin(); it != pending.end();)
                 {
                     if (it->first < hdr->frameId) it = pending.erase(it);
                     else ++it;
                 }
+            }
+            else if (diag)
+            {
+                diag->assembledP.fetch_add(1, std::memory_order_relaxed);
             }
             return true;
         }
@@ -1755,7 +1786,28 @@ namespace
         {
             while (pending.size() >= 16)
             {
-                pending.erase(pending.begin());
+                auto oldest = pending.begin();
+                if (diag)
+                {
+                    if (oldest->second.isKeyFrame)
+                    {
+                        const uint32_t evK = diag->evictedKey.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (evK <= 5 || (nowMs - diag->lastEvictKeyLogMs) >= 2000ULL)
+                        {
+                            diag->lastEvictKeyLogMs = nowMs;
+                            OSM_LOG_WARN(
+                                "Client reasm evicted IN-FLIGHT KEYFRAME frameId=%u (%u/%u chunks, age=%llums) for new frameId=%u (isKey=%d, evK=%u)",
+                                oldest->first, oldest->second.receivedCount, oldest->second.totalChunks,
+                                nowMs >= oldest->second.createdMs ? (nowMs - oldest->second.createdMs) : 0ULL,
+                                hdr->frameId, isKey ? 1 : 0, evK);
+                        }
+                    }
+                    else
+                    {
+                        diag->evictedP.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                pending.erase(oldest);
             }
         }
 
@@ -1775,6 +1827,7 @@ namespace
 
         if (pf.receivedMask[hdr->chunkIndex] != 0)
         {
+            if (diag) diag->dupChunk.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
 
@@ -1783,7 +1836,11 @@ namespace
         {
             if (pf.chunkStride == 0)
             {
-                if (dataBytes == 0 || dataBytes > 32768) return false;
+                if (dataBytes == 0 || dataBytes > 32768)
+                {
+                    if (diag) diag->invalidChunk.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
                 pf.chunkStride = static_cast<uint32_t>(dataBytes);
                 pf.flatBuf.resize(static_cast<size_t>(pf.totalChunks) * pf.chunkStride);
                 if (!pf.lastChunkBuf.empty())
@@ -1801,6 +1858,7 @@ namespace
             }
             else if (dataBytes != pf.chunkStride)
             {
+                if (diag) diag->invalidChunk.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
 
@@ -1848,12 +1906,17 @@ namespace
 
         if (outFrame.isKeyFrame)
         {
+            if (diag) diag->assembledKey.fetch_add(1, std::memory_order_relaxed);
             lastCompletedKeyFrameId = hdr->frameId;
             for (auto it = pending.begin(); it != pending.end();)
             {
                 if (it->first < hdr->frameId) it = pending.erase(it);
                 else ++it;
             }
+        }
+        else if (diag)
+        {
+            diag->assembledP.fetch_add(1, std::memory_order_relaxed);
         }
         pending.erase(hdr->frameId);
         return true;
@@ -1899,6 +1962,27 @@ namespace
         std::atomic<uint32_t> droppedFrames{0};
         std::atomic<uint64_t> bytesRecvWindow{0};
         std::atomic<uint32_t> micSeqCounter{1};
+
+        ReassemblyDiag reasmDiag;
+        std::atomic<uint64_t> videoChunksRecv{0};
+        std::atomic<uint64_t> videoKeyChunksRecv{0};
+        std::atomic<uint32_t> lastVideoChunkFrameId{0};
+        std::atomic<uint16_t> lastVideoChunkTotal{0};
+        std::atomic<uint32_t> lastKeyChunkFrameId{0};
+        std::atomic<uint16_t> lastKeyChunkTotal{0};
+        std::atomic<uint32_t> reasmStalePurgedP{0};
+        std::atomic<uint32_t> reasmStalePurgedKey{0};
+        std::atomic<uint32_t> pendingSizeNow{0};
+        std::atomic<uint32_t> gateQueueDropped{0};
+        std::atomic<uint32_t> gateSelectDropped{0};
+        std::atomic<uint32_t> idrReqSent{0};
+        std::atomic<uint32_t> decodeOkCount{0};
+        std::atomic<uint32_t> decodeFailCount{0};
+        std::atomic<uint64_t> lastRecvAnyPktMs{0};
+        std::atomic<uint64_t> lastRecvVideoChunkMs{0};
+        std::atomic<uint64_t> lastRenderOkMs{0};
+        std::atomic<uint64_t> pongRecvCount{0};
+        std::atomic<uint64_t> statusJsonRecvCount{0};
 
         std::atomic<int32_t> nativeWidth{0};
         std::atomic<int32_t> nativeHeight{0};
@@ -2023,6 +2107,7 @@ namespace
         std::map<uint32_t, PendingFrameChunks> pending;
         uint32_t lastCompletedKeyFrameId = 0;
         uint64_t lastStalePurgeMs = NowMillis();
+        uint64_t lastStaleKeyLogMs = 0;
         uint64_t lastPingMs = 0;
         uint64_t lastReportedRttSeq = 0;
         std::vector<uint8_t> plain;
@@ -2068,6 +2153,22 @@ namespace
                 {
                     if (nowMs - it->second.createdMs > staleTimeoutMs)
                     {
+                        if (it->second.isKeyFrame)
+                        {
+                            const uint32_t spK = ctx->reasmStalePurgedKey.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (spK <= 5 || (nowMs - lastStaleKeyLogMs) >= 2000ULL)
+                            {
+                                lastStaleKeyLogMs = nowMs;
+                                OSM_LOG_WARN(
+                                    "Client reasm stale-purged IN-FLIGHT KEYFRAME frameId=%u (%u/%u chunks, age=%llums, timeout=%llums, rtt=%llums, pending=%zu, spK=%u)",
+                                    it->first, it->second.receivedCount, it->second.totalChunks,
+                                    nowMs - it->second.createdMs, staleTimeoutMs, rtt, pending.size(), spK);
+                            }
+                        }
+                        else
+                        {
+                            ctx->reasmStalePurgedP.fetch_add(1, std::memory_order_relaxed);
+                        }
                         it = pending.erase(it);
                         purged = true;
                     }
@@ -2076,6 +2177,7 @@ namespace
                         ++it;
                     }
                 }
+                ctx->pendingSizeNow.store(static_cast<uint32_t>(pending.size()), std::memory_order_relaxed);
                 if (purged)
                 {
                     ctx->droppedFrames.fetch_add(1);
@@ -2100,12 +2202,23 @@ namespace
                     if (r == 0 || plain.size() < sizeof(proto::AppPacketHeader)) break;
                 }
 
+                ctx->lastRecvAnyPktMs.store(nowMs, std::memory_order_relaxed);
                 ctx->bytesRecvWindow.fetch_add(plain.size());
                 auto type = static_cast<proto::AppPacketType>(plain[0]);
 
                 if (type == proto::AppPacketType::VideoChunk && plain.size() > sizeof(proto::VideoChunkHeader))
                 {
                     const auto* hdr = reinterpret_cast<const proto::VideoChunkHeader*>(plain.data());
+                    ctx->lastRecvVideoChunkMs.store(nowMs, std::memory_order_relaxed);
+                    ctx->videoChunksRecv.fetch_add(1, std::memory_order_relaxed);
+                    ctx->lastVideoChunkFrameId.store(hdr->frameId, std::memory_order_relaxed);
+                    ctx->lastVideoChunkTotal.store(hdr->totalChunks, std::memory_order_relaxed);
+                    if (hdr->isKeyFrame != 0)
+                    {
+                        ctx->videoKeyChunksRecv.fetch_add(1, std::memory_order_relaxed);
+                        ctx->lastKeyChunkFrameId.store(hdr->frameId, std::memory_order_relaxed);
+                        ctx->lastKeyChunkTotal.store(hdr->totalChunks, std::memory_order_relaxed);
+                    }
                     AssembledVideoFrame frame;
                     if (TryAssembleVideoChunk(
                         pending,
@@ -2114,7 +2227,8 @@ namespace
                         plain.data() + sizeof(proto::VideoChunkHeader),
                         plain.size() - sizeof(proto::VideoChunkHeader),
                         nowMs,
-                        frame))
+                        frame,
+                        &ctx->reasmDiag))
                     {
                         ctx->receivedFrames.fetch_add(1);
                         uint32_t queueDropped;
@@ -2122,12 +2236,18 @@ namespace
                             std::lock_guard<std::mutex> ql(ctx->queueMutex);
                             queueDropped = ctx->decodeGate.Enqueue(ctx->frameQueue, std::move(frame));
                         }
-                        if (queueDropped) ctx->droppedFrames.fetch_add(queueDropped);
+                        if (queueDropped)
+                        {
+                            ctx->gateQueueDropped.fetch_add(queueDropped, std::memory_order_relaxed);
+                            ctx->droppedFrames.fetch_add(queueDropped);
+                        }
                         ctx->queueCv.notify_one();
                     }
+                    ctx->pendingSizeNow.store(static_cast<uint32_t>(pending.size()), std::memory_order_relaxed);
                 }
                 else if (type == proto::AppPacketType::HostStatusJson && plain.size() > sizeof(proto::AppPacketHeader))
                 {
+                    ctx->statusJsonRecvCount.fetch_add(1, std::memory_order_relaxed);
                     std::string json(
                         reinterpret_cast<const char*>(plain.data() + sizeof(proto::AppPacketHeader)),
                         plain.size() - sizeof(proto::AppPacketHeader));
@@ -2144,6 +2264,7 @@ namespace
                 }
                 else if (type == proto::AppPacketType::Pong && plain.size() >= sizeof(proto::PingPongPayload))
                 {
+                    ctx->pongRecvCount.fetch_add(1, std::memory_order_relaxed);
                     const auto* pong = reinterpret_cast<const proto::PingPongPayload*>(plain.data());
                     const uint64_t nowUs = NowMicros();
                     if (nowUs >= pong->timestampUs)
@@ -2384,6 +2505,10 @@ namespace
         uint64_t lastIdrReqMs = 0;
         uint32_t idrRetryCount = 0;
         uint64_t lastStatsMs = NowMillis();
+        uint64_t lastDiagMs = lastStatsMs;
+        uint64_t lastWaitKeyLogMs = 0;
+        uint32_t diagPrevDecoded = 0;
+        bool prevGateWaiting = true;
 
         auto requestIdrBackoff = [&](uint64_t curMs)
         {
@@ -2394,10 +2519,12 @@ namespace
             {
                 lastIdrReqMs = curMs;
                 idrRetryCount++;
+                ctx->idrReqSent.fetch_add(1, std::memory_order_relaxed);
                 SendReliableIdrRequest(ctx->transport);
             }
         };
 
+        ctx->idrReqSent.fetch_add(1, std::memory_order_relaxed);
         SendReliableIdrRequest(ctx->transport);
 
         while (!ctx->stopFlag.load() && !ctx->remoteEnded.load())
@@ -2406,11 +2533,14 @@ namespace
 
             uint64_t nowMs = NowMillis();
             const uint64_t rttMs = ctx->transport->GetLastRttMs();
-            const uint64_t reorderGraceMs = std::clamp<uint64_t>(rttMs + 15ULL, 20ULL, 45ULL);
+            const uint64_t reorderGraceMs = std::clamp<uint64_t>(rttMs / 2ULL + 25ULL, 25ULL, 90ULL);
 
             AssembledVideoFrame nextFrame;
             bool hasFrame = false;
             bool gateWaiting = false;
+            uint32_t gateLastFed = 0;
+            uint32_t headFrameId = 0;
+            bool headIsKey = false;
             size_t queuedAfterPop = 0;
             {
                 std::unique_lock<std::mutex> ql(ctx->queueMutex);
@@ -2423,15 +2553,32 @@ namespace
                     ctx->frameQueue, NowMillis(), gateDropped, nextFrame, reorderGraceMs);
                 queuedAfterPop = ctx->frameQueue.size();
                 gateWaiting = ctx->decodeGate.waitingForKeyframe;
+                gateLastFed = ctx->decodeGate.LastFedFrameId();
+                if (!ctx->frameQueue.empty())
+                {
+                    headFrameId = ctx->frameQueue.front().frameId;
+                    headIsKey = ctx->frameQueue.front().isKeyFrame;
+                }
                 if (gateDropped != 0)
                 {
+                    ctx->gateSelectDropped.fetch_add(gateDropped, std::memory_order_relaxed);
                     ctx->droppedFrames.fetch_add(gateDropped);
                 }
             }
 
+            if (hasRenderedFirstFrame && !prevGateWaiting && gateWaiting && (nowMs - lastWaitKeyLogMs) >= 1000ULL)
+            {
+                lastWaitKeyLogMs = nowMs;
+                OSM_LOG_WARN(
+                    "Client DecodeGate entered waitingForKeyframe (lastFed=%u, headId=%u, headKey=%d, q=%zu, rtt=%llums, grace=%llums, pending=%u)",
+                    gateLastFed, headFrameId, headIsKey ? 1 : 0, queuedAfterPop, rttMs, reorderGraceMs,
+                    ctx->pendingSizeNow.load(std::memory_order_relaxed));
+            }
+            prevGateWaiting = gateWaiting;
+
             FlushPendingUdpActions(ctx);
 
-            if (queuedAfterPop >= osmium::kVideoMaxOrderedBacklog)
+            if (queuedAfterPop >= osmium::kVideoMaxOrderedBacklog * 3)
             {
                 requestIdrBackoff(nowMs);
             }
@@ -2478,6 +2625,8 @@ namespace
 
                     if (ok)
                     {
+                        ctx->decodeOkCount.fetch_add(1, std::memory_order_relaxed);
+                        ctx->lastRenderOkMs.store(NowMillis(), std::memory_order_relaxed);
                         if (nextFrame.captureTimeUs > 0)
                         {
                             ctx->audioPlayer.NotifyVideoFrameRendered(nextFrame.captureTimeUs, NowMicros());
@@ -2505,6 +2654,7 @@ namespace
                     }
                     else
                     {
+                        ctx->decodeFailCount.fetch_add(1, std::memory_order_relaxed);
                         requestIdrBackoff(nowMs);
                     }
                 }
@@ -2552,6 +2702,101 @@ namespace
                 if (ctx->callbacks.onStatsUpdated)
                 {
                     ctx->callbacks.onStatsUpdated(&stats);
+                }
+            }
+
+            if (nowMs - lastDiagMs >= 2000ULL)
+            {
+                const double diagSec = static_cast<double>(nowMs - lastDiagMs) / 1000.0;
+                lastDiagMs = nowMs;
+                const uint32_t diagRendered = decodedTotal - diagPrevDecoded;
+                diagPrevDecoded = decodedTotal;
+                const double diagFps = static_cast<double>(diagRendered) / std::max(0.1, diagSec);
+
+                uint64_t rxPkts = 0, lostPkts = 0;
+                ctx->transport->GetPacketStats(rxPkts, lostPkts);
+                const auto txDiag = ctx->transport->GetDiagStats();
+                const auto decDiag = ctx->decoder.GetDiagStats();
+
+                const uint64_t lastAny = ctx->lastRecvAnyPktMs.load(std::memory_order_relaxed);
+                const uint64_t lastVid = ctx->lastRecvVideoChunkMs.load(std::memory_order_relaxed);
+                const uint64_t lastRen = ctx->lastRenderOkMs.load(std::memory_order_relaxed);
+                const uint64_t idleAny = (lastAny > 0 && nowMs >= lastAny) ? (nowMs - lastAny) : 0ULL;
+                const uint64_t idleVid = (lastVid > 0 && nowMs >= lastVid) ? (nowMs - lastVid) : 0ULL;
+                const uint64_t idleRen = (lastRen > 0 && nowMs >= lastRen) ? (nowMs - lastRen) : 0ULL;
+
+                const bool stalled = (diagRendered == 0);
+                if (stalled)
+                {
+                    OSM_LOG_WARN(
+                        "Client video diag [STALL] (route=%d, ep=%s): fps=%.1f, bw=%.2fMbps, rtt=%ums, loss=%.2f%% (rx=%llu lost=%llu seq=%llu), "
+                        "chunks=%llu (keyCh=%llu lastF=%u/%uch lastK=%u/%uch), asm=(K:%u P:%u inv:%u dup:%u), pend=%u, "
+                        "evict=(K:%u P:%u), stale=(K:%u P:%u), gate=(waitK=%d q=%zu lastFed=%u head=%u qDrop=%u selDrop=%u), "
+                        "dec=(ok=%u fail=%u pres=%u eag=%u fl=%u needK=%d/%u hwF=%u swF=%u presF=%u presHr=0x%08X), "
+                        "tx=(txE=%llu/%d rxE=%llu/%d decF=%llu/%d/0x%08X seqRej=%llu rDrop=%llu kcp=%llu/%llu), "
+                        "idrReq=%u, idleMs=(any=%llu vid=%llu ren=%llu), pong=%llu status=%llu",
+                        stats.transportRoute, stats.peerEndpoint, diagFps, stats.bitrateMbps, stats.rttMs,
+                        stats.packetLossPercent, rxPkts, lostPkts, txDiag.maxRecvSeq,
+                        ctx->videoChunksRecv.load(std::memory_order_relaxed),
+                        ctx->videoKeyChunksRecv.load(std::memory_order_relaxed),
+                        ctx->lastVideoChunkFrameId.load(std::memory_order_relaxed),
+                        static_cast<unsigned>(ctx->lastVideoChunkTotal.load(std::memory_order_relaxed)),
+                        ctx->lastKeyChunkFrameId.load(std::memory_order_relaxed),
+                        static_cast<unsigned>(ctx->lastKeyChunkTotal.load(std::memory_order_relaxed)),
+                        ctx->reasmDiag.assembledKey.load(std::memory_order_relaxed),
+                        ctx->reasmDiag.assembledP.load(std::memory_order_relaxed),
+                        ctx->reasmDiag.invalidChunk.load(std::memory_order_relaxed),
+                        ctx->reasmDiag.dupChunk.load(std::memory_order_relaxed),
+                        ctx->pendingSizeNow.load(std::memory_order_relaxed),
+                        ctx->reasmDiag.evictedKey.load(std::memory_order_relaxed),
+                        ctx->reasmDiag.evictedP.load(std::memory_order_relaxed),
+                        ctx->reasmStalePurgedKey.load(std::memory_order_relaxed),
+                        ctx->reasmStalePurgedP.load(std::memory_order_relaxed),
+                        gateWaiting ? 1 : 0, queuedAfterPop, gateLastFed, headFrameId,
+                        ctx->gateQueueDropped.load(std::memory_order_relaxed),
+                        ctx->gateSelectDropped.load(std::memory_order_relaxed),
+                        ctx->decodeOkCount.load(std::memory_order_relaxed),
+                        ctx->decodeFailCount.load(std::memory_order_relaxed),
+                        decDiag.actualPresents, decDiag.eagainNoOutputs, decDiag.flushes,
+                        decDiag.needsKeyframeNow ? 1 : 0, decDiag.needsKeyRejects,
+                        decDiag.presentHwFails, decDiag.presentSwFails, decDiag.swapPresentFails, decDiag.lastPresentHr,
+                        txDiag.txErrCount, txDiag.lastTxErr, txDiag.rxErrCount, txDiag.lastRxErr,
+                        txDiag.decryptFailCount, txDiag.lastDecryptFailStage, txDiag.lastDecryptNtStatus,
+                        txDiag.seqRejectCount, txDiag.relayQueueDropCount, txDiag.kcpTxSegs, txDiag.kcpRxSegs,
+                        ctx->idrReqSent.load(std::memory_order_relaxed), idleAny, idleVid, idleRen,
+                        ctx->pongRecvCount.load(std::memory_order_relaxed),
+                        ctx->statusJsonRecvCount.load(std::memory_order_relaxed));
+                }
+                else
+                {
+                    OSM_LOG_INFO(
+                        "Client video diag (route=%d, ep=%s): fps=%.1f, bw=%.2fMbps, rtt=%ums, loss=%.2f%% (rx=%llu lost=%llu), "
+                        "chunks=%llu (keyCh=%llu lastF=%u/%uch lastK=%u/%uch), asm=(K:%u P:%u), pend=%u, "
+                        "evict=(K:%u P:%u), stale=(K:%u P:%u), gate=(waitK=%d q=%zu lastFed=%u qDrop=%u selDrop=%u), "
+                        "dec=(ok=%u fail=%u pres=%u eag=%u fl=%u), idrReq=%u, pong=%llu",
+                        stats.transportRoute, stats.peerEndpoint, diagFps, stats.bitrateMbps, stats.rttMs,
+                        stats.packetLossPercent, rxPkts, lostPkts,
+                        ctx->videoChunksRecv.load(std::memory_order_relaxed),
+                        ctx->videoKeyChunksRecv.load(std::memory_order_relaxed),
+                        ctx->lastVideoChunkFrameId.load(std::memory_order_relaxed),
+                        static_cast<unsigned>(ctx->lastVideoChunkTotal.load(std::memory_order_relaxed)),
+                        ctx->lastKeyChunkFrameId.load(std::memory_order_relaxed),
+                        static_cast<unsigned>(ctx->lastKeyChunkTotal.load(std::memory_order_relaxed)),
+                        ctx->reasmDiag.assembledKey.load(std::memory_order_relaxed),
+                        ctx->reasmDiag.assembledP.load(std::memory_order_relaxed),
+                        ctx->pendingSizeNow.load(std::memory_order_relaxed),
+                        ctx->reasmDiag.evictedKey.load(std::memory_order_relaxed),
+                        ctx->reasmDiag.evictedP.load(std::memory_order_relaxed),
+                        ctx->reasmStalePurgedKey.load(std::memory_order_relaxed),
+                        ctx->reasmStalePurgedP.load(std::memory_order_relaxed),
+                        gateWaiting ? 1 : 0, queuedAfterPop, gateLastFed,
+                        ctx->gateQueueDropped.load(std::memory_order_relaxed),
+                        ctx->gateSelectDropped.load(std::memory_order_relaxed),
+                        ctx->decodeOkCount.load(std::memory_order_relaxed),
+                        ctx->decodeFailCount.load(std::memory_order_relaxed),
+                        decDiag.actualPresents, decDiag.eagainNoOutputs, decDiag.flushes,
+                        ctx->idrReqSent.load(std::memory_order_relaxed),
+                        ctx->pongRecvCount.load(std::memory_order_relaxed));
                 }
             }
         }

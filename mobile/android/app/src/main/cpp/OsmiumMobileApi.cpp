@@ -523,7 +523,7 @@ namespace
             size_t queuedAfterPop = 0;
             uint32_t gateDropped = 0;
             const uint64_t reorderGraceMs =
-                std::clamp<uint64_t>(static_cast<uint64_t>(ctx->transport->GetRttMs()) + 15ULL, 20ULL, 45ULL);
+                std::clamp<uint64_t>(static_cast<uint64_t>(ctx->transport->GetRttMs()) / 2ULL + 25ULL, 25ULL, 90ULL);
             const int waitMs = ctx->decoder.HasInFlightFrames() ? 4 : 30;
             {
                 std::unique_lock<std::mutex> lock(ctx->frameQueueMutex);

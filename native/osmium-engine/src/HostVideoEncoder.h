@@ -92,7 +92,7 @@ namespace osmium
         };
 
         bool TryOpenCandidate(const EncoderCandidate& cand, int fps, int bitrateKbps, bool wantHdr, bool wantYuv444,
-                              ID3D11Device* captureDevice);
+                              ID3D11Device* captureDevice, bool compatMode = false);
         bool PrepareHardwareFrame(ID3D11Texture2D* nv12Texture);
         bool EnsureSwsContext(AVPixelFormat srcFmt);
         bool FillYuvFromRgb10Pq(const uint8_t* rgb10, int srcStride);
