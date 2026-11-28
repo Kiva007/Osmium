@@ -783,6 +783,8 @@ public sealed partial class SignalingClient : IDisposable
     private long _activeConnectStartedTickMs;
     private int _disposed;
     private volatile bool _isTransportRegistered;
+    private volatile bool _accountAuthenticated;
+    private volatile bool _registerInFlight;
     private int _consecutiveFailures;
     private TaskCompletionSource<bool>? _pendingRegister;
     private TaskCompletionSource<bool>? _pendingPong;
@@ -796,7 +798,26 @@ public sealed partial class SignalingClient : IDisposable
     private bool _allowRemote = true;
     private bool _allowQuickLaunch;
     private string _ltoken = string.Empty;
+    private string _registeredLtoken = string.Empty;
+    private string _lastRegisterDeviceId = string.Empty;
+    private string _previousRegisterDeviceId = string.Empty;
+    private string _lastRegisterLtoken = string.Empty;
+    private string _rejectedAuthDeviceId = string.Empty;
     private LocalPowerProfile? _powerProfile;
+
+    public bool IsAccountAuthenticated => _isTransportRegistered && _accountAuthenticated;
+
+    public bool IsDeviceIdRejectedForAuth(string? deviceId)
+    {
+        string normalized = DeviceIdentity.NormalizeDeviceId(deviceId);
+        return !string.IsNullOrEmpty(normalized) &&
+               string.Equals(normalized, _rejectedAuthDeviceId, StringComparison.Ordinal);
+    }
+
+    public void ClearRejectedAuthDeviceId()
+    {
+        _rejectedAuthDeviceId = string.Empty;
+    }
 
     public SignalingConnectionState State
     {
@@ -836,6 +857,7 @@ public sealed partial class SignalingClient : IDisposable
 
     public event Action<SignalingConnectionState, string>? StateChanged;
     public event Action? Registered;
+    public event Action<bool>? AccountAuthStatusChanged;
     public event Action<string, string?>? DeviceIdReassigned;
     public event Action<IncomingConnectEventArgs>? IncomingConnect;
     public event Action<ConnectChallengeEventArgs>? ConnectChallengeReceived;
@@ -911,13 +933,19 @@ public sealed partial class SignalingClient : IDisposable
         _allowQuickLaunch = allowQuickLaunch;
         if (ltoken != null) _ltoken = ltoken;
         if (powerProfile != null) _powerProfile = powerProfile;
+        _accountAuthenticated = false;
+        _registerInFlight = false;
+        _registeredLtoken = string.Empty;
+        _lastRegisterDeviceId = string.Empty;
+        _previousRegisterDeviceId = string.Empty;
+        _lastRegisterLtoken = string.Empty;
 
         var cts = new CancellationTokenSource();
         _loopCts = cts;
         _loopTask = Task.Run(() => RunLoopAsync(cts));
     }
 
-    public void UpdateDeviceIdentity(string deviceId, string? deviceSecret = null)
+    public void UpdateDeviceIdentity(string deviceId, string? deviceSecret = null, string? ltoken = null)
     {
         string normalized = DeviceIdentity.NormalizeDeviceId(deviceId);
         if (normalized.Length is < 6 or > 12) return;
@@ -928,9 +956,18 @@ public sealed partial class SignalingClient : IDisposable
             _deviceSecret = deviceSecret.Trim();
         }
 
-        if (idChanged && _isTransportRegistered)
+        if (idChanged && ltoken != null)
         {
-            _ = ReRegisterActiveSocketAsync();
+            _ltoken = ltoken;
+        }
+
+        if (idChanged)
+        {
+            _accountAuthenticated = false;
+            if (_isTransportRegistered)
+            {
+                _ = ReRegisterActiveSocketAsync();
+            }
         }
     }
 
@@ -939,11 +976,19 @@ public sealed partial class SignalingClient : IDisposable
         var ws = _ws;
         if (ws == null || ws.State != WebSocketState.Open) return;
         var profile = _powerProfile;
+        string reqDeviceId = _deviceId;
+        string reqLtoken = _ltoken;
+        _registerInFlight = true;
+        _accountAuthenticated = false;
+        _previousRegisterDeviceId = _lastRegisterDeviceId;
+        _lastRegisterDeviceId = reqDeviceId;
+        _lastRegisterLtoken = reqLtoken;
+        _registeredLtoken = reqLtoken;
         _pendingFallbackDeviceSecret = DeviceIdentity.GenerateDeviceSecret();
-        await SendJsonAsync(ws, new
+        bool sent = await SendJsonAsync(ws, new
         {
             type = "register",
-            deviceId = _deviceId,
+            deviceId = reqDeviceId,
             deviceSecret = _deviceSecret,
             fallbackDeviceSecret = _pendingFallbackDeviceSecret,
             instanceId = _instanceId,
@@ -953,7 +998,7 @@ public sealed partial class SignalingClient : IDisposable
             allowQuickLaunch = _allowQuickLaunch,
             clientVersion = AppVersionInfo.Current,
             osVersion = Environment.OSVersion.VersionString,
-            ltoken = _ltoken,
+            ltoken = reqLtoken,
             powerProfile = profile == null
                 ? null
                 : new
@@ -964,6 +1009,10 @@ public sealed partial class SignalingClient : IDisposable
                     wolReady = profile.AllowRemotePower && profile.WolReady
                 }
         }, CancellationToken.None);
+        if (!sent)
+        {
+            _registerInFlight = false;
+        }
     }
 
     public void Stop()
@@ -974,6 +1023,8 @@ public sealed partial class SignalingClient : IDisposable
     private void StopInternal(bool resetState)
     {
         _isTransportRegistered = false;
+        _accountAuthenticated = false;
+        _registerInFlight = false;
         CompletePendingRegister(false);
         CompletePendingPong(false);
 
@@ -998,14 +1049,65 @@ public sealed partial class SignalingClient : IDisposable
 
     public async Task UpdateAuthTokenAsync(string? ltoken)
     {
-        _ltoken = ltoken ?? string.Empty;
-        if (!_isTransportRegistered) return;
+        string next = ltoken ?? string.Empty;
+        if (string.Equals(next, _ltoken, StringComparison.Ordinal) &&
+            _isTransportRegistered &&
+            (string.IsNullOrEmpty(next)
+                ? !_accountAuthenticated
+                : (string.Equals(next, _registeredLtoken, StringComparison.Ordinal) &&
+                   (_accountAuthenticated || _registerInFlight))))
+        {
+            return;
+        }
 
+        _ltoken = next;
+        if (string.IsNullOrEmpty(next))
+        {
+            _accountAuthenticated = false;
+            _rejectedAuthDeviceId = string.Empty;
+        }
+
+        if (!_isTransportRegistered || _registerInFlight)
+        {
+            return;
+        }
+
+        _registeredLtoken = next;
         await SendJsonAsync(new
         {
             type = "auth_update",
-            ltoken = _ltoken
+            ltoken = next
         });
+    }
+
+    public async Task<bool> WaitForAccountAuthAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        if (IsAccountAuthenticated) return true;
+        if (State != SignalingConnectionState.Connected) return false;
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnAuthChanged(bool authed)
+        {
+            if (authed || !string.IsNullOrEmpty(_rejectedAuthDeviceId))
+            {
+                tcs.TrySetResult(authed);
+            }
+        }
+
+        AccountAuthStatusChanged += OnAuthChanged;
+        try
+        {
+            if (IsAccountAuthenticated) return true;
+            if (!string.IsNullOrEmpty(_rejectedAuthDeviceId)) return false;
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout);
+            using var reg = timeoutCts.Token.Register(() => tcs.TrySetResult(false));
+            return await tcs.Task;
+        }
+        finally
+        {
+            AccountAuthStatusChanged -= OnAuthChanged;
+        }
     }
 
     public async Task UpdateStatusAsync(bool allowRemote, string deviceName, LocalPowerProfile? powerProfile = null,

@@ -480,6 +480,7 @@ public sealed partial class AccountService : IDisposable
         _stokenExpiresAtUnix = 0;
         _ltoken = string.Empty;
         _ltokenExpiresAtUnix = 0;
+        _boundDeviceId = string.Empty;
         _accountStatus = "unknown";
         _isLocked = false;
         _lockedAt = null;

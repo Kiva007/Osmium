@@ -64,6 +64,9 @@ public sealed class RemotePowerActionOutcome
 public sealed class EngineService : IDisposable
 {
     private readonly OsmiumLogDelegate _nativeLogDelegate;
+    private readonly Timer _ltokenRefreshTimer;
+    private int _rotatingWsAuth;
+    private long _lastWsAuthRotateTickMs;
     private bool _initialized;
     private int _disposed;
 
@@ -131,6 +134,8 @@ public sealed class EngineService : IDisposable
         QuickLaunch = new QuickLaunchHostService(SettingsService, AccountService, Signaling, Coordinator, Logging);
 
         AccountService.DeviceRemoved += deviceId => DeviceWallpapers.RemoveWallpaper(deviceId);
+        AccountService.CanAdoptDeviceId = deviceId => !Signaling.IsDeviceIdRejectedForAuth(deviceId);
+        AccountService.LoginSessionApplied += () => Signaling.ClearRejectedAuthDeviceId();
 
         Signaling.AccountDevicesSyncReceived += devices =>
             AccountService.UpdateSameAccountDevicesFromPush(devices);
@@ -142,7 +147,10 @@ public sealed class EngineService : IDisposable
             SettingsService.AdoptAssignedDeviceId(newDeviceId, newDeviceSecret);
 
         SettingsService.DeviceIdChanged += newDeviceId =>
-            Signaling.UpdateDeviceIdentity(newDeviceId, SettingsService.Identity.DeviceSecret);
+            Signaling.UpdateDeviceIdentity(
+                newDeviceId,
+                SettingsService.Identity.DeviceSecret,
+                AccountService.CurrentLtoken);
 
         Signaling.PowerCommandReceived += RemotePower.HandlePowerCommand;
         Signaling.PowerWolRelayReceived += RemotePower.HandleWolRelay;
@@ -154,20 +162,41 @@ public sealed class EngineService : IDisposable
             _ = SyncSignalingStatusAsync();
         };
 
-        Signaling.Registered += () =>
+        Signaling.AccountAuthStatusChanged += authed =>
         {
-            if (AccountService.IsLoggedIn)
+            if (!authed && AccountService.IsLoggedIn)
             {
-                if (!AccountService.HasLtoken)
+                if (Signaling.IsDeviceIdRejectedForAuth(AccountService.BoundDeviceId))
                 {
-                    _ = AccountService.InitializeOnStartupAsync();
+                    Logging.Warn(
+                        $"Skipping automatic signaling auth refresh: account session device ID {AccountService.BoundDeviceId} was rejected by signaling server");
+                    return;
                 }
-                else
+
+                long nowTick = Environment.TickCount64;
+                long lastTick = Volatile.Read(ref _lastWsAuthRotateTickMs);
+                if (lastTick == 0 || nowTick - lastTick >= 15_000)
                 {
-                    _ = AccountService.RefreshDevicesAsync();
+                    _ = EnsureFreshLtokenForSignalingAsync();
                 }
             }
+            else if (authed && AccountService.IsLoggedIn)
+            {
+                _ = AccountService.RefreshDevicesAsync();
+            }
         };
+
+        _ltokenRefreshTimer = new Timer(_ =>
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            if (!AccountService.IsLoggedIn) return;
+            if (Signaling.IsDeviceIdRejectedForAuth(AccountService.BoundDeviceId)) return;
+            if (AccountService.IsLtokenExpiringSoon ||
+                (Signaling.State == SignalingConnectionState.Connected && !Signaling.IsAccountAuthenticated))
+            {
+                _ = EnsureFreshLtokenForSignalingAsync();
+            }
+        }, null, TimeSpan.FromMinutes(6), TimeSpan.FromMinutes(6));
 
         _nativeLogDelegate = message => Logging.RawNative(message);
     }
@@ -376,10 +405,37 @@ public sealed class EngineService : IDisposable
         return NativeMethods.Osmium_AddGamepadMapping(mapping) != 0;
     }
 
+    private async Task EnsureFreshLtokenForSignalingAsync()
+    {
+        if (!AccountService.IsLoggedIn) return;
+        if (Signaling.IsDeviceIdRejectedForAuth(AccountService.BoundDeviceId)) return;
+        if (Interlocked.CompareExchange(ref _rotatingWsAuth, 1, 0) != 0) return;
+
+        Volatile.Write(ref _lastWsAuthRotateTickMs, Environment.TickCount64);
+        try
+        {
+            var res = await AccountService.RotateLtokenAsync();
+            if (res.Ok && AccountService.HasLtoken)
+            {
+                await Signaling.UpdateAuthTokenAsync(AccountService.CurrentLtoken);
+                _ = AccountService.RefreshDevicesAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.Warn($"Signaling auth token refresh failed: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _rotatingWsAuth, 0);
+        }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
+        _ltokenRefreshTimer.Dispose();
         QuickLaunch.Dispose();
         Coordinator.Dispose();
         Signaling.Dispose();

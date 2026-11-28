@@ -483,6 +483,13 @@ public sealed class AccountLtokenIssueData
         get;
         set;
     }
+
+    [JsonPropertyName("device_id")]
+    public string? DeviceId
+    {
+        get;
+        set;
+    }
 }
 
 public sealed class AccountStatusData

@@ -682,13 +682,38 @@ public sealed partial class P2PCoordinator : IDisposable
         CancellationToken ct = default)
         => ConnectToRemoteAsync(targetDeviceId, string.Empty, ct, sameAccountConnect: true, viewOnly: viewOnly);
 
+    private async Task<bool> RefreshSignalingAuthAsync(CancellationToken ct)
+    {
+        if (!_account.IsLoggedIn) return false;
+        if (_signaling.IsDeviceIdRejectedForAuth(_account.BoundDeviceId))
+        {
+            _log.Warn(
+                $"Skipping connect auth refresh: account device ID {_account.BoundDeviceId} was rejected by signaling server");
+            return false;
+        }
+
+        var rotate = await _account.RotateLtokenAsync();
+        if (!rotate.Ok || !_account.HasLtoken) return false;
+        if (_signaling.IsDeviceIdRejectedForAuth(_account.BoundDeviceId)) return false;
+
+        await _signaling.UpdateAuthTokenAsync(_account.CurrentLtoken);
+        if (_signaling.State == SignalingConnectionState.Connected && !_signaling.IsAccountAuthenticated)
+        {
+            await _signaling.WaitForAccountAuthAsync(TimeSpan.FromSeconds(3), ct);
+        }
+
+        return _account.IsLoggedIn && _account.HasLtoken &&
+               !_signaling.IsDeviceIdRejectedForAuth(_account.BoundDeviceId);
+    }
+
     public async Task<(bool success, string message)> ConnectToRemoteAsync(
         string targetDeviceId,
         string accessCode,
         CancellationToken ct = default,
         bool sameAccountConnect = false,
         bool viewOnly = false,
-        bool captchaRetried = false)
+        bool captchaRetried = false,
+        bool authRetried = false)
     {
         if (IsHostStreaming)
         {
@@ -713,10 +738,30 @@ public sealed partial class P2PCoordinator : IDisposable
             return (false, Tr("Conn_Offline", "Device is offline; please check network connection or server URL"));
         }
 
-        if (!_account.IsLoggedIn || !await _account.EnsureAuthenticatedAsync())
+        if (!_account.IsLoggedIn)
         {
             return (false,
                 Tr("Conn_AccountRequired", "Please sign in to an Osmium account before initiating remote control"));
+        }
+
+        if (!authRetried && (_account.IsLtokenExpiringSoon || !_signaling.IsAccountAuthenticated))
+        {
+            await RefreshSignalingAuthAsync(ct);
+        }
+        else if (!await _account.EnsureAuthenticatedAsync())
+        {
+            return (false,
+                Tr("Conn_AccountRequired", "Please sign in to an Osmium account before initiating remote control"));
+        }
+
+        if (!_account.IsLoggedIn || !_account.HasLtoken)
+        {
+            return (false, Tr("Acc_ErrAuthRequired", "Session expired; please sign in again"));
+        }
+
+        if (_signaling.IsDeviceIdRejectedForAuth(_account.BoundDeviceId) && !_signaling.IsAccountAuthenticated)
+        {
+            return (false, Tr("Acc_ErrAuthRequired", "Session expired; please sign in again"));
         }
 
         if (_account.IsLocked)
@@ -858,8 +903,7 @@ public sealed partial class P2PCoordinator : IDisposable
                         {
                             case OsmiumErrorCode.AccountAuthRequired:
                                 return (true,
-                                    Tr("Conn_AccountRequired",
-                                        "Please sign in to an Osmium account before initiating remote control"));
+                                    Tr("Acc_ErrAuthRequired", "Session expired; please sign in again"));
                             case OsmiumErrorCode.AccountLocked:
                                 return (true, Tr("Acc_ErrLocked", "Account is currently locked"));
                             case OsmiumErrorCode.BlacklistedByHost:
@@ -910,6 +954,35 @@ public sealed partial class P2PCoordinator : IDisposable
                         : (true, Tr("Conn_Rejected", "Connection rejected {0}: {1}", rej.Code, rej.Reason));
                 }
 
+                void ReleasePreTransportsForRetry()
+                {
+                    if (preTransportTask != null)
+                    {
+                        var orphanTask = preTransportTask;
+                        preTransportTask = null;
+                        _ = orphanTask.ContinueWith(t =>
+                        {
+                            if (t.IsCompletedSuccessfully && t.Result.Handle != IntPtr.Zero)
+                            {
+                                NativeMethods.Osmium_DestroyTransport(t.Result.Handle);
+                            }
+                        }, TaskScheduler.Default);
+                    }
+
+                    if (preAudioTransportTask != null)
+                    {
+                        var orphanAudioTask = preAudioTransportTask;
+                        preAudioTransportTask = null;
+                        _ = orphanAudioTask.ContinueWith(t =>
+                        {
+                            if (t.IsCompletedSuccessfully && t.Result.Handle != IntPtr.Zero)
+                            {
+                                NativeMethods.Osmium_DestroyTransport(t.Result.Handle);
+                            }
+                        }, TaskScheduler.Default);
+                    }
+                }
+
                 ConnectChallengeEventArgs challenge;
                 using (var challengeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
@@ -920,7 +993,30 @@ public sealed partial class P2PCoordinator : IDisposable
                     if (finished == rejectTcs.Task)
                     {
                         var rej = await rejectTcs.Task;
-                        bool isCaptchaReject = int.TryParse(rej.Code, out int rejNum) &&
+                        bool hasNumericCode = int.TryParse(rej.Code, out int rejNum);
+                        if (!authRetried &&
+                            hasNumericCode &&
+                            rejNum == OsmiumErrorCode.AccountAuthRequired &&
+                            _account.IsLoggedIn)
+                        {
+                            _log.Warn(
+                                "Connect rejected with AccountAuthRequired (2010); refreshing ltoken and retrying once");
+                            bool refreshed = await RefreshSignalingAuthAsync(ct);
+                            if (refreshed)
+                            {
+                                ReleasePreTransportsForRetry();
+                                return await ConnectToRemoteAsync(
+                                    targetDeviceId,
+                                    accessCode,
+                                    ct,
+                                    sameAccountConnect,
+                                    viewOnly,
+                                    captchaRetried,
+                                    authRetried: true);
+                            }
+                        }
+
+                        bool isCaptchaReject = hasNumericCode &&
                                                rejNum == OsmiumErrorCode.CaptchaRequired;
                         if (!captchaRetried &&
                             isCaptchaReject &&
@@ -932,13 +1028,15 @@ public sealed partial class P2PCoordinator : IDisposable
                             bool solved = await SolveRemoteCaptchaAsync(rej.Challenge);
                             if (solved)
                             {
+                                ReleasePreTransportsForRetry();
                                 return await ConnectToRemoteAsync(
                                     targetDeviceId,
                                     accessCode,
                                     ct,
                                     sameAccountConnect,
                                     viewOnly,
-                                    captchaRetried: true);
+                                    captchaRetried: true,
+                                    authRetried: authRetried);
                             }
 
                             return (false, Tr("Conn_CaptchaCancelled", "Security verification was canceled"));

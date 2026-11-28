@@ -77,10 +77,41 @@ public sealed partial class SignalingClient : IDisposable
                                       dr.ValueKind == JsonValueKind.True;
                     bool useFallbackSecret = root.TryGetProperty("useFallbackSecret", out var ufs) &&
                                              ufs.ValueKind == JsonValueKind.True;
-                    if (assignedId.Length is >= 6 and <= 12 &&
-                        (reassigned || !string.Equals(assignedId, _deviceId, StringComparison.Ordinal)))
+                    bool accountAuthed = root.TryGetProperty("accountAuthenticated", out var aa) &&
+                                         aa.ValueKind == JsonValueKind.True;
+
+                    string requestedId = _lastRegisterDeviceId;
+                    string sentRegisterLtoken = _lastRegisterLtoken;
+                    bool isStalePreviousAck = !reassigned &&
+                                              !string.IsNullOrEmpty(assignedId) &&
+                                              !string.Equals(assignedId, _deviceId, StringComparison.Ordinal) &&
+                                              !string.Equals(assignedId, requestedId, StringComparison.Ordinal) &&
+                                              string.Equals(assignedId, _previousRegisterDeviceId,
+                                                  StringComparison.Ordinal);
+                    if (isStalePreviousAck)
+                    {
+                        _log.Info(
+                            $"Ignoring stale signaling registered ack for {assignedId} (pending registration is {_deviceId})");
+                        break;
+                    }
+
+                    bool serverReassigned = assignedId.Length is >= 6 and <= 12 &&
+                                            (reassigned || (!string.IsNullOrEmpty(requestedId) &&
+                                                            !string.Equals(assignedId, requestedId,
+                                                                StringComparison.Ordinal)));
+
+                    if (serverReassigned)
                     {
                         string? rotatedSecret = null;
+                        if (!string.IsNullOrEmpty(requestedId) &&
+                            !string.IsNullOrEmpty(sentRegisterLtoken) &&
+                            !accountAuthed)
+                        {
+                            _rejectedAuthDeviceId = requestedId;
+                            _log.Warn(
+                                $"Signaling server reassigned device ID from {requestedId} to {assignedId} despite active account token (accountAuthenticated=False)");
+                        }
+
                         _deviceId = assignedId;
                         if (useFallbackSecret && !string.IsNullOrWhiteSpace(_pendingFallbackDeviceSecret))
                         {
@@ -91,6 +122,17 @@ public sealed partial class SignalingClient : IDisposable
                         _log.Info(
                             $"Signaling server reassigned device ID to {_deviceId} (secretRotated={rotatedSecret != null})");
                         DeviceIdReassigned?.Invoke(_deviceId, rotatedSecret);
+                    }
+                    else if (assignedId.Length is >= 6 and <= 12 &&
+                             !string.Equals(assignedId, _deviceId, StringComparison.Ordinal))
+                    {
+                        _isTransportRegistered = true;
+                        _accountAuthenticated = false;
+                        _registerInFlight = false;
+                        _log.Info(
+                            $"Re-registering signaling socket with updated device ID {_deviceId} (previous ack was for {assignedId})");
+                        _ = ReRegisterActiveSocketAsync();
+                        break;
                     }
 
                     if (root.TryGetProperty("stunHost", out var sh) && sh.ValueKind == JsonValueKind.String)
@@ -103,16 +145,59 @@ public sealed partial class SignalingClient : IDisposable
                                                cd.ValueKind == JsonValueKind.Number
                         ? Math.Max(0, cd.GetInt32())
                         : 0;
+                    _registerInFlight = false;
                     _isTransportRegistered = true;
+                    _accountAuthenticated = accountAuthed;
+                    if (accountAuthed)
+                    {
+                        _rejectedAuthDeviceId = string.Empty;
+                    }
+
                     LastError = string.Empty;
                     Interlocked.Exchange(ref _consecutiveFailures, 0);
                     CompletePendingRegister(true);
                     CompletePendingPong(true);
                     SetState(SignalingConnectionState.Connected, $"Connected ({ObservedPublicIp})");
+
+                    bool tokenChangedInFlight = !string.Equals(_ltoken, _registeredLtoken, StringComparison.Ordinal);
+                    if (tokenChangedInFlight)
+                    {
+                        if (string.IsNullOrEmpty(_ltoken))
+                        {
+                            _accountAuthenticated = false;
+                        }
+
+                        _registeredLtoken = _ltoken;
+                        _ = SendJsonAsync(new
+                        {
+                            type = "auth_update",
+                            ltoken = _ltoken
+                        });
+                    }
+
                     Registered?.Invoke();
+                    if (!tokenChangedInFlight)
+                    {
+                        AccountAuthStatusChanged?.Invoke(_accountAuthenticated);
+                    }
+
                     ConnectCooldownUpdated?.Invoke(registeredCooldownMs, "REGISTERED");
                     _log.Info(
-                        $"Registered on signaling server as {_deviceId} (STUN {AdvertisedStunHost}:{AdvertisedStunPort})");
+                        $"Registered on signaling server as {_deviceId} (accountAuthenticated={_accountAuthenticated}, STUN {AdvertisedStunHost}:{AdvertisedStunPort})");
+                    break;
+                }
+                case "auth_updated":
+                {
+                    bool accountAuthed = root.TryGetProperty("accountAuthenticated", out var aa) &&
+                                         aa.ValueKind == JsonValueKind.True;
+                    _accountAuthenticated = accountAuthed;
+                    if (accountAuthed)
+                    {
+                        _rejectedAuthDeviceId = string.Empty;
+                    }
+
+                    _log.Info($"Signaling auth updated (accountAuthenticated={_accountAuthenticated})");
+                    AccountAuthStatusChanged?.Invoke(_accountAuthenticated);
                     break;
                 }
                 case "connect_cooldown":
@@ -131,6 +216,13 @@ public sealed partial class SignalingClient : IDisposable
                 }
                 case "account_devices_sync":
                 {
+                    if (!string.IsNullOrEmpty(_ltoken) && !_accountAuthenticated)
+                    {
+                        _accountAuthenticated = true;
+                        _rejectedAuthDeviceId = string.Empty;
+                        AccountAuthStatusChanged?.Invoke(true);
+                    }
+
                     if (root.TryGetProperty("devices", out var devsEl) && devsEl.ValueKind == JsonValueKind.Array)
                     {
                         var list = devsEl.Deserialize<List<AccountDeviceDto>>(JsonOpts) ?? [];
@@ -1205,13 +1297,21 @@ public sealed partial class SignalingClient : IDisposable
 
                 _ws = ws;
                 _isTransportRegistered = false;
+                _accountAuthenticated = false;
+                _registerInFlight = true;
                 var registerTcs = BeginPendingRegister();
                 var profile = _powerProfile;
+                string reqDeviceId = _deviceId;
+                string reqLtoken = _ltoken;
+                _previousRegisterDeviceId = _lastRegisterDeviceId;
+                _lastRegisterDeviceId = reqDeviceId;
+                _lastRegisterLtoken = reqLtoken;
+                _registeredLtoken = reqLtoken;
                 _pendingFallbackDeviceSecret = DeviceIdentity.GenerateDeviceSecret();
                 bool registerSent = await SendJsonAsync(ws, new
                 {
                     type = "register",
-                    deviceId = _deviceId,
+                    deviceId = reqDeviceId,
                     deviceSecret = _deviceSecret,
                     fallbackDeviceSecret = _pendingFallbackDeviceSecret,
                     instanceId = _instanceId,
@@ -1221,7 +1321,7 @@ public sealed partial class SignalingClient : IDisposable
                     allowQuickLaunch = _allowQuickLaunch,
                     clientVersion = AppVersionInfo.Current,
                     osVersion = Environment.OSVersion.VersionString,
-                    ltoken = _ltoken,
+                    ltoken = reqLtoken,
                     powerProfile = profile == null
                         ? null
                         : new
@@ -1234,6 +1334,7 @@ public sealed partial class SignalingClient : IDisposable
                 }, ct);
                 if (!registerSent)
                 {
+                    _registerInFlight = false;
                     throw new IOException("Failed to send register payload");
                 }
 
@@ -1287,6 +1388,8 @@ public sealed partial class SignalingClient : IDisposable
                 if (activeWs != null && ReferenceEquals(_ws, activeWs))
                 {
                     _isTransportRegistered = false;
+                    _accountAuthenticated = false;
+                    _registerInFlight = false;
                     Interlocked.CompareExchange(ref _ws, null, activeWs);
                 }
             }

@@ -28,6 +28,8 @@ public sealed partial class AccountService : IDisposable
     private readonly LoggingService _log;
     private readonly HttpClient _httpClient;
     private readonly SemaphoreSlim _authLock = new(1, 1);
+    private readonly object _rotateInFlightLock = new();
+    private Task<AccountApiResult<AccountLtokenIssueData>>? _rotateInFlight;
     private readonly string _sessionFilePath;
     private readonly object _devicesLock = new();
 
@@ -40,6 +42,7 @@ public sealed partial class AccountService : IDisposable
     private long _stokenExpiresAtUnix;
     private string _ltoken = string.Empty;
     private long _ltokenExpiresAtUnix;
+    private string _boundDeviceId = string.Empty;
     private string _accountStatus = "unknown";
     private bool _isLocked;
     private string? _lockedAt;
@@ -55,6 +58,13 @@ public sealed partial class AccountService : IDisposable
         set;
     }
 
+    public Func<string, bool>? CanAdoptDeviceId
+    {
+        get;
+        set;
+    }
+
+    public event Action? LoginSessionApplied;
     public event Action? SessionChanged;
     public event Action<IReadOnlyList<AccountDeviceDto>>? SameAccountDevicesChanged;
     public event Action<string>? DeviceRemoved;
@@ -84,6 +94,10 @@ public sealed partial class AccountService : IDisposable
 
     public bool IsLoggedIn => !string.IsNullOrWhiteSpace(_stoken) && !IsStokenExpiredLocally();
     public bool HasLtoken => !string.IsNullOrWhiteSpace(_ltoken) && !IsLtokenExpiredLocally();
+    public bool IsLtokenExpiringSoon => !HasLtoken ||
+                                        (_ltokenExpiresAtUnix > 0 &&
+                                         DateTimeOffset.UtcNow.ToUnixTimeSeconds() >= _ltokenExpiresAtUnix - 180);
+    public string BoundDeviceId => _boundDeviceId;
     public string CurrentUserId => _userId;
     public string CurrentEmail => _email;
     public string CurrentRecoveryEmail => _recoveryEmail;
@@ -480,15 +494,9 @@ public sealed partial class AccountService : IDisposable
 
     public void ApplyLoginSession(string email, AccountLoginSessionData loginData)
     {
-        if (!string.IsNullOrWhiteSpace(loginData.DeviceId))
-        {
-            string normAssigned = DeviceIdentity.NormalizeDeviceId(loginData.DeviceId);
-            if (normAssigned.Length is >= 6 and <= 12 &&
-                !string.Equals(normAssigned, _settings.Identity.DeviceId, StringComparison.Ordinal))
-            {
-                _settings.AdoptAssignedDeviceId(normAssigned);
-            }
-        }
+        string normAssigned = !string.IsNullOrWhiteSpace(loginData.DeviceId)
+            ? DeviceIdentity.NormalizeDeviceId(loginData.DeviceId)
+            : string.Empty;
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         _userId = loginData.UserId;
@@ -504,6 +512,7 @@ public sealed partial class AccountService : IDisposable
         _stokenExpiresAtUnix = loginData.StokenExpiresIn > 0 ? now + loginData.StokenExpiresIn : 0;
         _ltoken = loginData.Ltoken;
         _ltokenExpiresAtUnix = loginData.LtokenExpiresIn > 0 ? now + loginData.LtokenExpiresIn : 0;
+        _boundDeviceId = normAssigned.Length is >= 6 and <= 12 ? normAssigned : _settings.Identity.DeviceId;
         _accountStatus = string.IsNullOrWhiteSpace(loginData.AccountStatus)
             ? (loginData.Locked ? "locked" : "active")
             : loginData.AccountStatus;
@@ -511,15 +520,40 @@ public sealed partial class AccountService : IDisposable
         _lockedAt = loginData.LockedAt;
 
         SavePersistedSession();
+        LoginSessionApplied?.Invoke();
+
+        if (normAssigned.Length is >= 6 and <= 12 &&
+            !string.Equals(normAssigned, _settings.Identity.DeviceId, StringComparison.Ordinal))
+        {
+            _settings.AdoptAssignedDeviceId(normAssigned);
+        }
+
         SessionChanged?.Invoke();
         _ = RefreshDevicesAsync();
     }
 
     public Task<AccountApiResult<AccountLtokenIssueData>> RotateLtokenAsync()
-        => RotateLtokenInternalAsync(staleLtoken: null);
+    {
+        lock (_rotateInFlightLock)
+        {
+            if (_rotateInFlight is { IsCompleted: false } existing)
+            {
+                return existing;
+            }
+
+            var task = RotateLtokenInternalAsync(staleLtoken: null);
+            _rotateInFlight = task;
+            return task;
+        }
+    }
 
     private async Task<AccountApiResult<AccountLtokenIssueData>> RotateLtokenInternalAsync(string? staleLtoken)
     {
+        string? deviceIdToAdopt = null;
+        bool sessionUpdated = false;
+        bool clearSessionOnForbidden = false;
+        AccountApiResult<AccountLtokenIssueData> result;
+
         await _authLock.WaitAsync();
         try
         {
@@ -547,12 +581,14 @@ public sealed partial class AccountService : IDisposable
                         LockedAt = _lockedAt,
                         HasEmail = _hasEmail,
                         HasPassword = _hasPassword,
-                        TwoFaEnabled = _twoFaEnabled
+                        TwoFaEnabled = _twoFaEnabled,
+                        DeviceId = _boundDeviceId
                     }
                 };
             }
 
-            if (string.IsNullOrWhiteSpace(_stoken) || IsStokenExpiredLocally())
+            string usedStoken = _stoken;
+            if (string.IsNullOrWhiteSpace(usedStoken) || IsStokenExpiredLocally())
             {
                 ClearSessionState(clearEmail: false);
                 return UnauthorizedResult<AccountLtokenIssueData>();
@@ -561,7 +597,7 @@ public sealed partial class AccountService : IDisposable
             var raw = await SendWithTransientRetryAsync(() =>
             {
                 var req = new HttpRequestMessage(HttpMethod.Post, ResolveServiceUri("/api/auth/ltoken"));
-                req.Headers.Add("X-SToken", _stoken);
+                req.Headers.Add("X-SToken", usedStoken);
                 req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
                 return req;
             }, retryOnTransientFailure: true);
@@ -572,6 +608,11 @@ public sealed partial class AccountService : IDisposable
             }
 
             var parsed = ParseEnvelope<AccountLtokenIssueData>(raw.StatusCode, raw.Body, raw.RetryAfter);
+            if (!string.Equals(_stoken, usedStoken, StringComparison.Ordinal))
+            {
+                return UnauthorizedResult<AccountLtokenIssueData>();
+            }
+
             if (parsed.Ok && parsed.Data != null && !string.IsNullOrWhiteSpace(parsed.Data.Ltoken))
             {
                 long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -594,20 +635,52 @@ public sealed partial class AccountService : IDisposable
                 _isLocked = parsed.Data.Locked ||
                             string.Equals(_accountStatus, "locked", StringComparison.OrdinalIgnoreCase);
                 _lockedAt = parsed.Data.LockedAt;
+
+                string normAssigned = !string.IsNullOrWhiteSpace(parsed.Data.DeviceId)
+                    ? DeviceIdentity.NormalizeDeviceId(parsed.Data.DeviceId)
+                    : string.Empty;
+                if (normAssigned.Length is >= 6 and <= 12)
+                {
+                    _boundDeviceId = normAssigned;
+                    if (!string.Equals(normAssigned, _settings.Identity.DeviceId, StringComparison.Ordinal) &&
+                        (CanAdoptDeviceId == null || CanAdoptDeviceId(normAssigned)))
+                    {
+                        deviceIdToAdopt = normAssigned;
+                    }
+                }
+
                 SavePersistedSession();
-                SessionChanged?.Invoke();
+                sessionUpdated = true;
             }
             else if (raw.StatusCode == 403)
             {
-                ClearSessionState(clearEmail: false);
+                clearSessionOnForbidden = true;
             }
 
-            return parsed;
+            result = parsed;
         }
         finally
         {
             _authLock.Release();
         }
+
+        if (clearSessionOnForbidden)
+        {
+            ClearSessionState(clearEmail: false);
+        }
+        else if (sessionUpdated)
+        {
+            if (!string.IsNullOrEmpty(deviceIdToAdopt))
+            {
+                _log.Info(
+                    $"Syncing local device ID {_settings.Identity.DeviceId} -> {deviceIdToAdopt} from account session");
+                _settings.AdoptAssignedDeviceId(deviceIdToAdopt);
+            }
+
+            SessionChanged?.Invoke();
+        }
+
+        return result;
     }
 
     public async Task<AccountApiResult<object>> LogoutAsync(bool revokeAll = false)
