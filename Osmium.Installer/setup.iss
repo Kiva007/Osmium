@@ -105,6 +105,10 @@ Filename: "{app}\{#AppExe}"; Parameters: "--uninstall-drivers"; Flags: runhidden
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\Cache"
 Type: files; Name: "{app}\resources.pri"
+Type: files; Name: "{app}\avcodec-63.dll"
+Type: files; Name: "{app}\avutil-61.dll"
+Type: files; Name: "{app}\swscale-10.dll"
+Type: files; Name: "{app}\swresample-7.dll"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\Cache"

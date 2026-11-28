@@ -493,6 +493,7 @@ gemini-debug.log
 native/build/
 native/bin/
 native/lib/
+native/deps/ffmpeg/
 native/osmium-engine/obj/
 CMakeFiles/
 CMakeCache.txt

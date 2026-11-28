@@ -12,7 +12,6 @@ concurrency:
 
 env:
   BUILD_CONFIGURATION: Release
-  FFMPEG_DOWNLOAD_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-gpl-shared-9.0.zip
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
@@ -63,41 +62,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare FFmpeg runtime DLLs
+      - name: Prepare FFmpeg SDK
         shell: pwsh
         run: |
-          $binDir = "native\deps\ffmpeg\bin"
-          $required = @("avcodec-63.dll", "avutil-61.dll", "swscale-10.dll", "swresample-7.dll")
-
-          $missing = $required | Where-Object { -not (Test-Path (Join-Path $binDir $_)) }
-          if ($missing.Count -eq 0) {
-              Write-Output "All required FFmpeg runtime DLLs already exist in $binDir"
-              exit 0
-          }
-
-          Write-Output "Downloading FFmpeg shared runtime DLLs from $env:FFMPEG_DOWNLOAD_URL"
-          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-shared.zip"
-          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-shared"
-
-          curl.exe -fSL --retry 3 --retry-delay 5 -o $zipPath $env:FFMPEG_DOWNLOAD_URL
-          if ($LASTEXITCODE -ne 0) {
-              Write-Output "::error::Failed to download FFmpeg shared build archive"
-              exit 1
-          }
-
-          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
-          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-
-          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-          foreach ($dll in $required) {
-              $found = Get-ChildItem -Path $extractDir -Filter $dll -Recurse -File | Select-Object -First 1
-              if (-not $found) {
-                  Write-Output "::error::Required FFmpeg runtime DLL '$dll' was not found in downloaded archive"
-                  exit 1
-              }
-              Copy-Item -Path $found.FullName -Destination (Join-Path $binDir $dll) -Force
-              Write-Output "Staged $dll ($($found.Length) bytes)"
-          }
+          & scripts/setup-ffmpeg.ps1
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
@@ -114,10 +82,10 @@ jobs:
           $requiredFiles = @(
               "OsmiumEngine.dll",
               "SDL3.dll",
-              "avcodec-63.dll",
-              "avutil-61.dll",
-              "swscale-10.dll",
-              "swresample-7.dll",
+              "avcodec-62.dll",
+              "avutil-60.dll",
+              "swscale-9.dll",
+              "swresample-6.dll",
               "gamecontrollerdb.txt",
               "drivers\usbip2_ude\usbip2_ude.sys"
           )
@@ -183,10 +151,10 @@ jobs:
               "Osmium.exe",
               "OsmiumEngine.dll",
               "SDL3.dll",
-              "avcodec-63.dll",
-              "avutil-61.dll",
-              "swscale-10.dll",
-              "swresample-7.dll",
+              "avcodec-62.dll",
+              "avutil-60.dll",
+              "swscale-9.dll",
+              "swresample-6.dll",
               "gamecontrollerdb.txt",
               "drivers\usbip2_ude\usbip2_ude.sys"
           )

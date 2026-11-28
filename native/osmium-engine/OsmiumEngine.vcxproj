@@ -167,13 +167,33 @@
     </ItemGroup>
 
     <ItemGroup>
-        <NativeRuntimeFile Include="$(ProjectDir)..\deps\ffmpeg\bin\avcodec-63.dll"/>
-        <NativeRuntimeFile Include="$(ProjectDir)..\deps\ffmpeg\bin\avutil-61.dll"/>
-        <NativeRuntimeFile Include="$(ProjectDir)..\deps\ffmpeg\bin\swscale-10.dll"/>
-        <NativeRuntimeFile Include="$(ProjectDir)..\deps\ffmpeg\bin\swresample-7.dll"/>
+        <NativeRuntimeFile Include="$(ProjectDir)..\deps\ffmpeg\bin\avcodec-62.dll"/>
+        <NativeRuntimeFile Include="$(ProjectDir)..\deps\ffmpeg\bin\avutil-60.dll"/>
+        <NativeRuntimeFile Include="$(ProjectDir)..\deps\ffmpeg\bin\swscale-9.dll"/>
+        <NativeRuntimeFile Include="$(ProjectDir)..\deps\ffmpeg\bin\swresample-6.dll"/>
         <NativeRuntimeFile Include="$(ProjectDir)..\deps\SDL_GameControllerDB\gamecontrollerdb.txt"/>
         <NativeDriverFile Include="$(ProjectDir)..\drivers\**\*.*"/>
     </ItemGroup>
+
+    <PropertyGroup>
+        <AutoFetchFfmpeg Condition="'$(AutoFetchFfmpeg)' == ''">true</AutoFetchFfmpeg>
+    </PropertyGroup>
+
+    <Target Name="EnsureFfmpegSdkFiles"
+            BeforeTargets="EnsureFfmpegSdk"
+            Condition="'$(AutoFetchFfmpeg)' == 'true' and (!Exists('$(ProjectDir)..\deps\ffmpeg\bin\avcodec-62.dll') or !Exists('$(ProjectDir)..\deps\ffmpeg\bin\avutil-60.dll') or !Exists('$(ProjectDir)..\deps\ffmpeg\bin\swscale-9.dll') or !Exists('$(ProjectDir)..\deps\ffmpeg\bin\swresample-6.dll') or !Exists('$(ProjectDir)..\deps\ffmpeg\lib\avcodec.lib') or !Exists('$(ProjectDir)..\deps\ffmpeg\lib\avutil.lib') or !Exists('$(ProjectDir)..\deps\ffmpeg\lib\swscale.lib') or !Exists('$(ProjectDir)..\deps\ffmpeg\lib\swresample.lib') or !Exists('$(ProjectDir)..\deps\ffmpeg\include\libavcodec\avcodec.h') or !Exists('$(ProjectDir)..\deps\ffmpeg\include\libavutil\avutil.h') or !Exists('$(ProjectDir)..\deps\ffmpeg\include\libswscale\swscale.h') or !Exists('$(ProjectDir)..\deps\ffmpeg\include\libswresample\swresample.h'))">
+        <Message Text="Missing FFmpeg SDK files in native\deps\ffmpeg\; running scripts\setup-ffmpeg.ps1..." Importance="high"/>
+        <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\..\scripts\setup-ffmpeg.ps1&quot;"/>
+    </Target>
+
+    <Target Name="EnsureFfmpegSdk"
+            BeforeTargets="PrepareForBuild"
+            Condition="'$(AutoFetchFfmpeg)' == 'true'"
+            Inputs="$(ProjectDir)..\..\scripts\setup-ffmpeg.ps1"
+            Outputs="$(ProjectDir)..\deps\ffmpeg\.stamp">
+        <Message Text="Syncing FFmpeg SDK in native\deps\ffmpeg\ via scripts\setup-ffmpeg.ps1..." Importance="high"/>
+        <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\..\scripts\setup-ffmpeg.ps1&quot;"/>
+    </Target>
 
     <Target Name="CopyNativeRuntimeFiles" AfterTargets="Build">
         <Copy SourceFiles="@(NativeRuntimeFile)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"/>
