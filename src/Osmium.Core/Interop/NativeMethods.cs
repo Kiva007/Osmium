@@ -94,6 +94,42 @@ public unsafe struct OsmiumAudioDeviceInfo
     }
 }
 
+[StructLayout(LayoutKind.Sequential, Pack = 8)]
+public unsafe struct OsmiumGpuInfo
+{
+    public int AdapterIndex;
+    public uint VendorId;
+    public uint DeviceId;
+    public uint SubSysId;
+    public uint Revision;
+    public uint LuidLow;
+    public int LuidHigh;
+    public uint DedicatedVideoMemoryMb;
+    public int SupportsHardwareDecode;
+    public int SupportsHardwareEncode;
+    public int IsDefault;
+    private fixed byte _id[96];
+    private fixed byte _name[128];
+
+    public string Id
+    {
+        get
+        {
+            fixed (byte* p = _id)
+                return Utf8FixedHelper.Decode(p, 96);
+        }
+    }
+
+    public string Name
+    {
+        get
+        {
+            fixed (byte* p = _name)
+                return Utf8FixedHelper.Decode(p, 128);
+        }
+    }
+}
+
 [StructLayout(LayoutKind.Sequential, Pack = 8, CharSet = CharSet.Ansi)]
 public struct OsmiumGamepadInfo
 {
@@ -228,6 +264,7 @@ public struct OsmiumHostConfig
     public int CaptureCursor;
     public int AllowRemoteDriverMgmt;
     public int RequireLocalDriverConfirm;
+    [MarshalAs(UnmanagedType.LPUTF8Str)] public string? PreferredEncoderGpuId;
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 8)]
@@ -260,6 +297,7 @@ public struct OsmiumClientConfig
     public int EnableVirtualSpeaker;
     public int EnableVirtualMic;
     [MarshalAs(UnmanagedType.LPUTF8Str)] public string? LocalMicDeviceId;
+    [MarshalAs(UnmanagedType.LPUTF8Str)] public string? PreferredDecoderGpuId;
 }
 
 [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -338,6 +376,9 @@ public static class NativeMethods
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int Osmium_EnumMicDevices([Out] OsmiumAudioDeviceInfo[] outDevices, int maxCount);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int Osmium_EnumGpus([Out] OsmiumGpuInfo[] outGpus, int maxCount);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int Osmium_GetDriverStatus(

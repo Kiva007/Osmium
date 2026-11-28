@@ -1,4 +1,5 @@
 #include "ClientVideoDecoder.h"
+#include "GpuAdapterHelper.h"
 
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -241,6 +242,13 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         if (m_Frame) av_frame_free(&m_Frame);
         if (m_CodecCtx) avcodec_free_context(&m_CodecCtx);
         if (m_HwDeviceCtx) av_buffer_unref(&m_HwDeviceCtx);
+        m_HwDecodeContext.Reset();
+        m_HwDecodeDevice.Reset();
+        m_DecodeOnSeparateGpu = false;
+        m_ActiveDecodeGpuName.clear();
+        m_ActiveRenderGpuId.clear();
+        m_ActiveRenderGpuName.clear();
+        m_ActiveRenderGpuLuid = {};
 
         m_BgBrush.Reset();
         m_TextBrush.Reset();
@@ -296,33 +304,156 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         m_Device.Reset();
     }
 
-    bool ClientVideoDecoder::CreateD3DDevice()
+    std::vector<ClientVideoDecoder::RenderDeviceCandidate> ClientVideoDecoder::BuildRenderDeviceCandidates() const
     {
-        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-        D3D_FEATURE_LEVEL outLevel{};
+        std::vector<RenderDeviceCandidate> candidates;
+        const auto compliantGpus = EnumerateCompliantGpus();
+        const bool preferHwDecode = (m_DecoderPref != 2);
+        const std::string trimmedPref = TrimAscii(m_PreferredGpuId);
+        const bool hasCustomPref = !IsAutoGpuId(trimmedPref);
 
-        HRESULT hr = D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &m_Device, &outLevel, &m_Context);
-
-        if (FAILED(hr))
+        auto appendGpu = [&](const GpuAdapterRecord& g, bool isUserPreferred)
         {
-            flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            hr = D3D11CreateDevice(
-                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-                levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &m_Device, &outLevel, &m_Context);
+            const bool dup = std::any_of(candidates.begin(), candidates.end(), [&](const RenderDeviceCandidate& x)
+            {
+                return !x.useDefaultAdapter && LuidsEqual(x.luid, g.luid);
+            });
+            if (dup) return;
+            RenderDeviceCandidate c{};
+            c.useDefaultAdapter = false;
+            c.isUserPreferred = isUserPreferred;
+            c.supportsHardwareDecode = g.supportsHardwareDecode;
+            c.luid = g.luid;
+            c.id = g.id;
+            c.name = g.name;
+            candidates.push_back(std::move(c));
+        };
+
+        if (hasCustomPref)
+        {
+            if (!IsValidGpuIdFormat(trimmedPref))
+            {
+                OSM_LOG_WARN(
+                    "ClientVideoDecoder: preferred GPU ID '%s' does not match valid specification; automatically falling back to available GPU",
+                    trimmedPref.c_str());
+            }
+            else if (const GpuAdapterRecord* matched = FindGpuById(compliantGpus, trimmedPref))
+            {
+                if (preferHwDecode && !matched->supportsHardwareDecode)
+                {
+                    OSM_LOG_WARN(
+                        "ClientVideoDecoder: preferred GPU '%s' (%s) does not support D3D11 hardware video decoding; trying compliant hardware decode GPUs first",
+                        matched->name.c_str(), matched->id.c_str());
+                    for (const auto& g : compliantGpus)
+                    {
+                        if (g.supportsHardwareDecode) appendGpu(g, false);
+                    }
+                    appendGpu(*matched, true);
+                }
+                else
+                {
+                    appendGpu(*matched, true);
+                }
+            }
+            else
+            {
+                OSM_LOG_WARN(
+                    "ClientVideoDecoder: preferred GPU '%s' is unavailable or non-compliant; automatically falling back to available GPU",
+                    trimmedPref.c_str());
+            }
+
+            if (preferHwDecode)
+            {
+                for (const auto& g : compliantGpus)
+                {
+                    if (g.supportsHardwareDecode) appendGpu(g, false);
+                }
+            }
+            for (const auto& g : compliantGpus)
+            {
+                appendGpu(g, false);
+            }
+
+            RenderDeviceCandidate fallbackDefault{};
+            fallbackDefault.useDefaultAdapter = true;
+            fallbackDefault.name = "System Default";
+            candidates.push_back(std::move(fallbackDefault));
+            return candidates;
         }
-        if (FAILED(hr))
+
+        // Auto mode: prioritize system default hardware GPU first, then other compliant GPUs if needed.
+        RenderDeviceCandidate sysDefault{};
+        sysDefault.useDefaultAdapter = true;
+        sysDefault.name = "System Default";
+        candidates.push_back(std::move(sysDefault));
+
+        if (preferHwDecode)
         {
-            OSM_LOG_ERROR("D3D11CreateDevice failed: 0x%08X", hr);
+            for (const auto& g : compliantGpus)
+            {
+                if (g.supportsHardwareDecode) appendGpu(g, false);
+            }
+        }
+        for (const auto& g : compliantGpus)
+        {
+            appendGpu(g, false);
+        }
+        return candidates;
+    }
+
+    void ClientVideoDecoder::ResetD3DDeviceResources()
+    {
+        m_BgBrush.Reset();
+        m_TextBrush.Reset();
+        m_D2DRenderTarget.Reset();
+        m_TextFormat.Reset();
+        m_DWriteFactory.Reset();
+        m_D2DFactory.Reset();
+        m_BackbufferVpOutView.Reset();
+        m_Vp.Reset();
+        m_VpEnum.Reset();
+        m_VideoContext.Reset();
+        m_VideoDevice.Reset();
+        m_BackbufferRtv.Reset();
+        if (m_IsComposition && m_PanelUnk)
+        {
+            ComPtr<ISwapChainPanelNativeWinUI3> panelNative;
+            if (SUCCEEDED(m_PanelUnk.As(&panelNative)) && panelNative)
+            {
+                panelNative->SetSwapChain(nullptr);
+            }
+        }
+        m_SwapChain.Reset();
+        m_Factory.Reset();
+        m_Context.Reset();
+        m_Device.Reset();
+        m_SwapChainIsHdr = false;
+        m_ActiveRenderGpuLuid = {};
+        m_ActiveRenderGpuId.clear();
+        m_ActiveRenderGpuName.clear();
+    }
+
+    bool ClientVideoDecoder::CreateD3DDeviceForCandidate(const RenderDeviceCandidate& cand, bool requireVideoSupport)
+    {
+        ResetD3DDeviceResources();
+
+        std::string resolvedName;
+        LUID resolvedLuid{};
+        bool ok = false;
+        if (cand.useDefaultAdapter)
+        {
+            ok = CreateD3D11DeviceForDefaultHardware(
+                requireVideoSupport, m_Device, m_Context, &resolvedLuid, &resolvedName);
+        }
+        else
+        {
+            ok = CreateD3D11DeviceForLuid(
+                cand.luid, requireVideoSupport, m_Device, m_Context, &resolvedName);
+            resolvedLuid = cand.luid;
+        }
+        if (!ok || !m_Device || !m_Context)
+        {
             return false;
-        }
-
-        ComPtr<ID3D10Multithread> mt;
-        if (SUCCEEDED(m_Device.As(&mt)))
-        {
-            mt->SetMultithreadProtected(TRUE);
         }
 
         ComPtr<IDXGIDevice> dxgiDevice;
@@ -331,6 +462,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             FAILED(dxgiDevice->GetAdapter(&adapter)) ||
             FAILED(adapter->GetParent(IID_PPV_ARGS(&m_Factory))))
         {
+            ResetD3DDeviceResources();
             return false;
         }
 
@@ -342,6 +474,9 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
         m_Device.As(&m_VideoDevice);
         m_Context.As(&m_VideoContext);
+        m_ActiveRenderGpuLuid = resolvedLuid;
+        m_ActiveRenderGpuId = cand.id;
+        m_ActiveRenderGpuName = !resolvedName.empty() ? resolvedName : cand.name;
 
         // Embedded WinUI3 sessions render OSD in XAML; skip creating D2D/DWrite factories
         // and loading system fonts when running in Composition mode (~25-50ms faster startup).
@@ -361,13 +496,15 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         return true;
     }
 
-    bool ClientVideoDecoder::InitializeRenderer(HWND hwnd, bool enableVsync, int decoderPreference)
+    bool ClientVideoDecoder::InitializeRenderer(HWND hwnd, bool enableVsync, int decoderPreference,
+                                                const std::string& preferredGpuId)
     {
         std::lock_guard<std::mutex> lock(m_RenderMutex);
         m_Hwnd = hwnd;
         m_IsComposition = false;
         m_Vsync.store(enableVsync);
         m_DecoderPref = decoderPreference;
+        m_PreferredGpuId = TrimAscii(preferredGpuId);
 
         RECT rc{};
         if (GetClientRect(hwnd, &rc))
@@ -403,7 +540,8 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         float dpiScale,
         bool enableVsync,
         int decoderPreference,
-        bool enableHdr)
+        bool enableHdr,
+        const std::string& preferredGpuId)
     {
         if (!swapChainPanelUnk) return false;
         std::lock_guard<std::mutex> lock(m_RenderMutex);
@@ -416,6 +554,7 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         m_WindowHeight = std::max(64, heightPx);
         m_Vsync.store(enableVsync);
         m_DecoderPref = decoderPreference;
+        m_PreferredGpuId = TrimAscii(preferredGpuId);
         m_WantHdr.store(enableHdr);
         m_LastSrcHdr = false;
         RefreshClientHdrState(true);
@@ -442,39 +581,71 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
     bool ClientVideoDecoder::InitD3D11Hwnd(HWND hwnd)
     {
-        if (!CreateD3DDevice()) return false;
+        const auto candidates = BuildRenderDeviceCandidates();
+        const bool hasCustomPref = !IsAutoGpuId(m_PreferredGpuId);
+        const bool preferHw = (m_DecoderPref != 2);
 
-        DXGI_SWAP_CHAIN_DESC1 scDesc{};
-        scDesc.Width = static_cast<UINT>(m_WindowWidth);
-        scDesc.Height = static_cast<UINT>(m_WindowHeight);
-        scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        scDesc.SampleDesc.Count = 1;
-        scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scDesc.BufferCount = 2;
-        scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-
-        HRESULT hr = m_Factory->CreateSwapChainForHwnd(m_Device.Get(), hwnd, &scDesc, nullptr, nullptr, &m_SwapChain);
-        if (FAILED(hr))
+        for (int pass = 0; pass < 2; ++pass)
         {
-            OSM_LOG_ERROR("CreateSwapChainForHwnd failed: 0x%08X", hr);
-            return false;
+            const bool requireVideo = (pass == 0) && preferHw;
+            if (pass == 1 && !preferHw) break;
+
+            for (const auto& cand : candidates)
+            {
+                if (!CreateD3DDeviceForCandidate(cand, requireVideo))
+                {
+                    continue;
+                }
+
+                DXGI_SWAP_CHAIN_DESC1 scDesc{};
+                scDesc.Width = static_cast<UINT>(m_WindowWidth);
+                scDesc.Height = static_cast<UINT>(m_WindowHeight);
+                scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                scDesc.SampleDesc.Count = 1;
+                scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                scDesc.BufferCount = 2;
+                scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+                HRESULT hr = m_Factory->CreateSwapChainForHwnd(m_Device.Get(), hwnd, &scDesc, nullptr, nullptr,
+                                                               &m_SwapChain);
+                if (FAILED(hr))
+                {
+                    OSM_LOG_WARN("CreateSwapChainForHwnd failed on GPU '%s': 0x%08X; trying fallback",
+                                 m_ActiveRenderGpuName.c_str(), hr);
+                    ResetD3DDeviceResources();
+                    continue;
+                }
+
+                m_Factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+                ComPtr<ID3D11Texture2D> backbuffer;
+                if (FAILED(m_SwapChain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))) ||
+                    FAILED(m_Device->CreateRenderTargetView(backbuffer.Get(), nullptr, &m_BackbufferRtv)))
+                {
+                    ResetD3DDeviceResources();
+                    continue;
+                }
+
+                if (hasCustomPref && !cand.isUserPreferred)
+                {
+                    OSM_LOG_WARN("ClientVideoDecoder fell back to GPU '%s' (preferred '%s' unavailable/unsupported)",
+                                 m_ActiveRenderGpuName.c_str(), m_PreferredGpuId.c_str());
+                }
+                else
+                {
+                    OSM_LOG_INFO("ClientVideoDecoder HWND renderer initialized on GPU: %s",
+                                 m_ActiveRenderGpuName.c_str());
+                }
+                return true;
+            }
         }
 
-        m_Factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-
-        ComPtr<ID3D11Texture2D> backbuffer;
-        if (FAILED(m_SwapChain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))) ||
-            FAILED(m_Device->CreateRenderTargetView(backbuffer.Get(), nullptr, &m_BackbufferRtv)))
-        {
-            return false;
-        }
-        return true;
+        OSM_LOG_ERROR("ClientVideoDecoder failed to initialize HWND D3D11 renderer on any GPU");
+        return false;
     }
 
     bool ClientVideoDecoder::InitD3D11Composition(IUnknown* panelUnk, bool hdr)
     {
-        if (!CreateD3DDevice()) return false;
-
         m_PanelUnk = panelUnk;
         ComPtr<ISwapChainPanelNativeWinUI3> panelNative;
         HRESULT hrQi = m_PanelUnk.As(&panelNative);
@@ -484,68 +655,107 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             return false;
         }
 
-        DXGI_SWAP_CHAIN_DESC1 scDesc{};
-        scDesc.Width = static_cast<UINT>(m_WindowWidth);
-        scDesc.Height = static_cast<UINT>(m_WindowHeight);
-        scDesc.Format = hdr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-        scDesc.SampleDesc.Count = 1;
-        scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scDesc.BufferCount = 2;
-        scDesc.Scaling = DXGI_SCALING_STRETCH;
-        scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        const auto candidates = BuildRenderDeviceCandidates();
+        const bool hasCustomPref = !IsAutoGpuId(m_PreferredGpuId);
+        const bool preferHw = (m_DecoderPref != 2);
 
-        HRESULT hr = m_Factory->CreateSwapChainForComposition(m_Device.Get(), &scDesc, nullptr, &m_SwapChain);
-        if (FAILED(hr) && hdr)
+        for (int pass = 0; pass < 2; ++pass)
         {
-            scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            hr = m_Factory->CreateSwapChainForComposition(m_Device.Get(), &scDesc, nullptr, &m_SwapChain);
-            hdr = false;
-        }
-        if (FAILED(hr) || !m_SwapChain)
-        {
-            OSM_LOG_ERROR("CreateSwapChainForComposition failed: 0x%08X", hr);
-            return false;
-        }
+            const bool requireVideo = (pass == 0) && preferHw;
+            if (pass == 1 && !preferHw) break;
 
-        m_SwapChainIsHdr = false;
-        ComPtr<IDXGISwapChain3> sc3;
-        if (hdr && SUCCEEDED(m_SwapChain.As(&sc3)))
-        {
-            UINT support = 0;
-            if (SUCCEEDED(sc3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support)) &&
-                (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+            for (const auto& cand : candidates)
             {
-                if (SUCCEEDED(sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
+                if (!CreateD3DDeviceForCandidate(cand, requireVideo))
                 {
-                    m_SwapChainIsHdr = true;
+                    continue;
                 }
+
+                bool tryHdr = hdr;
+                DXGI_SWAP_CHAIN_DESC1 scDesc{};
+                scDesc.Width = static_cast<UINT>(m_WindowWidth);
+                scDesc.Height = static_cast<UINT>(m_WindowHeight);
+                scDesc.Format = tryHdr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+                scDesc.SampleDesc.Count = 1;
+                scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                scDesc.BufferCount = 2;
+                scDesc.Scaling = DXGI_SCALING_STRETCH;
+                scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+                HRESULT hr = m_Factory->CreateSwapChainForComposition(m_Device.Get(), &scDesc, nullptr, &m_SwapChain);
+                if (FAILED(hr) && tryHdr)
+                {
+                    scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    hr = m_Factory->CreateSwapChainForComposition(m_Device.Get(), &scDesc, nullptr, &m_SwapChain);
+                    tryHdr = false;
+                }
+                if (FAILED(hr) || !m_SwapChain)
+                {
+                    OSM_LOG_WARN("CreateSwapChainForComposition failed on GPU '%s': 0x%08X; trying fallback",
+                                 m_ActiveRenderGpuName.c_str(), hr);
+                    ResetD3DDeviceResources();
+                    continue;
+                }
+
+                m_SwapChainIsHdr = false;
+                ComPtr<IDXGISwapChain3> sc3;
+                if (tryHdr && SUCCEEDED(m_SwapChain.As(&sc3)))
+                {
+                    UINT support = 0;
+                    if (SUCCEEDED(sc3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support)) &&
+                        (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+                    {
+                        if (SUCCEEDED(sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)))
+                        {
+                            m_SwapChainIsHdr = true;
+                        }
+                    }
+                }
+
+                ComPtr<IDXGISwapChain2> sc2;
+                if (SUCCEEDED(m_SwapChain.As(&sc2)))
+                {
+                    DXGI_MATRIX_3X2_F scale{};
+                    scale._11 = 1.0f / m_DpiScale;
+                    scale._22 = 1.0f / m_DpiScale;
+                    sc2->SetMatrixTransform(&scale);
+                }
+
+                hr = panelNative->SetSwapChain(m_SwapChain.Get());
+                if (FAILED(hr))
+                {
+                    OSM_LOG_WARN("ISwapChainPanelNative::SetSwapChain failed on GPU '%s': 0x%08X; trying fallback",
+                                 m_ActiveRenderGpuName.c_str(), hr);
+                    ResetD3DDeviceResources();
+                    continue;
+                }
+
+                ComPtr<ID3D11Texture2D> backbuffer;
+                if (FAILED(m_SwapChain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))) ||
+                    FAILED(m_Device->CreateRenderTargetView(backbuffer.Get(), nullptr, &m_BackbufferRtv)))
+                {
+                    ResetD3DDeviceResources();
+                    continue;
+                }
+
+                if (hasCustomPref && !cand.isUserPreferred)
+                {
+                    OSM_LOG_WARN(
+                        "ClientVideoDecoder fell back to GPU '%s' (preferred '%s' unavailable/unsupported)",
+                        m_ActiveRenderGpuName.c_str(), m_PreferredGpuId.c_str());
+                }
+                else
+                {
+                    OSM_LOG_INFO("ClientVideoDecoder Composition renderer initialized on GPU: %s",
+                                 m_ActiveRenderGpuName.c_str());
+                }
+                return true;
             }
         }
 
-        ComPtr<IDXGISwapChain2> sc2;
-        if (SUCCEEDED(m_SwapChain.As(&sc2)))
-        {
-            DXGI_MATRIX_3X2_F scale{};
-            scale._11 = 1.0f / m_DpiScale;
-            scale._22 = 1.0f / m_DpiScale;
-            sc2->SetMatrixTransform(&scale);
-        }
-
-        hr = panelNative->SetSwapChain(m_SwapChain.Get());
-        if (FAILED(hr))
-        {
-            OSM_LOG_ERROR("ISwapChainPanelNative::SetSwapChain failed: 0x%08X", hr);
-            return false;
-        }
-
-        ComPtr<ID3D11Texture2D> backbuffer;
-        if (FAILED(m_SwapChain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))) ||
-            FAILED(m_Device->CreateRenderTargetView(backbuffer.Get(), nullptr, &m_BackbufferRtv)))
-        {
-            return false;
-        }
-        return true;
+        OSM_LOG_ERROR("ClientVideoDecoder failed to initialize Composition D3D11 renderer on any GPU");
+        return false;
     }
 
     bool ClientVideoDecoder::InitQuadRenderer()
@@ -930,6 +1140,58 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         return pixFmts[0];
     }
 
+    bool ClientVideoDecoder::TryOpenHwDecoderOnDevice(
+        const AVCodec* decoder,
+        ID3D11Device* dev,
+        ID3D11DeviceContext* ctx,
+        int width,
+        int height)
+    {
+        if (!decoder || !dev || !ctx) return false;
+
+        AVCodecContext* codecCtx = avcodec_alloc_context3(decoder);
+        if (!codecCtx) return false;
+        codecCtx->width = width;
+        codecCtx->height = height;
+        codecCtx->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
+        codecCtx->flags2 |= AV_CODEC_FLAG2_FAST | AV_CODEC_FLAG2_SHOW_ALL;
+        codecCtx->err_recognition = 0;
+
+        AVBufferRef* hwDev = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+        if (!hwDev)
+        {
+            avcodec_free_context(&codecCtx);
+            return false;
+        }
+        auto* hwCtx = reinterpret_cast<AVHWDeviceContext*>(hwDev->data);
+        auto* d3dCtx = reinterpret_cast<AVD3D11VADeviceContext*>(hwCtx->hwctx);
+        d3dCtx->device = dev;
+        dev->AddRef();
+        d3dCtx->device_context = ctx;
+        ctx->AddRef();
+
+        if (av_hwdevice_ctx_init(hwDev) < 0)
+        {
+            av_buffer_unref(&hwDev);
+            avcodec_free_context(&codecCtx);
+            return false;
+        }
+
+        codecCtx->hw_device_ctx = av_buffer_ref(hwDev);
+        codecCtx->get_format = ClientVideoDecoder::GetHwFormat;
+
+        if (avcodec_open2(codecCtx, decoder, nullptr) < 0)
+        {
+            avcodec_free_context(&codecCtx);
+            av_buffer_unref(&hwDev);
+            return false;
+        }
+
+        m_CodecCtx = codecCtx;
+        m_HwDeviceCtx = hwDev;
+        return true;
+    }
+
     bool ClientVideoDecoder::EnsureDecoder(proto::VideoCodecId codecId, int width, int height, uint8_t colorFlags,
                                            bool isKeyFrame)
     {
@@ -949,6 +1211,10 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
         if (m_CodecCtx) avcodec_free_context(&m_CodecCtx);
         if (m_HwDeviceCtx) av_buffer_unref(&m_HwDeviceCtx);
+        m_HwDecodeContext.Reset();
+        m_HwDecodeDevice.Reset();
+        m_DecodeOnSeparateGpu = false;
+        m_ActiveDecodeGpuName.clear();
 
         AVCodecID avCodecId = AV_CODEC_ID_H264;
         m_CodecName = "H.264";
@@ -963,70 +1229,98 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             m_CodecName = "AV1";
         }
 
-        const AVCodec* decoder = nullptr;
-        if (avCodecId == AV_CODEC_ID_AV1 && m_DecoderPref == 2)
+        const AVCodec* hwDecoder = avcodec_find_decoder(avCodecId);
+        const AVCodec* swDecoder = nullptr;
+        if (avCodecId == AV_CODEC_ID_AV1)
         {
-            decoder = avcodec_find_decoder_by_name("libdav1d");
+            swDecoder = avcodec_find_decoder_by_name("libdav1d");
         }
-        if (!decoder)
+        if (!swDecoder)
         {
-            decoder = avcodec_find_decoder(avCodecId);
+            swDecoder = hwDecoder;
         }
-        if (!decoder)
+        if (!hwDecoder && !swDecoder)
         {
             OSM_LOG_ERROR("FFmpeg decoder not found for codec %s", m_CodecName.c_str());
             return false;
         }
 
-        m_CodecCtx = avcodec_alloc_context3(decoder);
-        if (!m_CodecCtx) return false;
-
-        m_CodecCtx->width = width;
-        m_CodecCtx->height = height;
-        m_CodecCtx->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
-        m_CodecCtx->flags2 |= AV_CODEC_FLAG2_FAST | AV_CODEC_FLAG2_SHOW_ALL;
-        m_CodecCtx->err_recognition = 0;
-
-        bool useHw = (m_DecoderPref != 2);
+        const bool useHw = (m_DecoderPref != 2);
+        const bool isHdr10 = (colorFlags & proto::kVideoFlagHdr) != 0;
+        const bool isYuv444 = (colorFlags & proto::kVideoFlagYuv444) != 0;
         m_IsHardware = false;
+        const AVCodec* openedDecoder = nullptr;
 
-        if (useHw && m_Device && m_VideoDevice)
+        if (useHw && hwDecoder)
         {
-            AVBufferRef* hwDev = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
-            if (hwDev)
-            {
-                auto* hwCtx = reinterpret_cast<AVHWDeviceContext*>(hwDev->data);
-                auto* d3dCtx = reinterpret_cast<AVD3D11VADeviceContext*>(hwCtx->hwctx);
-                d3dCtx->device = m_Device.Get();
-                m_Device->AddRef();
-                d3dCtx->device_context = m_Context.Get();
-                m_Context->AddRef();
+            const bool primarySupportsCodec = m_Device && m_Context && m_VideoDevice &&
+                (isYuv444 || CheckD3D11VideoDeviceDecodeSupport(m_VideoDevice.Get(), codecId, isHdr10));
 
-                if (av_hwdevice_ctx_init(hwDev) >= 0)
+            if (primarySupportsCodec &&
+                TryOpenHwDecoderOnDevice(hwDecoder, m_Device.Get(), m_Context.Get(), width, height))
+            {
+                m_IsHardware = true;
+                m_DecodeOnSeparateGpu = false;
+                m_ActiveDecodeGpuName = m_ActiveRenderGpuName;
+                openedDecoder = hwDecoder;
+            }
+            else if (!isYuv444)
+            {
+                // Primary GPU cannot hardware-decode this codec/bit-depth; automatically fall back
+                // to any other compliant GPU that supports D3D11VA decoding for this stream.
+                const auto compliantGpus = EnumerateCompliantGpus();
+                for (const auto& gpu : compliantGpus)
                 {
-                    m_HwDeviceCtx = hwDev;
-                    m_CodecCtx->hw_device_ctx = av_buffer_ref(m_HwDeviceCtx);
-                    m_CodecCtx->get_format = ClientVideoDecoder::GetHwFormat;
-                    m_IsHardware = true;
-                }
-                else
-                {
-                    av_buffer_unref(&hwDev);
+                    if (LuidsEqual(gpu.luid, m_ActiveRenderGpuLuid)) continue;
+                    const bool gpuSupports =
+                        (codecId == proto::VideoCodecId::H264 && !isHdr10 && gpu.supportsDecodeH264) ||
+                        (codecId == proto::VideoCodecId::HEVC &&
+                            (isHdr10 ? gpu.supportsDecodeHevc10 : gpu.supportsDecodeHevc)) ||
+                        (codecId == proto::VideoCodecId::AV1 &&
+                            (isHdr10 ? gpu.supportsDecodeAv1_10 : gpu.supportsDecodeAv1));
+                    if (!gpuSupports) continue;
+
+                    ComPtr<ID3D11Device> fbDev;
+                    ComPtr<ID3D11DeviceContext> fbCtx;
+                    if (!CreateD3D11DeviceForLuid(gpu.luid, true, fbDev, fbCtx)) continue;
+
+                    if (TryOpenHwDecoderOnDevice(hwDecoder, fbDev.Get(), fbCtx.Get(), width, height))
+                    {
+                        m_HwDecodeDevice = fbDev;
+                        m_HwDecodeContext = fbCtx;
+                        m_DecodeOnSeparateGpu = true;
+                        m_IsHardware = true;
+                        m_ActiveDecodeGpuName = gpu.name;
+                        openedDecoder = hwDecoder;
+                        OSM_LOG_WARN(
+                            "ClientVideoDecoder: render GPU '%s' does not support D3D11VA %s%s; automatically fell back to GPU '%s'",
+                            m_ActiveRenderGpuName.c_str(), m_CodecName.c_str(), isHdr10 ? " 10-bit" : "",
+                            gpu.name.c_str());
+                        break;
+                    }
                 }
             }
         }
 
         if (!m_IsHardware)
         {
+            const AVCodec* decoder = swDecoder ? swDecoder : hwDecoder;
+            m_CodecCtx = avcodec_alloc_context3(decoder);
+            if (!m_CodecCtx) return false;
+            m_CodecCtx->width = width;
+            m_CodecCtx->height = height;
+            m_CodecCtx->flags |= AV_CODEC_FLAG_LOW_DELAY | AV_CODEC_FLAG_OUTPUT_CORRUPT;
+            m_CodecCtx->flags2 |= AV_CODEC_FLAG2_FAST | AV_CODEC_FLAG2_SHOW_ALL;
+            m_CodecCtx->err_recognition = 0;
             m_CodecCtx->thread_count = 4;
             m_CodecCtx->thread_type = FF_THREAD_SLICE;
-        }
 
-        if (avcodec_open2(m_CodecCtx, decoder, nullptr) < 0)
-        {
-            avcodec_free_context(&m_CodecCtx);
-            if (m_HwDeviceCtx) av_buffer_unref(&m_HwDeviceCtx);
-            return false;
+            if (avcodec_open2(m_CodecCtx, decoder, nullptr) < 0)
+            {
+                avcodec_free_context(&m_CodecCtx);
+                return false;
+            }
+            openedDecoder = decoder;
         }
 
         m_CurrentCodec = codecId;
@@ -1036,8 +1330,20 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         m_NeedsKeyframe = false;
         m_DiagNeedsKeyframe.store(false, std::memory_order_relaxed);
         m_ConsecutiveNoOutput = 0;
-        m_DecoderName = std::string(decoder->name) + (m_IsHardware ? " (D3D11VA)" : " (Software)");
-        OSM_LOG_INFO("ClientVideoDecoder opened: %s (%dx%d)", m_DecoderName.c_str(), width, height);
+        if (m_IsHardware)
+        {
+            m_DecoderName = !m_ActiveDecodeGpuName.empty()
+                                ? (std::string(openedDecoder->name) + " (D3D11VA - " + m_ActiveDecodeGpuName + ")")
+                                : (std::string(openedDecoder->name) + " (D3D11VA)");
+        }
+        else
+        {
+            m_DecoderName = std::string(openedDecoder->name) + " (Software)";
+        }
+        OSM_LOG_INFO("ClientVideoDecoder opened: %s (%dx%d, renderGpu=%s, crossGpuDecode=%d)",
+                     m_DecoderName.c_str(), width, height,
+                     m_ActiveRenderGpuName.empty() ? "Default" : m_ActiveRenderGpuName.c_str(),
+                     m_DecodeOnSeparateGpu ? 1 : 0);
         return true;
     }
 
@@ -1157,7 +1463,32 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
             if (m_Frame->format == AV_PIX_FMT_D3D11)
             {
-                if (!PresentD3D11Frame(m_Frame, srcHdr, statsSnapshot, forceImmediatePresent))
+                if (m_DecodeOnSeparateGpu)
+                {
+                    av_frame_unref(m_SwFrame);
+                    const int xferErr = av_hwframe_transfer_data(m_SwFrame, m_Frame, 0);
+                    if (xferErr >= 0)
+                    {
+                        if (!PresentSoftwareFrame(m_SwFrame, srcHdr, statsSnapshot, forceImmediatePresent))
+                        {
+                            const uint32_t swFails = m_DiagPresentSwFails.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (swFails <= 5 || (swFails % 60) == 0)
+                            {
+                                OSM_LOG_WARN("ClientVideoDecoder cross-GPU present failed (swFails=%u)", swFails);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const uint32_t hwFails = m_DiagPresentHwFails.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (hwFails <= 5 || (hwFails % 60) == 0)
+                        {
+                            OSM_LOG_WARN("ClientVideoDecoder cross-GPU hwframe_transfer failed (%d, hwFails=%u)",
+                                         xferErr, hwFails);
+                        }
+                    }
+                }
+                else if (!PresentD3D11Frame(m_Frame, srcHdr, statsSnapshot, forceImmediatePresent))
                 {
                     const uint32_t hwFails = m_DiagPresentHwFails.fetch_add(1, std::memory_order_relaxed) + 1;
                     av_frame_unref(m_SwFrame);

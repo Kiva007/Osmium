@@ -122,6 +122,12 @@ public sealed class EngineService : IDisposable
         private set;
     } = [];
 
+    public IReadOnlyList<OsmiumGpuInfo> Gpus
+    {
+        get;
+        private set;
+    } = [];
+
     public EngineService(string? overrideDataDirectory = null, bool isServiceHostMode = false)
     {
         SettingsService = new SettingsService(overrideDataDirectory, isServiceHostMode);
@@ -218,6 +224,7 @@ public sealed class EngineService : IDisposable
 
             _initialized = true;
             RefreshDisplays();
+            RefreshGpus();
             _ = Task.Run(ProbeCapabilitiesSafe);
 
             ConnectSignaling();
@@ -247,6 +254,22 @@ public sealed class EngineService : IDisposable
         }
     }
 
+    public void RefreshGpus()
+    {
+        if (!_initialized) return;
+
+        try
+        {
+            var gpus = new OsmiumGpuInfo[16];
+            int count = NativeMethods.Osmium_EnumGpus(gpus, gpus.Length);
+            Gpus = count > 0 ? gpus.Take(count).ToArray() : [];
+        }
+        catch (Exception ex)
+        {
+            Logging.Warn($"Failed to enumerate GPUs: {ex.Message}");
+        }
+    }
+
     private void ProbeCapabilitiesSafe()
     {
         if (!_initialized) return;
@@ -271,6 +294,7 @@ public sealed class EngineService : IDisposable
         if (!_initialized) return;
 
         RefreshDisplays();
+        RefreshGpus();
         ProbeCapabilitiesSafe();
     }
 

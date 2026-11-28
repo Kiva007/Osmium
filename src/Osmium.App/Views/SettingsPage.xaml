@@ -686,6 +686,26 @@
 
                         <Border Style="{StaticResource OsmiumGroupedCardContainerStyle}">
                             <StackPanel>
+                                <controls:SettingsRowCard x:Name="RowEncodeGpu" IsGrouped="True" Glyph="&#xF588;">
+                                    <ComboBox x:Name="EncodeGpuCombo"
+                                              Style="{StaticResource OsmiumRowComboBoxStyle}"
+                                              MinWidth="240" MaxWidth="360"
+                                              SelectionChanged="GpuCombo_SelectionChanged" />
+                                </controls:SettingsRowCard>
+
+                                <Border Style="{StaticResource OsmiumHorizontalDividerStyle}" />
+
+                                <controls:SettingsRowCard x:Name="RowDecodeGpu" IsGrouped="True" ShowIcon="False">
+                                    <ComboBox x:Name="DecodeGpuCombo"
+                                              Style="{StaticResource OsmiumRowComboBoxStyle}"
+                                              MinWidth="240" MaxWidth="360"
+                                              SelectionChanged="GpuCombo_SelectionChanged" />
+                                </controls:SettingsRowCard>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource OsmiumGroupedCardContainerStyle}">
+                            <StackPanel>
                                 <controls:SettingsRowCard x:Name="RowPerfOverlay" IsGrouped="True" Glyph="&#xF4C8;">
                                     <ToggleSwitch x:Name="PerfOverlaySwitch"
                                                   Style="{StaticResource OsmiumCompactToggleStyle}"

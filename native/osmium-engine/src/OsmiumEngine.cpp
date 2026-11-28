@@ -4,6 +4,7 @@
 #include "VideoDecodeGate.h"
 #include "OsmiumTransport.h"
 #include "DriverSetupHelper.h"
+#include "GpuAdapterHelper.h"
 #include "UsbIpVirtualDevices.h"
 #include "HostSystemAgent.h"
 #include "HostCapture.h"
@@ -262,6 +263,7 @@ namespace
         std::atomic<OsmiumTransport*> audioTransport{nullptr};
         std::mutex audioAttachMutex;
         OsmiumHostConfig config{};
+        std::string preferredEncoderGpuId;
         OsmiumClientConfig clientProfile{};
         OsmiumHostCallbacks callbacks{};
 
@@ -700,9 +702,10 @@ namespace
                                 : ctx->config.codecPreference;
             // HostCapture tonemaps HDR->SDR and composites the cursor on GPU directly into NV12
             // with zero CPU readback, so zero-copy D3D11 encoding stays active whenever SDR is output.
-            auto* captureDevice = allowGpuEncoderInput && !effectiveHdr ? ctx->capture.GetDevice() : nullptr;
+            auto* captureDevice = !effectiveHdr ? ctx->capture.GetDevice() : nullptr;
             if (!ctx->encoder.Initialize(capW, capH, outW, outH, settings.fps, settings.bitrateKbps, codecPref,
-                                         ctx->config.encoderPreference, effectiveHdr, settings.yuv444, captureDevice))
+                                         ctx->config.encoderPreference, effectiveHdr, settings.yuv444, captureDevice,
+                                         ctx->preferredEncoderGpuId, allowGpuEncoderInput && !effectiveHdr))
             {
                 return false;
             }
@@ -1145,11 +1148,20 @@ namespace
                             if (congLevel == 1) perChunkUs = std::max<uint64_t>(perChunkUs, 155ULL);
                             else if (congLevel >= 2) perChunkUs = std::max<uint64_t>(perChunkUs, 240ULL);
 
-                            const uint64_t maxSpanUs = ep.isKeyFrame
-                                                           ? std::min<uint64_t>(
-                                                               (frameIntervalUs * 85ULL) / 100ULL, 14000ULL)
-                                                           : std::min<uint64_t>(
-                                                               (frameIntervalUs * 72ULL) / 100ULL, 11000ULL);
+                            uint64_t maxSpanUs = ep.isKeyFrame
+                                                     ? std::min<uint64_t>(
+                                                         (frameIntervalUs * 85ULL) / 100ULL, 14000ULL)
+                                                     : std::min<uint64_t>(
+                                                         (frameIntervalUs * 72ULL) / 100ULL, 11000ULL);
+                            // At high FPS (e.g. 144/240fps), frameIntervalUs is only 4-7ms; crushing a
+                            // 300-500KB WAN keyframe into 3.5ms creates a 600-1100Mbps microburst that
+                            // overflows cross-region WAN/router queues and triggers IDR storms.
+                            if (ep.isKeyFrame && !isLanRoute && !isRelayRoute && totalChunks >= 32)
+                            {
+                                const uint64_t wanKeyCapUs = (congLevel >= 1) ? 28000ULL : 20000ULL;
+                                const uint64_t wanKeyTargetUs = static_cast<uint64_t>(totalChunks) * 55ULL;
+                                maxSpanUs = std::max(maxSpanUs, std::min(wanKeyTargetUs, wanKeyCapUs));
+                            }
                             const uint64_t targetSpanUs = paceUdpBurst
                                                               ? std::min<uint64_t>(
                                                                   maxSpanUs,
@@ -1314,7 +1326,12 @@ namespace
                     st.captureHeight = ctx->encoder.GetOutHeight();
                     st.transportRoute = ctx->transport->GetTransportRoute();
                     CopyStringSafe(st.codecName, sizeof(st.codecName), ctx->encoder.GetCodecName());
-                    CopyStringSafe(st.encoderName, sizeof(st.encoderName), ctx->encoder.GetEncoderName());
+                    std::string encDisplay = ctx->encoder.GetEncoderName();
+                    if (!ctx->encoder.GetGpuName().empty() && ctx->encoder.IsHardwareEncoder())
+                    {
+                        encDisplay += " (" + ctx->encoder.GetGpuName() + ")";
+                    }
+                    CopyStringSafe(st.encoderName, sizeof(st.encoderName), encDisplay);
                     CopyStringSafe(st.peerEndpoint, sizeof(st.peerEndpoint), ctx->transport->GetActiveEndpointString());
                     ctx->callbacks.onStatsUpdated(&st);
                 }
@@ -1410,8 +1427,15 @@ namespace
                 {
                     // Cooldown prevents duplicate UDP IDR requests or rapid client retries from
                     // triggering back-to-back giant keyframes that self-congest Wi-Fi/P2P/Relay.
+                    // Scale the floor with peer RTT so a second IDR is not fired while the first
+                    // large keyframe is still in flight on high-RTT WAN links.
                     const int32_t cong = ctx->congestionLevel.load(std::memory_order_relaxed);
-                    const uint64_t cooldownMs = (cong >= 2) ? 750ULL : (cong == 1 ? 500ULL : 280ULL);
+                    const uint64_t peerRttMs = std::max<uint64_t>(
+                        ctx->transport->GetLastRttMs(),
+                        ctx->clientFeedbackRttMs.load(std::memory_order_relaxed));
+                    const uint64_t baseCooldownMs = (cong >= 2) ? 800ULL : (cong == 1 ? 550ULL : 280ULL);
+                    const uint64_t rttFloorMs = std::clamp<uint64_t>(peerRttMs + 160ULL, 280ULL, 900ULL);
+                    const uint64_t cooldownMs = std::max(baseCooldownMs, rttFloorMs);
                     const uint64_t lastKeyMs = ctx->lastKeyFrameEmitMs.load(std::memory_order_relaxed);
                     if (lastKeyMs == 0 || (nowMs - lastKeyMs) >= cooldownMs)
                     {
@@ -1784,12 +1808,27 @@ namespace
 
         if (pending.find(hdr->frameId) == pending.end())
         {
-            while (pending.size() >= 16)
+            // Keep enough in-flight reassembly slots for high-FPS streams (64 frames ~= 267ms at 240fps)
+            // and prefer evicting non-keyframes first so tiny P-frames cannot evict an in-flight IDR.
+            constexpr size_t kMaxPendingReasmFrames = 64;
+            while (pending.size() >= kMaxPendingReasmFrames)
             {
-                auto oldest = pending.begin();
+                auto victim = pending.end();
+                for (auto it = pending.begin(); it != pending.end(); ++it)
+                {
+                    if (!it->second.isKeyFrame)
+                    {
+                        victim = it;
+                        break;
+                    }
+                }
+                if (victim == pending.end())
+                {
+                    victim = pending.begin();
+                }
                 if (diag)
                 {
-                    if (oldest->second.isKeyFrame)
+                    if (victim->second.isKeyFrame)
                     {
                         const uint32_t evK = diag->evictedKey.fetch_add(1, std::memory_order_relaxed) + 1;
                         if (evK <= 5 || (nowMs - diag->lastEvictKeyLogMs) >= 2000ULL)
@@ -1797,8 +1836,8 @@ namespace
                             diag->lastEvictKeyLogMs = nowMs;
                             OSM_LOG_WARN(
                                 "Client reasm evicted IN-FLIGHT KEYFRAME frameId=%u (%u/%u chunks, age=%llums) for new frameId=%u (isKey=%d, evK=%u)",
-                                oldest->first, oldest->second.receivedCount, oldest->second.totalChunks,
-                                nowMs >= oldest->second.createdMs ? (nowMs - oldest->second.createdMs) : 0ULL,
+                                victim->first, victim->second.receivedCount, victim->second.totalChunks,
+                                nowMs >= victim->second.createdMs ? (nowMs - victim->second.createdMs) : 0ULL,
                                 hdr->frameId, isKey ? 1 : 0, evK);
                         }
                     }
@@ -1807,7 +1846,7 @@ namespace
                         diag->evictedP.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
-                pending.erase(oldest);
+                pending.erase(victim);
             }
         }
 
@@ -1937,6 +1976,7 @@ namespace
         std::mutex audioAttachMutex;
         std::atomic<bool> audioMuted{false};
         OsmiumClientConfig config{};
+        std::string preferredDecoderGpuId;
         OsmiumClientCallbacks callbacks{};
 
         ClientVideoDecoder decoder;
@@ -2147,7 +2187,7 @@ namespace
             {
                 lastStalePurgeMs = nowMs;
                 const uint64_t rtt = ctx->transport->GetLastRttMs();
-                const uint64_t staleTimeoutMs = std::clamp<uint64_t>(rtt * 3ULL + 80ULL, 120ULL, 450ULL);
+                const uint64_t staleTimeoutMs = std::clamp<uint64_t>(rtt * 3ULL + 100ULL, 150ULL, 650ULL);
                 bool purged = false;
                 for (auto it = pending.begin(); it != pending.end();)
                 {
@@ -2503,6 +2543,7 @@ namespace
         bool firedStarted = false;
         bool hasRenderedFirstFrame = false;
         uint64_t lastIdrReqMs = 0;
+        uint64_t lastBacklogIdrMs = 0;
         uint32_t idrRetryCount = 0;
         uint64_t lastStatsMs = NowMillis();
         uint64_t lastDiagMs = lastStatsMs;
@@ -2510,11 +2551,23 @@ namespace
         uint32_t diagPrevDecoded = 0;
         bool prevGateWaiting = true;
 
-        auto requestIdrBackoff = [&](uint64_t curMs)
+        auto requestIdrBackoff = [&](uint64_t curMs, uint64_t curRttMs)
         {
-            const uint64_t gapMs = !hasRenderedFirstFrame
-                                       ? (idrRetryCount == 0 ? 110ULL : 220ULL)
-                                       : ((idrRetryCount == 0) ? 200ULL : (idrRetryCount == 1 ? 400ULL : 750ULL));
+            uint64_t gapMs = 0;
+            if (!hasRenderedFirstFrame)
+            {
+                const uint64_t initGap = std::clamp<uint64_t>(curRttMs + 90ULL, 140ULL, 600ULL);
+                gapMs = (idrRetryCount == 0) ? initGap : std::min<uint64_t>(initGap * 2ULL, 900ULL);
+            }
+            else
+            {
+                const uint64_t minRttGap = std::clamp<uint64_t>(curRttMs + 140ULL, 220ULL, 900ULL);
+                gapMs = (idrRetryCount == 0)
+                            ? minRttGap
+                            : (idrRetryCount == 1
+                                   ? std::max<uint64_t>(450ULL, minRttGap + 200ULL)
+                                   : std::max<uint64_t>(850ULL, minRttGap * 2ULL));
+            }
             if (lastIdrReqMs == 0 || (curMs - lastIdrReqMs) >= gapMs)
             {
                 lastIdrReqMs = curMs;
@@ -2533,7 +2586,7 @@ namespace
 
             uint64_t nowMs = NowMillis();
             const uint64_t rttMs = ctx->transport->GetLastRttMs();
-            const uint64_t reorderGraceMs = std::clamp<uint64_t>(rttMs / 2ULL + 25ULL, 25ULL, 90ULL);
+            const uint64_t reorderGraceMs = std::clamp<uint64_t>(rttMs / 2ULL + 25ULL, 25ULL, 140ULL);
 
             AssembledVideoFrame nextFrame;
             bool hasFrame = false;
@@ -2542,6 +2595,7 @@ namespace
             uint32_t headFrameId = 0;
             bool headIsKey = false;
             size_t queuedAfterPop = 0;
+            uint64_t queueSpanMs = 0;
             {
                 std::unique_lock<std::mutex> ql(ctx->queueMutex);
                 if (ctx->frameQueue.empty())
@@ -2558,6 +2612,12 @@ namespace
                 {
                     headFrameId = ctx->frameQueue.front().frameId;
                     headIsKey = ctx->frameQueue.front().isKeyFrame;
+                    if (ctx->frameQueue.size() >= 2 &&
+                        ctx->frameQueue.back().captureTimeUs > ctx->frameQueue.front().captureTimeUs)
+                    {
+                        queueSpanMs =
+                            (ctx->frameQueue.back().captureTimeUs - ctx->frameQueue.front().captureTimeUs) / 1000ULL;
+                    }
                 }
                 if (gateDropped != 0)
                 {
@@ -2578,9 +2638,18 @@ namespace
 
             FlushPendingUdpActions(ctx);
 
-            if (queuedAfterPop >= osmium::kVideoMaxOrderedBacklog * 3)
+            // Trigger backlog-catchup IDR only on genuine time-span latency buildup (>= 250ms) or
+            // near-full queue, with a long cooldown so high-FPS streams (e.g. 240fps where 12 frames
+            // is only 50ms) never self-trigger continuous IDR storms.
+            const bool severeBacklog =
+                !gateWaiting &&
+                ((queueSpanMs >= 250ULL && queuedAfterPop >= 12) ||
+                    queuedAfterPop >= (osmium::kVideoMaxQueuedFrames * 3) / 4);
+            const uint64_t backlogCooldownMs = std::max<uint64_t>(1500ULL, rttMs * 4ULL);
+            if (severeBacklog && (lastBacklogIdrMs == 0 || (nowMs - lastBacklogIdrMs) >= backlogCooldownMs))
             {
-                requestIdrBackoff(nowMs);
+                lastBacklogIdrMs = nowMs;
+                requestIdrBackoff(nowMs, rttMs);
             }
 
             if (!hasFrame)
@@ -2588,7 +2657,7 @@ namespace
                 ctx->decoder.RepaintIfResized();
                 if (!hasRenderedFirstFrame || gateWaiting)
                 {
-                    requestIdrBackoff(nowMs);
+                    requestIdrBackoff(nowMs, rttMs);
                 }
                 // Reorder grace leaves frames queued but nothing decodable;
                 // yield instead of spinning the render thread.
@@ -2598,7 +2667,7 @@ namespace
             {
                 if (!hasRenderedFirstFrame && !nextFrame.isKeyFrame)
                 {
-                    requestIdrBackoff(nowMs);
+                    requestIdrBackoff(nowMs, rttMs);
                 }
                 else
                 {
@@ -2632,7 +2701,10 @@ namespace
                             ctx->audioPlayer.NotifyVideoFrameRendered(nextFrame.captureTimeUs, NowMicros());
                         }
                         hasRenderedFirstFrame = true;
-                        idrRetryCount = 0;
+                        if (nextFrame.isKeyFrame || (!gateWaiting && queuedAfterPop <= osmium::kVideoMaxOrderedBacklog))
+                        {
+                            idrRetryCount = 0;
+                        }
                         ctx->enableHdr.store((nextFrame.colorFlags & proto::kVideoFlagHdr) != 0 ? 1 : 0);
                         ctx->enableYuv444.store((nextFrame.colorFlags & proto::kVideoFlagYuv444) != 0 ? 1 : 0);
                         decodedTotal++;
@@ -2655,7 +2727,7 @@ namespace
                     else
                     {
                         ctx->decodeFailCount.fetch_add(1, std::memory_order_relaxed);
-                        requestIdrBackoff(nowMs);
+                        requestIdrBackoff(nowMs, rttMs);
                     }
                 }
             }
@@ -3009,6 +3081,18 @@ OSMIUM_API int32_t Osmium_EnumMicDevices(OsmiumAudioDeviceInfo* outDevices, int3
     for (int32_t i = 0; i < count; ++i)
     {
         outDevices[i] = list[static_cast<size_t>(i)];
+    }
+    return count;
+}
+
+OSMIUM_API int32_t Osmium_EnumGpus(OsmiumGpuInfo* outGpus, int32_t maxCount)
+{
+    if (!outGpus || maxCount <= 0) return 0;
+    auto list = EnumerateGpuInfos();
+    int32_t count = static_cast<int32_t>(std::min<size_t>(list.size(), static_cast<size_t>(maxCount)));
+    for (int32_t i = 0; i < count; ++i)
+    {
+        outGpus[i] = list[static_cast<size_t>(i)];
     }
     return count;
 }
@@ -3415,7 +3499,18 @@ OSMIUM_API int32_t Osmium_StartHostSession(
     auto* ctx = new HostSessionContext();
     ctx->transport = static_cast<OsmiumTransport*>(transport);
     ctx->config = *config;
-    if (negotiatedClientProfile) ctx->clientProfile = *negotiatedClientProfile;
+    if (config->preferredEncoderGpuId)
+    {
+        ctx->preferredEncoderGpuId = config->preferredEncoderGpuId;
+    }
+    ctx->config.preferredEncoderGpuId = nullptr;
+    if (negotiatedClientProfile)
+    {
+        ctx->clientProfile = *negotiatedClientProfile;
+        ctx->clientProfile.windowTitle = nullptr;
+        ctx->clientProfile.localMicDeviceId = nullptr;
+        ctx->clientProfile.preferredDecoderGpuId = nullptr;
+    }
     if (callbacks) ctx->callbacks = *callbacks;
 
     const auto& profile = ctx->clientProfile;
@@ -3593,6 +3688,13 @@ OSMIUM_API int32_t Osmium_StartClientEmbedded(
     auto* ctx = new EmbeddedClientContext();
     ctx->transport = static_cast<OsmiumTransport*>(transport);
     ctx->config = *config;
+    if (config->preferredDecoderGpuId)
+    {
+        ctx->preferredDecoderGpuId = config->preferredDecoderGpuId;
+    }
+    ctx->config.windowTitle = nullptr;
+    ctx->config.localMicDeviceId = nullptr;
+    ctx->config.preferredDecoderGpuId = nullptr;
     if (callbacks) ctx->callbacks = *callbacks;
     ctx->mouseMode.store(config->mouseMode);
     ctx->enableHdr.store(0);
@@ -3603,7 +3705,8 @@ OSMIUM_API int32_t Osmium_StartClientEmbedded(
         initialWidth, initialHeight, dpiScale,
         config->enableVsync != 0,
         config->decoderPreference,
-        config->enableHdr != 0))
+        config->enableHdr != 0,
+        ctx->preferredDecoderGpuId))
     {
         delete ctx;
         return 0;
@@ -4075,7 +4178,8 @@ OSMIUM_API int32_t Osmium_RunClientSession(
     if (config->keepAwake) SDL_DisableScreenSaver();
 
     ClientVideoDecoder decoder;
-    if (!decoder.InitializeRenderer(hwnd, config->enableVsync != 0, config->decoderPreference))
+    const std::string preferredGpuId = config->preferredDecoderGpuId ? config->preferredDecoderGpuId : "";
+    if (!decoder.InitializeRenderer(hwnd, config->enableVsync != 0, config->decoderPreference, preferredGpuId))
     {
         SDL_DestroyWindow(window);
         return -5;
@@ -4141,7 +4245,7 @@ OSMIUM_API int32_t Osmium_RunClientSession(
             {
                 lastStalePurgeMs = nowMs;
                 const uint64_t rtt = t->GetLastRttMs();
-                const uint64_t staleTimeoutMs = std::clamp<uint64_t>(rtt * 3ULL + 80ULL, 120ULL, 450ULL);
+                const uint64_t staleTimeoutMs = std::clamp<uint64_t>(rtt * 3ULL + 100ULL, 150ULL, 650ULL);
                 bool purged = false;
                 for (auto it = pending.begin(); it != pending.end();)
                 {
@@ -4278,7 +4382,9 @@ OSMIUM_API int32_t Osmium_RunClientSession(
             inputCapture.PollGamepads();
         }
 
-        const uint64_t reorderGraceMs = std::clamp<uint64_t>(t->GetLastRttMs() + 10ULL, 12ULL, 35ULL);
+        const uint64_t curRttMs = t->GetLastRttMs();
+        const uint64_t reorderGraceMs = std::clamp<uint64_t>(curRttMs / 2ULL + 25ULL, 25ULL, 140ULL);
+        const uint64_t idrMinGapMs = std::clamp<uint64_t>(curRttMs + 140ULL, 220ULL, 900ULL);
         AssembledVideoFrame nextFrame;
         bool hasFrame = false;
         size_t queuedAfterPop = 0;
@@ -4295,7 +4401,7 @@ OSMIUM_API int32_t Osmium_RunClientSession(
         if (!hasFrame)
         {
             decoder.RepaintIfResized();
-            if ((!hasRenderedFirstFrame || decodeGate.waitingForKeyframe) && (nowMs - lastIdrReqMs >= 150))
+            if ((!hasRenderedFirstFrame || decodeGate.waitingForKeyframe) && (nowMs - lastIdrReqMs >= idrMinGapMs))
             {
                 lastIdrReqMs = nowMs;
                 SendReliableIdrRequest(t);
@@ -4308,7 +4414,7 @@ OSMIUM_API int32_t Osmium_RunClientSession(
         {
             if (!hasRenderedFirstFrame && !nextFrame.isKeyFrame)
             {
-                if (nowMs - lastIdrReqMs >= 150)
+                if (nowMs - lastIdrReqMs >= idrMinGapMs)
                 {
                     lastIdrReqMs = nowMs;
                     SendReliableIdrRequest(t);
@@ -4343,7 +4449,7 @@ OSMIUM_API int32_t Osmium_RunClientSession(
                         }
                     }
                 }
-                else if (nowMs - lastIdrReqMs >= 200)
+                else if (nowMs - lastIdrReqMs >= idrMinGapMs)
                 {
                     lastIdrReqMs = nowMs;
                     SendReliableIdrRequest(t);

@@ -191,6 +191,15 @@
   <data name="Set_DecAuto" xml:space="preserve"><value>自动</value></data>
   <data name="Set_DecHw" xml:space="preserve"><value>强制硬件解码</value></data>
   <data name="Set_DecSw" xml:space="preserve"><value>强制软件解码</value></data>
+  <data name="Set_EncodeGpu" xml:space="preserve"><value>编码 GPU</value></data>
+  <data name="Set_EncodeGpuDesc" xml:space="preserve"><value>指定作为被控端时的硬件编码显卡，不可用或不满足规范时自动回退</value></data>
+  <data name="Set_DecodeGpu" xml:space="preserve"><value>解码 GPU</value></data>
+  <data name="Set_DecodeGpuDesc" xml:space="preserve"><value>指定作为控制端时的硬件解码与渲染显卡，不可用或不满足规范时自动回退</value></data>
+  <data name="Set_GpuAuto" xml:space="preserve"><value>自动（推荐）</value></data>
+  <data name="Set_GpuNoHwEncodeSuffix" xml:space="preserve"><value>（不支持硬编，自动回退）</value></data>
+  <data name="Set_GpuNoHwDecodeSuffix" xml:space="preserve"><value>（不支持硬解，自动回退）</value></data>
+  <data name="Set_GpuUnavailableNamedFmt" xml:space="preserve"><value>{0}（不可用，自动回退）</value></data>
+  <data name="Set_GpuUnavailableGeneric" xml:space="preserve"><value>指定 GPU（不可用，自动回退）</value></data>
   <data name="Set_Hdr" xml:space="preserve"><value>启用HDR 10-bit色彩</value></data>
   <data name="Set_HdrDesc" xml:space="preserve"><value>需被控端开启Windows HDR后才可生效</value></data>
   <data name="Set_Yuv444" xml:space="preserve"><value>启用YUV 4:4:4无损色度采样</value></data>

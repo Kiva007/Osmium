@@ -129,6 +129,7 @@
         <ClInclude Include="src\ClientMicCapture.h"/>
         <ClInclude Include="src\ClientVideoDecoder.h"/>
         <ClInclude Include="src\DriverSetupHelper.h"/>
+        <ClInclude Include="src\GpuAdapterHelper.h"/>
         <ClInclude Include="src\HostAudioCapture.h"/>
         <ClInclude Include="src\HostCapture.h"/>
         <ClInclude Include="src\HostInputInjector.h"/>
@@ -148,6 +149,7 @@
         <ClCompile Include="src\ClientMicCapture.cpp"/>
         <ClCompile Include="src\ClientVideoDecoder.cpp"/>
         <ClCompile Include="src\DriverSetupHelper.cpp"/>
+        <ClCompile Include="src\GpuAdapterHelper.cpp"/>
         <ClCompile Include="src\HostAudioCapture.cpp"/>
         <ClCompile Include="src\HostCapture.cpp"/>
         <ClCompile Include="src\HostInputInjector.cpp"/>

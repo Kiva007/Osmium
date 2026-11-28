@@ -11,7 +11,7 @@ namespace osmium
 {
     inline constexpr std::uint64_t kVideoReorderGraceMs = 30;
     inline constexpr std::size_t kVideoMaxOrderedBacklog = 4;
-    inline constexpr std::size_t kVideoMaxQueuedFrames = 48;
+    inline constexpr std::size_t kVideoMaxQueuedFrames = 96;
 
     // The host emits no B-frames. Feed contiguous frame IDs to the decoder
     // and skip a missing reference only when an IDR can restart the stream.
@@ -28,8 +28,14 @@ namespace osmium
             m_GapSinceMs = 0;
         }
 
-        // Called under the frame queue mutex, like SelectNext. Prefer to keep
-        // the next dependent frames and any keyframes when the queue fills.
+        // Called under the frame queue mutex, like SelectNext.
+        // Invariants:
+        // 1) When waiting for a keyframe (or clearing backlog), an arriving keyframe K
+        //    immediately prunes all obsolete frames with frameId < K so the queue never
+        //    stays full and drops the new GOP's immediate P-frame (K+1).
+        // 2) While waiting for a keyframe without one queued yet, a full queue slides
+        //    forward from the front so K+1/K+2 frames that complete slightly ahead of a
+        //    large multi-chunk keyframe K are preserved instead of discarded.
         std::uint32_t Enqueue(std::deque<Frame>& queue, Frame&& frame)
         {
             if (m_HasFedFrame && frame.frameId <= m_LastFedFrameId) return 1;
@@ -39,23 +45,94 @@ namespace osmium
             if (position != queue.end() && position->frameId == frame.frameId) return 1;
 
             std::uint32_t dropped = 0;
-            if (queue.size() == kVideoMaxQueuedFrames)
+
+            auto latestKeyIt = std::find_if(queue.rbegin(), queue.rend(),
+                [](const Frame& queued) { return queued.isKeyFrame; });
+            const bool hasQueuedKey = (latestKeyIt != queue.rend());
+            const std::uint32_t latestQueuedKeyId = hasQueuedKey ? latestKeyIt->frameId : 0;
+
+            // If we are waiting for a keyframe (or already over the jump threshold) and a newer
+            // keyframe is already queued, discard stale pre-keyframe non-keyframes immediately.
+            if (!frame.isKeyFrame && hasQueuedKey && frame.frameId < latestQueuedKeyId &&
+                (waitingForKeyframe || queue.size() > kVideoMaxOrderedBacklog))
             {
-                auto dependent = std::find_if(queue.rbegin(), queue.rend(),
-                    [](const Frame& queued) { return !queued.isKeyFrame; });
-                if (dependent == queue.rend())
+                return 1;
+            }
+
+            // When an IDR arrives while waiting for a keyframe or trimming backlog, immediately
+            // drop every obsolete pre-keyframe frame (< frame.frameId) while preserving any
+            // frames > frame.frameId (e.g. K+1 that finished assembling right ahead of K).
+            if (frame.isKeyFrame && (waitingForKeyframe || queue.size() > kVideoMaxOrderedBacklog))
+            {
+                if (position != queue.begin())
                 {
-                    if (!frame.isKeyFrame || position == queue.begin()) return 1;
-                    queue.pop_front();
+                    dropped += static_cast<std::uint32_t>(position - queue.begin());
+                    queue.erase(queue.begin(), position);
+                    position = queue.begin();
+                }
+            }
+
+            if (queue.size() >= kVideoMaxQueuedFrames)
+            {
+                // First reclaim any obsolete frames sitting in front of a queued keyframe.
+                auto keyRev = std::find_if(queue.rbegin(), queue.rend(),
+                    [](const Frame& queued) { return queued.isKeyFrame; });
+                if (keyRev != queue.rend())
+                {
+                    auto keyFwd = std::prev(keyRev.base());
+                    if (keyFwd != queue.begin())
+                    {
+                        dropped += static_cast<std::uint32_t>(keyFwd - queue.begin());
+                        queue.erase(queue.begin(), keyFwd);
+                        position = std::lower_bound(queue.begin(), queue.end(), frame, byId);
+                    }
+                }
+            }
+
+            if (queue.size() >= kVideoMaxQueuedFrames)
+            {
+                if (waitingForKeyframe && !frame.isKeyFrame)
+                {
+                    // No keyframe is queued (otherwise pre-keyframe frames were pruned above, or
+                    // K is already at queue.front()). If a keyframe is at front, preserve the
+                    // earliest frames after K; otherwise slide the window forward so K+1/K+2
+                    // arriving right before a multi-chunk K are never dropped.
+                    if (!queue.empty() && queue.front().isKeyFrame)
+                    {
+                        auto dependent = std::find_if(queue.rbegin(), queue.rend(),
+                            [](const Frame& queued) { return !queued.isKeyFrame; });
+                        if (dependent == queue.rend() || frame.frameId > dependent->frameId) return dropped + 1;
+                        queue.erase(std::prev(dependent.base()));
+                        dropped += 1;
+                        position = std::lower_bound(queue.begin(), queue.end(), frame, byId);
+                    }
+                    else
+                    {
+                        if (position == queue.begin()) return dropped + 1;
+                        queue.pop_front();
+                        dropped += 1;
+                        position = std::lower_bound(queue.begin(), queue.end(), frame, byId);
+                    }
                 }
                 else
                 {
-                    if (!frame.isKeyFrame && frame.frameId > dependent->frameId) return 1;
-                    queue.erase(std::prev(dependent.base()));
+                    auto dependent = std::find_if(queue.rbegin(), queue.rend(),
+                        [](const Frame& queued) { return !queued.isKeyFrame; });
+                    if (dependent == queue.rend())
+                    {
+                        if (!frame.isKeyFrame || position == queue.begin()) return dropped + 1;
+                        queue.pop_front();
+                    }
+                    else
+                    {
+                        if (!frame.isKeyFrame && frame.frameId > dependent->frameId) return dropped + 1;
+                        queue.erase(std::prev(dependent.base()));
+                    }
+                    dropped += 1;
+                    position = std::lower_bound(queue.begin(), queue.end(), frame, byId);
                 }
-                dropped = 1;
-                position = std::lower_bound(queue.begin(), queue.end(), frame, byId);
             }
+
             queue.insert(position, std::move(frame));
             return dropped;
         }

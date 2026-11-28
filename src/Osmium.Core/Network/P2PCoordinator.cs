@@ -1522,7 +1522,10 @@ public sealed partial class P2PCoordinator : IDisposable
                     EnableVirtualMic = 0,
                     LocalMicDeviceId = string.IsNullOrWhiteSpace(s.PreferredLocalMicDeviceId)
                         ? null
-                        : s.PreferredLocalMicDeviceId
+                        : s.PreferredLocalMicDeviceId,
+                    PreferredDecoderGpuId = string.IsNullOrWhiteSpace(s.PreferredDecoderGpuId)
+                        ? null
+                        : s.PreferredDecoderGpuId.Trim()
                 };
 
                 ClientStageUpdated?.Invoke(transportRoute == 4

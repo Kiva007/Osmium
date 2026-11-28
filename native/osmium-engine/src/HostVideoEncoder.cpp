@@ -1,4 +1,5 @@
 #include "HostVideoEncoder.h"
+#include "GpuAdapterHelper.h"
 
 #include <algorithm>
 #include <array>
@@ -18,48 +19,47 @@ namespace osmium
 {
     namespace
     {
+        struct WorkingEncoderEntry
+        {
+            std::string ffmpegName;
+            std::string gpuId;
+        };
+
         std::mutex g_WorkingEncoderCacheMutex;
-        std::unordered_map<uint64_t, std::string> g_WorkingEncoderCache;
+        std::unordered_map<std::string, WorkingEncoderEntry> g_WorkingEncoderCache;
 
-        uint64_t MakeEncoderCacheKey(int codecPref, int encoderPref, bool enableHdr, bool enableYuv444)
+        std::string MakeEncoderCacheKey(
+            int codecPref,
+            int encoderPref,
+            bool enableHdr,
+            bool enableYuv444,
+            const std::string& preferredGpuId,
+            bool hasCaptureLuid,
+            LUID captureLuid)
         {
-            return (static_cast<uint64_t>(codecPref & 0xFF) << 16) |
-                (static_cast<uint64_t>(encoderPref & 0xFF) << 8) |
-                (enableHdr ? 2ULL : 0ULL) |
-                (enableYuv444 ? 1ULL : 0ULL);
+            char buf[160];
+            snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%s|%d|%08x:%08x",
+                     codecPref,
+                     encoderPref,
+                     enableHdr ? 1 : 0,
+                     enableYuv444 ? 1 : 0,
+                     preferredGpuId.c_str(),
+                     hasCaptureLuid ? 1 : 0,
+                     static_cast<uint32_t>(captureLuid.HighPart),
+                     captureLuid.LowPart);
+            return std::string(buf);
         }
 
-        UINT DetectD3d11VendorId(ID3D11Device* device)
+        AVBufferRef* WrapD3D11Device(ID3D11Device* device)
         {
-            if (!device) return 0;
-            IDXGIDevice* dxgiDev = nullptr;
-            if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) || !dxgiDev)
-            {
-                return 0;
-            }
-            IDXGIAdapter* adapter = nullptr;
-            UINT vendorId = 0;
-            if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter)
-            {
-                DXGI_ADAPTER_DESC desc{};
-                if (SUCCEEDED(adapter->GetDesc(&desc)))
-                {
-                    vendorId = desc.VendorId;
-                }
-                adapter->Release();
-            }
-            dxgiDev->Release();
-            return vendorId;
-        }
-
-        AVBufferRef* CreateD3D11Nv12Frames(ID3D11Device* device, int width, int height)
-        {
+            if (!device) return nullptr;
             ID3D11Multithread* multithread = nullptr;
             ID3D11DeviceContext* immediate = nullptr;
             device->GetImmediateContext(&immediate);
+            if (!immediate) return nullptr;
             const HRESULT threadingSupport = immediate->QueryInterface(IID_PPV_ARGS(&multithread));
             immediate->Release();
-            if (FAILED(threadingSupport)) return nullptr;
+            if (FAILED(threadingSupport) || !multithread) return nullptr;
             multithread->SetMultithreadProtected(TRUE);
             multithread->Release();
 
@@ -69,8 +69,19 @@ namespace osmium
             auto* d3d = static_cast<AVD3D11VADeviceContext*>(deviceCtx->hwctx);
             device->AddRef();
             d3d->device = device;
-            AVBufferRef* frames = nullptr;
-            if (av_hwdevice_ctx_init(deviceRef) >= 0) frames = av_hwframe_ctx_alloc(deviceRef);
+            if (av_hwdevice_ctx_init(deviceRef) < 0)
+            {
+                av_buffer_unref(&deviceRef);
+                return nullptr;
+            }
+            return deviceRef;
+        }
+
+        AVBufferRef* CreateD3D11Nv12Frames(ID3D11Device* device, int width, int height)
+        {
+            AVBufferRef* deviceRef = WrapD3D11Device(device);
+            if (!deviceRef) return nullptr;
+            AVBufferRef* frames = av_hwframe_ctx_alloc(deviceRef);
             av_buffer_unref(&deviceRef);
             if (!frames) return nullptr;
 
@@ -81,6 +92,26 @@ namespace osmium
             ctx->height = height;
             if (av_hwframe_ctx_init(frames) < 0) av_buffer_unref(&frames);
             return frames;
+        }
+
+        AVBufferRef* CreateDerivedEncoderDevice(ID3D11Device* d3dDevice, AVHWDeviceType targetType)
+        {
+            AVBufferRef* d3dRef = WrapD3D11Device(d3dDevice);
+            if (!d3dRef) return nullptr;
+
+            AVBufferRef* derived = nullptr;
+            if (av_hwdevice_ctx_create_derived(&derived, targetType, d3dRef, 0) >= 0 && derived)
+            {
+                av_buffer_unref(&d3dRef);
+                return derived;
+            }
+            if (targetType == AV_HWDEVICE_TYPE_AMF)
+            {
+                // FFmpeg AMF encoder can also derive internally from an AV_HWDEVICE_TYPE_D3D11VA device.
+                return d3dRef;
+            }
+            av_buffer_unref(&d3dRef);
+            return nullptr;
         }
 
         struct Bt2020Lut
@@ -263,9 +294,16 @@ namespace osmium
         {
             avcodec_free_context(&m_CodecCtx);
         }
+        if (m_OwnedEncoderDevice)
+        {
+            m_OwnedEncoderDevice->Release();
+            m_OwnedEncoderDevice = nullptr;
+        }
         m_HdrActive = false;
         m_PqHdrActive = false;
         m_Yuv444Active = false;
+        m_ActiveGpuName.clear();
+        m_ActiveGpuId.clear();
         m_CachedParamSets.clear();
     }
 
@@ -280,7 +318,9 @@ namespace osmium
         int encoderPreference,
         bool enableHdr,
         bool enableYuv444,
-        ID3D11Device* captureDevice)
+        ID3D11Device* captureDevice,
+        const std::string& preferredGpuId,
+        bool allowHardwareFrames)
     {
         Shutdown();
 
@@ -347,143 +387,329 @@ namespace osmium
             return std::find(m_ExcludedEncoders.begin(), m_ExcludedEncoders.end(), name) != m_ExcludedEncoders.end();
         };
 
-        // Prioritize the GPU vendor matching the active capture adapter so AMD/Intel hosts
-        // don't burn 150-400ms probing unavailable NVENC/AMF/QSV DLLs on every cold connect.
-        const UINT gpuVendorId = DetectD3d11VendorId(captureDevice);
-        const char* preferredVendorTag = nullptr;
-        if (gpuVendorId == 0x10DE) preferredVendorTag = "_nvenc";
-        else if (gpuVendorId == 0x1002) preferredVendorTag = "_amf";
-        else if (gpuVendorId == 0x8086) preferredVendorTag = "_qsv";
+        LUID captureLuid{};
+        uint32_t captureVendorId = 0;
+        std::string captureGpuName;
+        const bool hasCaptureAdapter = GetD3D11DeviceAdapterInfo(captureDevice, captureLuid, captureVendorId,
+                                                                 &captureGpuName);
 
-        if (preferredVendorTag != nullptr)
-        {
-            auto vendorPriority = [preferredVendorTag](const EncoderCandidate& c) -> int
-            {
-                if (!c.isHardware) return 2;
-                return (std::strstr(c.ffmpegName, preferredVendorTag) != nullptr) ? 0 : 1;
-            };
-            // Preserve codec priority groups while putting the host's actual GPU vendor first within each codec.
-            size_t groupStart = 0;
-            while (groupStart < ordered.size())
-            {
-                size_t groupEnd = groupStart + 1;
-                while (groupEnd < ordered.size() &&
-                    ordered[groupEnd].codecId == ordered[groupStart].codecId &&
-                    ordered[groupEnd].isHardware == ordered[groupStart].isHardware)
-                {
-                    ++groupEnd;
-                }
-                std::stable_sort(ordered.begin() + static_cast<ptrdiff_t>(groupStart),
-                                 ordered.begin() + static_cast<ptrdiff_t>(groupEnd),
-                                 [&](const EncoderCandidate& a, const EncoderCandidate& b)
-                                 {
-                                     return vendorPriority(a) < vendorPriority(b);
-                                 });
-                groupStart = groupEnd;
-            }
-        }
+        const std::string trimmedPreferredGpuId = TrimAscii(preferredGpuId);
+        const bool hasCustomGpuRequest = !IsAutoGpuId(trimmedPreferredGpuId);
+        const std::string encCacheKey = MakeEncoderCacheKey(
+            codecPreference, encoderPreference, enableHdr, enableYuv444,
+            hasCustomGpuRequest ? trimmedPreferredGpuId : std::string("auto"),
+            hasCaptureAdapter, captureLuid);
 
-        // Put the last-known working encoder for this profile first for instant reconnect startup.
-        const uint64_t encCacheKey = MakeEncoderCacheKey(codecPreference, encoderPreference, enableHdr, enableYuv444);
-        std::string cachedEncName;
+        WorkingEncoderEntry cachedEntry{};
         {
             std::lock_guard<std::mutex> cl(g_WorkingEncoderCacheMutex);
             auto it = g_WorkingEncoderCache.find(encCacheKey);
-            if (it != g_WorkingEncoderCache.end()) cachedEncName = it->second;
+            if (it != g_WorkingEncoderCache.end()) cachedEntry = it->second;
         }
-        if (!cachedEncName.empty() && !isExcluded(cachedEncName.c_str()))
+
+        auto finalizeOpenEncoder = [&](const EncoderCandidate& cand, const std::string& activeGpuId,
+                                       const std::string& activeGpuName,
+                                       ID3D11Device* ownedDevice) -> bool
         {
-            auto it = std::find_if(ordered.begin(), ordered.end(), [&](const EncoderCandidate& c)
+            if (ownedDevice)
             {
-                return cachedEncName == c.ffmpegName;
-            });
-            if (it != ordered.end() && it != ordered.begin())
+                ownedDevice->AddRef();
+                m_OwnedEncoderDevice = ownedDevice;
+            }
+            m_ActiveGpuId = activeGpuId;
+            m_ActiveGpuName = activeGpuName;
+
             {
-                EncoderCandidate fastHit = *it;
-                ordered.erase(it);
-                ordered.insert(ordered.begin(), fastHit);
+                std::lock_guard<std::mutex> cl(g_WorkingEncoderCacheMutex);
+                g_WorkingEncoderCache[encCacheKey] = {cand.ffmpegName, activeGpuId};
+            }
+            m_YuvFrame = av_frame_alloc();
+            if (m_CodecCtx->hw_frames_ctx) m_HardwareFrame = av_frame_alloc();
+            if (!m_YuvFrame || (m_CodecCtx->hw_frames_ctx && !m_HardwareFrame))
+            {
+                Shutdown();
+                return false;
+            }
+            m_YuvFrame->format = m_HardwareFrame ? AV_PIX_FMT_NV12 : m_CodecCtx->pix_fmt;
+            m_YuvFrame->width = m_OutWidth;
+            m_YuvFrame->height = m_OutHeight;
+            m_YuvFrame->color_primaries = m_CodecCtx->color_primaries;
+            m_YuvFrame->color_trc = m_CodecCtx->color_trc;
+            m_YuvFrame->colorspace = m_CodecCtx->colorspace;
+            m_YuvFrame->color_range = m_CodecCtx->color_range;
+            if (av_frame_get_buffer(m_YuvFrame, 32) < 0)
+            {
+                Shutdown();
+                return false;
+            }
+
+            if (m_PqHdrActive)
+            {
+                m_HdrColumns.resize(m_OutWidth);
+                m_HdrRows.resize(m_OutHeight);
+                for (int x = 0; x < m_OutWidth; ++x)
+                    m_HdrColumns[x] = static_cast<int>(static_cast<int64_t>(x) * m_SrcWidth / m_OutWidth);
+                for (int y = 0; y < m_OutHeight; ++y)
+                    m_HdrRows[y] = static_cast<int>(static_cast<int64_t>(y) * m_SrcHeight / m_OutHeight);
+                if (AVMasteringDisplayMetadata* mdm =
+                    av_mastering_display_metadata_create_side_data(m_YuvFrame))
+                {
+                    mdm->display_primaries[0][0] = av_make_q(708, 1000);
+                    mdm->display_primaries[0][1] = av_make_q(292, 1000);
+                    mdm->display_primaries[1][0] = av_make_q(170, 1000);
+                    mdm->display_primaries[1][1] = av_make_q(797, 1000);
+                    mdm->display_primaries[2][0] = av_make_q(131, 1000);
+                    mdm->display_primaries[2][1] = av_make_q(46, 1000);
+                    mdm->white_point[0] = av_make_q(3127, 10000);
+                    mdm->white_point[1] = av_make_q(3290, 10000);
+                    mdm->min_luminance = av_make_q(50, 10000);
+                    mdm->max_luminance = av_make_q(1000, 1);
+                    mdm->has_primaries = 1;
+                    mdm->has_luminance = 1;
+                }
+                if (AVContentLightMetadata* cll = av_content_light_metadata_create_side_data(m_YuvFrame))
+                {
+                    cll->MaxCLL = 1000;
+                    cll->MaxFALL = 400;
+                }
+            }
+
+            m_Pkt = av_packet_alloc();
+            if (!m_Pkt || (!m_PqHdrActive && !EnsureSwsContext(AV_PIX_FMT_BGRA)))
+            {
+                Shutdown();
+                return false;
+            }
+
+            OSM_LOG_INFO(
+                "HostVideoEncoder initialized: %s (%s, gpu=%s, %dx%d @ %dfps, %d kbps, hdr=%d, pq=%d, yuv444=%d, D3D11 input=%d)",
+                m_EncoderName.c_str(), m_CodecName.c_str(),
+                m_ActiveGpuName.empty() ? "Auto" : m_ActiveGpuName.c_str(),
+                m_OutWidth, m_OutHeight, fps, bitrateKbps,
+                m_HdrActive ? 1 : 0, m_PqHdrActive ? 1 : 0, m_Yuv444Active ? 1 : 0, m_HardwareFrame ? 1 : 0);
+            return true;
+        };
+
+        std::vector<EncoderCandidate> vendorHwPasses[2];
+        std::vector<EncoderCandidate> mfHwPasses[2];
+        std::vector<EncoderCandidate> swPasses[2];
+        for (const auto& cand : ordered)
+        {
+            const int passIdx = isExcluded(cand.ffmpegName) ? 1 : 0;
+            if (!cand.isHardware)
+            {
+                swPasses[passIdx].push_back(cand);
+            }
+            else if (std::strstr(cand.ffmpegName, "_mf") != nullptr)
+            {
+                mfHwPasses[passIdx].push_back(cand);
+            }
+            else
+            {
+                vendorHwPasses[passIdx].push_back(cand);
             }
         }
 
-        std::vector<EncoderCandidate> candidatePasses[2];
-        for (const auto& cand : ordered)
+        // Phase 1: Hardware encoders on compliant GPUs (user-selected GPU first, then automatic fallback).
+        if (encoderPreference != 2)
         {
-            candidatePasses[isExcluded(cand.ffmpegName) ? 1 : 0].push_back(cand);
+            const auto compliantGpus = EnumerateCompliantGpus();
+            std::unordered_map<uint32_t, int> vendorGpuCount;
+            for (const auto& g : compliantGpus)
+            {
+                vendorGpuCount[g.vendorId]++;
+            }
+
+            std::vector<GpuAdapterRecord> orderedGpus;
+            std::string matchedPreferredGpuId;
+            std::string matchedPreferredGpuName;
+            bool preferredGpuUnavailable = false;
+
+            auto appendIfNew = [&](const GpuAdapterRecord& rec)
+            {
+                const bool exists = std::any_of(orderedGpus.begin(), orderedGpus.end(), [&](const GpuAdapterRecord& x)
+                {
+                    return LuidsEqual(x.luid, rec.luid);
+                });
+                if (!exists) orderedGpus.push_back(rec);
+            };
+
+            if (hasCustomGpuRequest)
+            {
+                if (!IsValidGpuIdFormat(trimmedPreferredGpuId))
+                {
+                    preferredGpuUnavailable = true;
+                    OSM_LOG_WARN(
+                        "HostVideoEncoder: preferred GPU ID '%s' does not match valid specification; automatically falling back to available GPUs",
+                        trimmedPreferredGpuId.c_str());
+                }
+                else if (const GpuAdapterRecord* matched = FindGpuById(compliantGpus, trimmedPreferredGpuId))
+                {
+                    matchedPreferredGpuId = matched->id;
+                    matchedPreferredGpuName = matched->name;
+                    appendIfNew(*matched);
+                }
+                else
+                {
+                    preferredGpuUnavailable = true;
+                    OSM_LOG_WARN(
+                        "HostVideoEncoder: preferred GPU '%s' is unavailable or non-compliant; automatically falling back to available GPUs",
+                        trimmedPreferredGpuId.c_str());
+                }
+            }
+
+            if (hasCaptureAdapter)
+            {
+                if (const GpuAdapterRecord* capGpu = FindGpuByLuid(compliantGpus, captureLuid))
+                {
+                    appendIfNew(*capGpu);
+                }
+            }
+            for (const auto& g : compliantGpus)
+            {
+                appendIfNew(g);
+            }
+
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                for (const auto& gpu : orderedGpus)
+                {
+                    const char* vendorTag = VendorIdToEncoderTag(gpu.vendorId);
+                    if (!vendorTag) continue;
+
+                    std::vector<EncoderCandidate> gpuCandidates;
+                    for (const auto& cand : vendorHwPasses[pass])
+                    {
+                        if (std::strstr(cand.ffmpegName, vendorTag) != nullptr)
+                        {
+                            gpuCandidates.push_back(cand);
+                        }
+                    }
+                    if (gpuCandidates.empty()) continue;
+
+                    // Promote last-known working encoder for this exact GPU & profile for fast reconnects.
+                    if (pass == 0 && !cachedEntry.ffmpegName.empty() &&
+                        (cachedEntry.gpuId.empty() || cachedEntry.gpuId == gpu.id))
+                    {
+                        auto it = std::find_if(gpuCandidates.begin(), gpuCandidates.end(),
+                                               [&](const EncoderCandidate& c)
+                                               {
+                                                   return cachedEntry.ffmpegName == c.ffmpegName;
+                                               });
+                        if (it != gpuCandidates.end() && it != gpuCandidates.begin())
+                        {
+                            EncoderCandidate fastHit = *it;
+                            gpuCandidates.erase(it);
+                            gpuCandidates.insert(gpuCandidates.begin(), fastHit);
+                        }
+                    }
+
+                    const bool isUserPreferred = (!matchedPreferredGpuId.empty() && gpu.id == matchedPreferredGpuId);
+                    const bool isCapGpu = (captureDevice != nullptr && hasCaptureAdapter &&
+                        LuidsEqual(gpu.luid, captureLuid));
+
+                    Microsoft::WRL::ComPtr<ID3D11Device> createdDevice;
+                    Microsoft::WRL::ComPtr<ID3D11DeviceContext> createdContext;
+                    ID3D11Device* targetD3dDevice = nullptr;
+                    if (isCapGpu)
+                    {
+                        targetD3dDevice = captureDevice;
+                    }
+                    else if (CreateD3D11DeviceForLuid(gpu.luid, false, createdDevice, createdContext))
+                    {
+                        targetD3dDevice = createdDevice.Get();
+                    }
+
+                    if (!targetD3dDevice)
+                    {
+                        if (isUserPreferred && pass == 0)
+                        {
+                            OSM_LOG_WARN(
+                                "HostVideoEncoder: failed to create D3D11 device on preferred GPU '%s'; trying fallback GPUs",
+                                gpu.name.c_str());
+                        }
+                        continue;
+                    }
+
+                    EncoderGpuTarget target{};
+                    target.device = targetD3dDevice;
+                    target.vendorId = gpu.vendorId;
+                    target.vendorOrdinal = gpu.vendorOrdinal;
+                    target.isCaptureDevice = isCapGpu;
+                    target.isUserPreferred = isUserPreferred;
+                    target.sameVendorSingleGpu = (vendorGpuCount[gpu.vendorId] <= 1);
+                    target.gpuId = gpu.id;
+                    target.gpuName = gpu.name;
+
+                    for (const auto& cand : gpuCandidates)
+                    {
+                        if (TryOpenCandidate(cand, fps, bitrateKbps, enableHdr, enableYuv444,
+                                             &target, allowHardwareFrames))
+                        {
+                            if (hasCustomGpuRequest && !isUserPreferred && !preferredGpuUnavailable)
+                            {
+                                OSM_LOG_WARN(
+                                    "HostVideoEncoder: preferred GPU '%s' (%s) could not encode with requested profile; automatically fell back to GPU '%s' (%s)",
+                                    matchedPreferredGpuName.c_str(), matchedPreferredGpuId.c_str(),
+                                    gpu.name.c_str(), cand.ffmpegName);
+                            }
+                            else if (hasCustomGpuRequest && preferredGpuUnavailable)
+                            {
+                                OSM_LOG_INFO(
+                                    "HostVideoEncoder: fallback succeeded on available GPU '%s' (%s)",
+                                    gpu.name.c_str(), cand.ffmpegName);
+                            }
+                            return finalizeOpenEncoder(cand, gpu.id, gpu.name,
+                                                       isCapGpu ? nullptr : createdDevice.Get());
+                        }
+                    }
+
+                    if (isUserPreferred && pass == 0)
+                    {
+                        OSM_LOG_WARN(
+                            "HostVideoEncoder: preferred GPU '%s' (%s) failed to initialize any hardware encoder (codecPref=%d, hdr=%d, yuv444=%d); trying fallback GPUs",
+                            gpu.name.c_str(), gpu.id.c_str(), codecPreference,
+                            enableHdr ? 1 : 0, enableYuv444 ? 1 : 0);
+                    }
+                }
+            }
+
+            // Phase 2: MediaFoundation hardware fallback if vendor-specific GPU encoders all failed.
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                for (const auto& cand : mfHwPasses[pass])
+                {
+                    if (TryOpenCandidate(cand, fps, bitrateKbps, enableHdr, enableYuv444, nullptr, false))
+                    {
+                        if (hasCustomGpuRequest)
+                        {
+                            OSM_LOG_WARN(
+                                "HostVideoEncoder: preferred GPU '%s' unavailable/unsupported; fell back to MediaFoundation (%s)",
+                                trimmedPreferredGpuId.c_str(), cand.ffmpegName);
+                        }
+                        return finalizeOpenEncoder(cand, {}, "MediaFoundation", nullptr);
+                    }
+                }
+            }
         }
 
-        for (int pass = 0; pass < 2; ++pass)
+        // Phase 3: Software encoders (when encoderPreference is Auto or Force Software).
+        if (encoderPreference != 1)
         {
-            for (const auto& cand : candidatePasses[pass])
+            for (int pass = 0; pass < 2; ++pass)
             {
-                if (TryOpenCandidate(cand, fps, bitrateKbps, enableHdr, enableYuv444, captureDevice))
+                for (const auto& cand : swPasses[pass])
                 {
+                    if (TryOpenCandidate(cand, fps, bitrateKbps, enableHdr, enableYuv444, nullptr, false))
                     {
-                        std::lock_guard<std::mutex> cl(g_WorkingEncoderCacheMutex);
-                        g_WorkingEncoderCache[encCacheKey] = cand.ffmpegName;
-                    }
-                    m_YuvFrame = av_frame_alloc();
-                    if (m_CodecCtx->hw_frames_ctx) m_HardwareFrame = av_frame_alloc();
-                    if (!m_YuvFrame || (m_CodecCtx->hw_frames_ctx && !m_HardwareFrame))
-                    {
-                        Shutdown();
-                        return false;
-                    }
-                    m_YuvFrame->format = m_HardwareFrame ? AV_PIX_FMT_NV12 : m_CodecCtx->pix_fmt;
-                    m_YuvFrame->width = m_OutWidth;
-                    m_YuvFrame->height = m_OutHeight;
-                    m_YuvFrame->color_primaries = m_CodecCtx->color_primaries;
-                    m_YuvFrame->color_trc = m_CodecCtx->color_trc;
-                    m_YuvFrame->colorspace = m_CodecCtx->colorspace;
-                    m_YuvFrame->color_range = m_CodecCtx->color_range;
-                    if (av_frame_get_buffer(m_YuvFrame, 32) < 0)
-                    {
-                        Shutdown();
-                        return false;
-                    }
-
-                    if (m_PqHdrActive)
-                    {
-                        m_HdrColumns.resize(m_OutWidth);
-                        m_HdrRows.resize(m_OutHeight);
-                        for (int x = 0; x < m_OutWidth; ++x)
-                            m_HdrColumns[x] = static_cast<int>(static_cast<int64_t>(x) * m_SrcWidth / m_OutWidth);
-                        for (int y = 0; y < m_OutHeight; ++y)
-                            m_HdrRows[y] = static_cast<int>(static_cast<int64_t>(y) * m_SrcHeight / m_OutHeight);
-                        if (AVMasteringDisplayMetadata* mdm =
-                            av_mastering_display_metadata_create_side_data(m_YuvFrame))
+                        if (hasCustomGpuRequest && encoderPreference != 2)
                         {
-                            mdm->display_primaries[0][0] = av_make_q(708, 1000);
-                            mdm->display_primaries[0][1] = av_make_q(292, 1000);
-                            mdm->display_primaries[1][0] = av_make_q(170, 1000);
-                            mdm->display_primaries[1][1] = av_make_q(797, 1000);
-                            mdm->display_primaries[2][0] = av_make_q(131, 1000);
-                            mdm->display_primaries[2][1] = av_make_q(46, 1000);
-                            mdm->white_point[0] = av_make_q(3127, 10000);
-                            mdm->white_point[1] = av_make_q(3290, 10000);
-                            mdm->min_luminance = av_make_q(50, 10000);
-                            mdm->max_luminance = av_make_q(1000, 1);
-                            mdm->has_primaries = 1;
-                            mdm->has_luminance = 1;
+                            OSM_LOG_WARN(
+                                "HostVideoEncoder: no compatible hardware GPU encoder available; fell back to software encoder %s",
+                                cand.ffmpegName);
                         }
-                        if (AVContentLightMetadata* cll = av_content_light_metadata_create_side_data(m_YuvFrame))
-                        {
-                            cll->MaxCLL = 1000;
-                            cll->MaxFALL = 400;
-                        }
+                        return finalizeOpenEncoder(cand, {}, "CPU", nullptr);
                     }
-
-                    m_Pkt = av_packet_alloc();
-                    if (!m_Pkt || (!m_PqHdrActive && !EnsureSwsContext(AV_PIX_FMT_BGRA)))
-                    {
-                        Shutdown();
-                        return false;
-                    }
-
-                    OSM_LOG_INFO(
-                        "HostVideoEncoder initialized: %s (%s, %dx%d @ %dfps, %d kbps, hdr=%d, pq=%d, yuv444=%d, D3D11 input=%d)",
-                        m_EncoderName.c_str(), m_CodecName.c_str(), m_OutWidth, m_OutHeight, fps, bitrateKbps,
-                        m_HdrActive ? 1 : 0, m_PqHdrActive ? 1 : 0, m_Yuv444Active ? 1 : 0, m_HardwareFrame ? 1 : 0);
-                    return true;
                 }
             }
         }
@@ -493,7 +719,8 @@ namespace osmium
     }
 
     bool HostVideoEncoder::TryOpenCandidate(const EncoderCandidate& cand, int fps, int bitrateKbps, bool wantHdr,
-                                            bool wantYuv444, ID3D11Device* captureDevice, bool compatMode)
+                                            bool wantYuv444, const EncoderGpuTarget* gpuTarget,
+                                            bool allowHardwareFrames, bool compatMode)
     {
         const AVCodec* codec = avcodec_find_encoder_by_name(cand.ffmpegName);
         if (!codec) return false;
@@ -566,6 +793,8 @@ namespace osmium
 
         std::string name(cand.ffmpegName);
         const bool isNvenc = (name.find("nvenc") != std::string::npos);
+        const bool isAmf = (name.find("amf") != std::string::npos);
+        const bool isQsv = (name.find("qsv") != std::string::npos);
         if (isNvenc)
         {
             av_opt_set(ctx->priv_data, "preset", (compatMode || fps > 120) ? "p2" : "p3", 0);
@@ -591,7 +820,7 @@ namespace osmium
                 av_opt_set(ctx->priv_data, "profile", "main10", 0);
             }
         }
-        else if (name.find("amf") != std::string::npos)
+        else if (isAmf)
         {
             av_opt_set(ctx->priv_data, "usage", "ultralowlatency", 0);
             av_opt_set(ctx->priv_data, "quality", "balanced", 0);
@@ -600,7 +829,7 @@ namespace osmium
             av_opt_set(ctx->priv_data, "header_insertion_mode", "idr", 0);
             av_opt_set_int(ctx->priv_data, "forced_idr", 1, 0);
         }
-        else if (name.find("qsv") != std::string::npos)
+        else if (isQsv)
         {
             av_opt_set(ctx->priv_data, "preset", "veryfast", 0);
             av_opt_set(ctx->priv_data, "async_depth", "1", 0);
@@ -624,31 +853,69 @@ namespace osmium
             av_opt_set_int(ctx->priv_data, "preset", 11, 0);
         }
 
-        const UINT captureVendorId = DetectD3d11VendorId(captureDevice);
-        const bool isD3dCapableEncoder =
-            (name.find("amf") != std::string::npos || name.find("nvenc") != std::string::npos ||
-                name.find("qsv") != std::string::npos);
-        const bool d3dVendorMatches = (captureVendorId == 0) ||
-            (name.find("nvenc") != std::string::npos && captureVendorId == 0x10DE) ||
-            (name.find("amf") != std::string::npos && captureVendorId == 0x1002) ||
-            (name.find("qsv") != std::string::npos && captureVendorId == 0x8086);
-        if (captureDevice && supportsD3D11 && chosenFmt == AV_PIX_FMT_NV12 && !wantHdr && !wantYuv444 &&
-            isD3dCapableEncoder && d3dVendorMatches)
+        bool usedHwFrames = false;
+        bool usedDerivedDevice = false;
+        if (gpuTarget && gpuTarget->device)
         {
-            ctx->hw_frames_ctx = CreateD3D11Nv12Frames(captureDevice, m_OutWidth, m_OutHeight);
-            if (ctx->hw_frames_ctx) ctx->pix_fmt = AV_PIX_FMT_D3D11;
+            const bool vendorMatches =
+                (isNvenc && gpuTarget->vendorId == 0x10DE) ||
+                (isAmf && gpuTarget->vendorId == 0x1002) ||
+                (isQsv && gpuTarget->vendorId == 0x8086);
+            if (vendorMatches && allowHardwareFrames && supportsD3D11 &&
+                chosenFmt == AV_PIX_FMT_NV12 && !wantHdr && !wantYuv444 && (isNvenc || isAmf))
+            {
+                ctx->hw_frames_ctx = CreateD3D11Nv12Frames(gpuTarget->device, m_OutWidth, m_OutHeight);
+                if (ctx->hw_frames_ctx)
+                {
+                    ctx->pix_fmt = AV_PIX_FMT_D3D11;
+                    usedHwFrames = true;
+                }
+            }
+
+            if (!usedHwFrames && vendorMatches)
+            {
+                if (isNvenc)
+                {
+                    av_opt_set_int(ctx->priv_data, "gpu", gpuTarget->vendorOrdinal, 0);
+                }
+                else if (isAmf)
+                {
+                    ctx->hw_device_ctx = CreateDerivedEncoderDevice(gpuTarget->device, AV_HWDEVICE_TYPE_AMF);
+                    usedDerivedDevice = (ctx->hw_device_ctx != nullptr);
+                }
+                else if (isQsv)
+                {
+                    ctx->hw_device_ctx = CreateDerivedEncoderDevice(gpuTarget->device, AV_HWDEVICE_TYPE_QSV);
+                    usedDerivedDevice = (ctx->hw_device_ctx != nullptr);
+                }
+            }
         }
+
         if (avcodec_open2(ctx, codec, nullptr) < 0)
         {
-            const bool retryWithCpuFrames = captureDevice && ctx->pix_fmt == AV_PIX_FMT_D3D11;
             avcodec_free_context(&ctx);
             if (isNvenc && !compatMode)
             {
-                if (TryOpenCandidate(cand, fps, bitrateKbps, wantHdr, wantYuv444, captureDevice, true)) return true;
+                if (TryOpenCandidate(cand, fps, bitrateKbps, wantHdr, wantYuv444, gpuTarget,
+                                     allowHardwareFrames, true))
+                {
+                    return true;
+                }
             }
-            if (retryWithCpuFrames && !compatMode)
+            if (usedHwFrames && !compatMode)
             {
-                return TryOpenCandidate(cand, fps, bitrateKbps, wantHdr, wantYuv444, nullptr, false);
+                if (TryOpenCandidate(cand, fps, bitrateKbps, wantHdr, wantYuv444, gpuTarget, false, false))
+                {
+                    return true;
+                }
+            }
+            if (usedDerivedDevice && !compatMode && gpuTarget && gpuTarget->sameVendorSingleGpu)
+            {
+                // Single GPU of this vendor: retry once without explicit derived hw_device_ctx in case
+                // a driver prefers self-initializing AMF/oneVPL directly on the sole adapter.
+                EncoderGpuTarget unpinned = *gpuTarget;
+                unpinned.device = nullptr;
+                return TryOpenCandidate(cand, fps, bitrateKbps, wantHdr, wantYuv444, &unpinned, false, true);
             }
             return false;
         }

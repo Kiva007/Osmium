@@ -130,14 +130,19 @@ namespace
         void RequestIdr(uint64_t minGapMs, bool useBackoff = true)
         {
             uint64_t nowMs = MobileTransport::NowMillis();
+            const uint64_t rttMs = transport ? static_cast<uint64_t>(transport->GetRttMs()) : 0ULL;
             uint64_t effectiveGap = minGapMs;
-            if (useBackoff && minGapMs > 0)
+            if (minGapMs > 0)
+            {
+                const uint64_t rttFloor = std::clamp<uint64_t>(rttMs + 140ULL, minGapMs, 950ULL);
+                effectiveGap = std::max(minGapMs, rttFloor);
+            }
+            if (useBackoff && effectiveGap > 0)
             {
                 const uint32_t retries = idrRetryCount.load(std::memory_order_relaxed);
-                if (retries == 0) effectiveGap = minGapMs;
-                else if (retries == 1) effectiveGap = std::max<uint64_t>(minGapMs, 400ULL);
-                else if (retries == 2) effectiveGap = std::max<uint64_t>(minGapMs, 700ULL);
-                else effectiveGap = std::max<uint64_t>(minGapMs, 1000ULL);
+                if (retries == 1) effectiveGap = std::max<uint64_t>(effectiveGap + 200ULL, 450ULL);
+                else if (retries == 2) effectiveGap = std::max<uint64_t>(effectiveGap * 2ULL, 750ULL);
+                else if (retries >= 3) effectiveGap = std::max<uint64_t>(effectiveGap * 2ULL, 1100ULL);
             }
             uint64_t last = lastIdrRequestMs.load(std::memory_order_relaxed);
             if (last != 0 && nowMs - last < effectiveGap) return;
@@ -494,8 +499,9 @@ namespace
         uint64_t lastWatchdogRecoverMs = 0;
         uint32_t watchdogRecoverCount = 0;
         uint64_t lastSurfaceRebindReqMs = 0;
+        uint64_t lastBacklogIdrMs = 0;
 
-        auto onRendered = [&](uint32_t rendered, uint32_t decUs, uint64_t renderedCaptureUs)
+        auto onRendered = [&](uint32_t rendered, uint32_t decUs, uint64_t renderedCaptureUs, bool resetIdrBackoff)
         {
             if (rendered == 0) return;
             const uint64_t nowUs = MobileTransport::NowMicros();
@@ -505,7 +511,10 @@ namespace
             }
             const uint64_t nowMs = nowUs / 1000ULL;
             ctx->lastRenderedMs.store(nowMs, std::memory_order_relaxed);
-            ctx->idrRetryCount.store(0, std::memory_order_relaxed);
+            if (resetIdrBackoff)
+            {
+                ctx->idrRetryCount.store(0, std::memory_order_relaxed);
+            }
             watchdogRecoverCount = 0;
             ctx->decodeTimeUs.store(decUs, std::memory_order_relaxed);
             ctx->renderedFramesWindow.fetch_add(rendered, std::memory_order_relaxed);
@@ -521,9 +530,11 @@ namespace
             bool hasFrame = false;
             bool gateWaiting = false;
             size_t queuedAfterPop = 0;
+            uint64_t queueSpanMs = 0;
             uint32_t gateDropped = 0;
+            const uint64_t rttMs = static_cast<uint64_t>(ctx->transport->GetRttMs());
             const uint64_t reorderGraceMs =
-                std::clamp<uint64_t>(static_cast<uint64_t>(ctx->transport->GetRttMs()) / 2ULL + 25ULL, 25ULL, 90ULL);
+                std::clamp<uint64_t>(rttMs / 2ULL + 25ULL, 25ULL, 140ULL);
             const int waitMs = ctx->decoder.HasInFlightFrames() ? 4 : 30;
             {
                 std::unique_lock<std::mutex> lock(ctx->frameQueueMutex);
@@ -536,6 +547,12 @@ namespace
                     ctx->frameQueue, MobileTransport::NowMillis(), gateDropped, frame, reorderGraceMs);
                 gateWaiting = ctx->decodeGate.waitingForKeyframe;
                 queuedAfterPop = ctx->frameQueue.size();
+                if (ctx->frameQueue.size() >= 2 &&
+                    ctx->frameQueue.back().captureTimeUs > ctx->frameQueue.front().captureTimeUs)
+                {
+                    queueSpanMs =
+                        (ctx->frameQueue.back().captureTimeUs - ctx->frameQueue.front().captureTimeUs) / 1000ULL;
+                }
             }
             if (gateDropped != 0)
             {
@@ -553,9 +570,22 @@ namespace
                 }
             }
 
-            if (queuedAfterPop >= osmium::kVideoMaxOrderedBacklog)
+            // Trigger backlog-catchup IDR only on genuine time-span latency buildup (>= 250ms) or
+            // near-full queue, with a long cooldown so high-FPS hosts (e.g. 120/240fps) never
+            // self-trigger continuous IDR storms when the phone display runs at 60-120Hz.
+            const bool severeBacklog =
+                !gateWaiting &&
+                ((queueSpanMs >= 250ULL && queuedAfterPop >= 12) ||
+                    queuedAfterPop >= (osmium::kVideoMaxQueuedFrames * 3) / 4);
+            if (severeBacklog)
             {
-                ctx->RequestIdr(350);
+                const uint64_t nowMs = MobileTransport::NowMillis();
+                const uint64_t backlogCooldownMs = std::max<uint64_t>(1500ULL, rttMs * 4ULL);
+                if (lastBacklogIdrMs == 0 || (nowMs - lastBacklogIdrMs) >= backlogCooldownMs)
+                {
+                    lastBacklogIdrMs = nowMs;
+                    ctx->RequestIdr(350);
+                }
             }
 
             if (!hasFrame)
@@ -567,7 +597,7 @@ namespace
                 uint32_t drained = ctx->decoder.DrainPendingOutput(drainDecUs, &drainCaptureUs);
                 if (drained > 0)
                 {
-                    onRendered(drained, drainDecUs, drainCaptureUs);
+                    onRendered(drained, drainDecUs, drainCaptureUs, !gateWaiting && queuedAfterPop <= osmium::kVideoMaxOrderedBacklog);
                 }
 
                 // Self-healing 0-FPS watchdog: if video bandwidth is actively flowing
@@ -597,11 +627,11 @@ namespace
 
                 if (!ctx->firstFrameRendered.load(std::memory_order_relaxed))
                 {
-                    ctx->RequestIdr(120, false);
+                    ctx->RequestIdr(140, false);
                 }
                 else if (gateWaiting)
                 {
-                    ctx->RequestIdr(350);
+                    ctx->RequestIdr(220);
                 }
                 if (queuedAfterPop > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
@@ -613,11 +643,17 @@ namespace
                 frame, decUs, queuedAfterPop > 0, &renderedCaptureUs);
             if (rendered != 0)
             {
-                onRendered(rendered, decUs, renderedCaptureUs > 0 ? renderedCaptureUs : frame.captureTimeUs);
+                const bool resetBackoff = frame.isKeyFrame ||
+                    (!gateWaiting && queuedAfterPop <= osmium::kVideoMaxOrderedBacklog);
+                onRendered(rendered, decUs, renderedCaptureUs > 0 ? renderedCaptureUs : frame.captureTimeUs, resetBackoff);
             }
             else if (ctx->decoder.IsWaitingForKeyFrame())
             {
-                ctx->RequestIdr(350);
+                {
+                    std::lock_guard<std::mutex> lock(ctx->frameQueueMutex);
+                    ctx->decodeGate.waitingForKeyframe = true;
+                }
+                ctx->RequestIdr(220);
             }
         }
     }

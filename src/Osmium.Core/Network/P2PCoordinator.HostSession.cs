@@ -818,7 +818,10 @@ public sealed partial class P2PCoordinator : IDisposable
                     AllowInputControl = (!viewOnly && s.HostAllowInputControl) ? 1 : 0,
                     CaptureCursor = s.HostCaptureCursor ? 1 : 0,
                     AllowRemoteDriverMgmt = (!viewOnly && s.HostAllowRemoteDriverMgmt) ? 1 : 0,
-                    RequireLocalDriverConfirm = s.HostRequireDriverConfirm ? 1 : 0
+                    RequireLocalDriverConfirm = s.HostRequireDriverConfirm ? 1 : 0,
+                    PreferredEncoderGpuId = string.IsNullOrWhiteSpace(s.PreferredEncoderGpuId)
+                        ? null
+                        : s.PreferredEncoderGpuId.Trim()
                 };
 
                 AuxTransferChannel? auxChannel = new AuxTransferChannel(

@@ -43,7 +43,9 @@ namespace osmium
             int encoderPreference,
             bool enableHdr = false,
             bool enableYuv444 = false,
-            ID3D11Device* captureDevice = nullptr);
+            ID3D11Device* captureDevice = nullptr,
+            const std::string& preferredGpuId = {},
+            bool allowHardwareFrames = true);
 
         void Shutdown();
         void ForceKeyFrame() { m_ForceIdr.store(true); }
@@ -70,6 +72,8 @@ namespace osmium
 
         std::string GetEncoderName() const { return m_EncoderName; }
         std::string GetCodecName() const { return m_CodecName; }
+        std::string GetGpuName() const { return m_ActiveGpuName; }
+        std::string GetGpuId() const { return m_ActiveGpuId; }
         proto::VideoCodecId GetCodecId() const { return m_CodecId; }
         int GetSrcWidth() const { return m_SrcWidth; }
         int GetSrcHeight() const { return m_SrcHeight; }
@@ -91,8 +95,20 @@ namespace osmium
             bool isHardware;
         };
 
+        struct EncoderGpuTarget
+        {
+            ID3D11Device* device = nullptr;
+            uint32_t vendorId = 0;
+            int32_t vendorOrdinal = 0;
+            bool isCaptureDevice = false;
+            bool isUserPreferred = false;
+            bool sameVendorSingleGpu = true;
+            std::string gpuId;
+            std::string gpuName;
+        };
+
         bool TryOpenCandidate(const EncoderCandidate& cand, int fps, int bitrateKbps, bool wantHdr, bool wantYuv444,
-                              ID3D11Device* captureDevice, bool compatMode = false);
+                              const EncoderGpuTarget* gpuTarget, bool allowHardwareFrames, bool compatMode = false);
         bool PrepareHardwareFrame(ID3D11Texture2D* nv12Texture);
         bool EnsureSwsContext(AVPixelFormat srcFmt);
         bool FillYuvFromRgb10Pq(const uint8_t* rgb10, int srcStride);
@@ -103,6 +119,7 @@ namespace osmium
         AVPacket* m_Pkt = nullptr;
         SwsContext* m_SwsCtx = nullptr;
         AVPixelFormat m_SwsSrcFmt = AV_PIX_FMT_NONE;
+        ID3D11Device* m_OwnedEncoderDevice = nullptr;
 
         int m_SrcWidth = 0;
         int m_SrcHeight = 0;
@@ -117,6 +134,8 @@ namespace osmium
 
         std::string m_EncoderName;
         std::string m_CodecName;
+        std::string m_ActiveGpuName;
+        std::string m_ActiveGpuId;
         proto::VideoCodecId m_CodecId = proto::VideoCodecId::H264;
         bool m_IsHardware = false;
         bool m_HdrActive = false;

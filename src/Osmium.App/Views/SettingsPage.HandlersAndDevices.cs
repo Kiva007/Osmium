@@ -292,6 +292,63 @@ public sealed partial class SettingsPage : Page
         App.Engine.SettingsService.SaveSettings();
     }
 
+    private void GpuCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading) return;
+        var s = App.Engine.SettingsService.Settings;
+
+        if (ReferenceEquals(sender, EncodeGpuCombo))
+        {
+            if (App.Engine.Coordinator.IsHostStreaming)
+            {
+                bool prev = _loading;
+                _loading = true;
+                PopulateSingleGpuCombo(EncodeGpuCombo, forEncode: true, s.PreferredEncoderGpuId,
+                    s.PreferredEncoderGpuName);
+                _loading = prev;
+                return;
+            }
+
+            string selectedId = (EncodeGpuCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString()?.Trim() ?? string.Empty;
+            s.PreferredEncoderGpuId = selectedId;
+            if (string.IsNullOrEmpty(selectedId))
+            {
+                s.PreferredEncoderGpuName = string.Empty;
+            }
+            else
+            {
+                var matched = App.Engine.Gpus.FirstOrDefault(g =>
+                    string.Equals(g.Id, selectedId, StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrEmpty(matched.Id))
+                {
+                    s.PreferredEncoderGpuName = matched.Name;
+                }
+            }
+
+            App.Engine.SettingsService.SaveSettings();
+        }
+        else if (ReferenceEquals(sender, DecodeGpuCombo))
+        {
+            string selectedId = (DecodeGpuCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString()?.Trim() ?? string.Empty;
+            s.PreferredDecoderGpuId = selectedId;
+            if (string.IsNullOrEmpty(selectedId))
+            {
+                s.PreferredDecoderGpuName = string.Empty;
+            }
+            else
+            {
+                var matched = App.Engine.Gpus.FirstOrDefault(g =>
+                    string.Equals(g.Id, selectedId, StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrEmpty(matched.Id))
+                {
+                    s.PreferredDecoderGpuName = matched.Name;
+                }
+            }
+
+            App.Engine.SettingsService.SaveSettings();
+        }
+    }
+
     private async void LanguageCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_loading) return;

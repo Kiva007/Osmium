@@ -30,6 +30,9 @@
     <ClInclude Include="src\ClientVideoDecoder.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\GpuAdapterHelper.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\HostAudioCapture.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -67,6 +70,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="src\ClientVideoDecoder.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="src\GpuAdapterHelper.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="src\HostAudioCapture.cpp">

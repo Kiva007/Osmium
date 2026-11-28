@@ -30,7 +30,8 @@ namespace osmium
         ClientVideoDecoder() = default;
         ~ClientVideoDecoder();
 
-        bool InitializeRenderer(HWND hwnd, bool enableVsync, int decoderPreference);
+        bool InitializeRenderer(HWND hwnd, bool enableVsync, int decoderPreference,
+                                const std::string& preferredGpuId = {});
 
         bool InitializeCompositionRenderer(
             IUnknown* swapChainPanelUnk,
@@ -39,7 +40,8 @@ namespace osmium
             float dpiScale,
             bool enableVsync,
             int decoderPreference,
-            bool enableHdr);
+            bool enableHdr,
+            const std::string& preferredGpuId = {});
 
         void Shutdown();
 
@@ -90,9 +92,23 @@ namespace osmium
         DiagStats GetDiagStats() const;
 
     private:
-        bool CreateD3DDevice();
+        struct RenderDeviceCandidate
+        {
+            bool useDefaultAdapter = false;
+            bool isUserPreferred = false;
+            bool supportsHardwareDecode = false;
+            LUID luid{};
+            std::string id;
+            std::string name;
+        };
+
+        std::vector<RenderDeviceCandidate> BuildRenderDeviceCandidates() const;
+        bool CreateD3DDeviceForCandidate(const RenderDeviceCandidate& cand, bool requireVideoSupport);
+        void ResetD3DDeviceResources();
         bool InitD3D11Hwnd(HWND hwnd);
         bool InitD3D11Composition(IUnknown* panelUnk, bool hdr);
+        bool TryOpenHwDecoderOnDevice(const AVCodec* decoder, ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                                      int width, int height);
         bool InitVideoProcessor(int srcW, int srcH, DXGI_FORMAT srcFmt, bool srcHdr);
         bool InitQuadRenderer();
         bool EnsureDecoder(proto::VideoCodecId codecId, int width, int height, uint8_t colorFlags, bool isKeyFrame);
@@ -126,9 +142,17 @@ namespace osmium
         Microsoft::WRL::ComPtr<IUnknown> m_PanelUnk;
         Microsoft::WRL::ComPtr<ID3D11Device> m_Device;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_Context;
+        Microsoft::WRL::ComPtr<ID3D11Device> m_HwDecodeDevice;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_HwDecodeContext;
         Microsoft::WRL::ComPtr<IDXGIFactory2> m_Factory;
         Microsoft::WRL::ComPtr<IDXGISwapChain1> m_SwapChain;
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_BackbufferRtv;
+        std::string m_PreferredGpuId;
+        LUID m_ActiveRenderGpuLuid{};
+        std::string m_ActiveRenderGpuId;
+        std::string m_ActiveRenderGpuName;
+        std::string m_ActiveDecodeGpuName;
+        bool m_DecodeOnSeparateGpu = false;
 
         Microsoft::WRL::ComPtr<ID3D11VideoDevice> m_VideoDevice;
         Microsoft::WRL::ComPtr<ID3D11VideoContext> m_VideoContext;

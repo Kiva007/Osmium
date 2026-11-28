@@ -191,6 +191,15 @@
   <data name="Set_DecAuto" xml:space="preserve"><value>Auto</value></data>
   <data name="Set_DecHw" xml:space="preserve"><value>Force Hardware</value></data>
   <data name="Set_DecSw" xml:space="preserve"><value>Force Software</value></data>
+  <data name="Set_EncodeGpu" xml:space="preserve"><value>Encoding GPU</value></data>
+  <data name="Set_EncodeGpuDesc" xml:space="preserve"><value>Select the GPU used for host hardware encoding; automatically falls back if unavailable or unsupported</value></data>
+  <data name="Set_DecodeGpu" xml:space="preserve"><value>Decoding GPU</value></data>
+  <data name="Set_DecodeGpuDesc" xml:space="preserve"><value>Select the GPU used for client hardware decoding and rendering; automatically falls back if unavailable or unsupported</value></data>
+  <data name="Set_GpuAuto" xml:space="preserve"><value>Auto (Recommended)</value></data>
+  <data name="Set_GpuNoHwEncodeSuffix" xml:space="preserve"><value> (No HW Encode, Fallback)</value></data>
+  <data name="Set_GpuNoHwDecodeSuffix" xml:space="preserve"><value> (No HW Decode, Fallback)</value></data>
+  <data name="Set_GpuUnavailableNamedFmt" xml:space="preserve"><value>{0} (Unavailable, Fallback)</value></data>
+  <data name="Set_GpuUnavailableGeneric" xml:space="preserve"><value>Selected GPU (Unavailable, Fallback)</value></data>
   <data name="Set_Hdr" xml:space="preserve"><value>Enable HDR 10-bit</value></data>
   <data name="Set_HdrDesc" xml:space="preserve"><value>Effective only when Windows HDR is enabled on the host</value></data>
   <data name="Set_Yuv444" xml:space="preserve"><value>Enable YUV 4:4:4 Chroma</value></data>

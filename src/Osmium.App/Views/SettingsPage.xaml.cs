@@ -16,6 +16,7 @@ public sealed partial class SettingsPage : Page
     private const int TabCount = 8;
     private const int CaptureSecurityTabIndex = 1;
     private const int RemotePowerTabIndex = 2;
+    private const int VideoTabIndex = 3;
     private const int DevicesTabIndex = 6;
 
     private static bool IsHostLockedTab(int index)
@@ -138,6 +139,10 @@ public sealed partial class SettingsPage : Page
         }
 
         EnableEncryptionSwitch.IsEnabled = !locked;
+        if (EncodeGpuCombo != null)
+        {
+            EncodeGpuCombo.IsEnabled = !locked;
+        }
         DeviceAliasBox.IsEnabled = !locked;
         CodePolicyCombo.IsEnabled = !locked;
         UseFixedCodeSwitch.IsEnabled = !locked;
@@ -326,6 +331,14 @@ public sealed partial class SettingsPage : Page
         {
             RefreshHostRemotePowerRowStatus();
         }
+        else if (targetIndex == VideoTabIndex)
+        {
+            bool prev = _loading;
+            _loading = true;
+            App.Engine.RefreshGpus();
+            PopulateGpuCombos();
+            _loading = prev;
+        }
         else if (targetIndex == DevicesTabIndex)
         {
             RenderDeviceManagementPanel();
@@ -454,6 +467,8 @@ public sealed partial class SettingsPage : Page
         SelectByTag(WindowModeCombo, ((int)s.WindowMode).ToString());
         SelectByTag(ClientCodecCombo, ((int)s.VideoCodec).ToString());
         SelectByTag(ClientDecoderCombo, ((int)s.VideoDecoderMode).ToString());
+        App.Engine.RefreshGpus();
+        PopulateGpuCombos();
         SelectByTag(AudioChannelsCombo, ((int)s.AudioChannels).ToString());
         SelectByTag(CaptureSysKeysCombo, ((int)s.CaptureSysKeys).ToString());
         SelectByTag(LanguageCombo, s.Language);
@@ -656,6 +671,10 @@ public sealed partial class SettingsPage : Page
         RowFramePacing.Description = LocalizationService.GetString("Set_FramePacingDesc");
         RowClientCodec.Title = LocalizationService.GetString("Set_Codec");
         RowClientDecoder.Title = LocalizationService.GetString("Set_Decoder");
+        RowEncodeGpu.Title = LocalizationService.GetString("Set_EncodeGpu");
+        RowEncodeGpu.Description = LocalizationService.GetString("Set_EncodeGpuDesc");
+        RowDecodeGpu.Title = LocalizationService.GetString("Set_DecodeGpu");
+        RowDecodeGpu.Description = LocalizationService.GetString("Set_DecodeGpuDesc");
         RowHdr.Title = LocalizationService.GetString("Set_Hdr");
         RowHdr.Description = LocalizationService.GetString("Set_HdrDesc");
         RowYuv444.Title = LocalizationService.GetString("Set_Yuv444");
@@ -902,6 +921,85 @@ public sealed partial class SettingsPage : Page
         }
 
         ClientFpsCombo.SelectedIndex = matchedIdx;
+    }
+
+    private void PopulateGpuCombos()
+    {
+        if (EncodeGpuCombo == null || DecodeGpuCombo == null) return;
+        var s = App.Engine.SettingsService.Settings;
+        PopulateSingleGpuCombo(EncodeGpuCombo, forEncode: true, s.PreferredEncoderGpuId, s.PreferredEncoderGpuName);
+        PopulateSingleGpuCombo(DecodeGpuCombo, forEncode: false, s.PreferredDecoderGpuId, s.PreferredDecoderGpuName);
+    }
+
+    private void PopulateSingleGpuCombo(ComboBox combo, bool forEncode, string savedId, string savedName)
+    {
+        combo.Items.Clear();
+        combo.Items.Add(new ComboBoxItem
+        {
+            Content = LocalizationService.GetString("Set_GpuAuto"),
+            Tag = string.Empty
+        });
+
+        var gpus = App.Engine.Gpus;
+        var nameTotals = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var gpu in gpus)
+        {
+            string n = gpu.Name;
+            nameTotals[n] = nameTotals.TryGetValue(n, out int c) ? c + 1 : 1;
+        }
+
+        var nameSeen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        string normalizedSaved = (savedId ?? string.Empty).Trim();
+        int matchedIndex = 0;
+        bool matchedSaved = string.IsNullOrEmpty(normalizedSaved) ||
+                            string.Equals(normalizedSaved, "auto", StringComparison.OrdinalIgnoreCase);
+
+        foreach (var gpu in gpus)
+        {
+            string displayName = string.IsNullOrWhiteSpace(gpu.Name) ? gpu.Id : gpu.Name;
+            int seen = nameSeen.TryGetValue(gpu.Name, out int prevSeen) ? prevSeen + 1 : 1;
+            nameSeen[gpu.Name] = seen;
+            if (nameTotals.TryGetValue(gpu.Name, out int total) && total > 1)
+            {
+                displayName = $"{displayName} #{seen}";
+            }
+
+            if (forEncode && gpu.SupportsHardwareEncode == 0)
+            {
+                displayName += LocalizationService.GetString("Set_GpuNoHwEncodeSuffix");
+            }
+            else if (!forEncode && gpu.SupportsHardwareDecode == 0)
+            {
+                displayName += LocalizationService.GetString("Set_GpuNoHwDecodeSuffix");
+            }
+
+            combo.Items.Add(new ComboBoxItem
+            {
+                Content = displayName,
+                Tag = gpu.Id
+            });
+
+            if (!matchedSaved && string.Equals(gpu.Id, normalizedSaved, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedIndex = combo.Items.Count - 1;
+                matchedSaved = true;
+            }
+        }
+
+        if (!matchedSaved)
+        {
+            string missingLabel = !string.IsNullOrWhiteSpace(savedName)
+                ? LocalizationService.Format("Set_GpuUnavailableNamedFmt", savedName.Trim())
+                : LocalizationService.GetString("Set_GpuUnavailableGeneric");
+            combo.Items.Add(new ComboBoxItem
+            {
+                Content = missingLabel,
+                Tag = normalizedSaved
+            });
+            matchedIndex = combo.Items.Count - 1;
+        }
+
+        combo.SelectedIndex = matchedIndex;
     }
 
     private void UpdateBitrateSliderBoundsAndValue()

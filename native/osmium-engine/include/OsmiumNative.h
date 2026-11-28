@@ -48,6 +48,23 @@ typedef struct OsmiumAudioDeviceInfo
     char name[256];
 } OsmiumAudioDeviceInfo;
 
+typedef struct OsmiumGpuInfo
+{
+    int32_t adapterIndex;
+    uint32_t vendorId;
+    uint32_t deviceId;
+    uint32_t subSysId;
+    uint32_t revision;
+    uint32_t luidLow;
+    int32_t luidHigh;
+    uint32_t dedicatedVideoMemoryMb;
+    int32_t supportsHardwareDecode;
+    int32_t supportsHardwareEncode;
+    int32_t isDefault;
+    char id[96];
+    char name[128];
+} OsmiumGpuInfo;
+
 typedef struct OsmiumGamepadInfo
 {
     int32_t joystickIndex;
@@ -131,6 +148,7 @@ typedef struct OsmiumHostConfig
     int32_t captureCursor;
     int32_t allowRemoteDriverMgmt;
     int32_t requireLocalDriverConfirm;
+    const char* preferredEncoderGpuId;
 } OsmiumHostConfig;
 
 typedef struct OsmiumClientConfig
@@ -162,6 +180,7 @@ typedef struct OsmiumClientConfig
     int32_t enableVirtualSpeaker;
     int32_t enableVirtualMic;
     const char* localMicDeviceId;
+    const char* preferredDecoderGpuId;
 } OsmiumClientConfig;
 
 typedef void (*OsmiumLogCallback)(const char* message);
@@ -203,6 +222,7 @@ OSMIUM_API void Osmium_Shutdown(void);
 OSMIUM_API int32_t Osmium_ProbeCapabilities(OsmiumCapabilities* outCaps);
 OSMIUM_API int32_t Osmium_EnumDisplays(OsmiumDisplayInfo* outDisplays, int32_t maxCount);
 OSMIUM_API int32_t Osmium_EnumMicDevices(OsmiumAudioDeviceInfo* outDevices, int32_t maxCount);
+OSMIUM_API int32_t Osmium_EnumGpus(OsmiumGpuInfo* outGpus, int32_t maxCount);
 OSMIUM_API int32_t Osmium_GetDriverStatus(int32_t* outHasUsbIp, int32_t* outIsElevated, int32_t* outIsSystem);
 OSMIUM_API int32_t Osmium_InstallVirtualDrivers(void);
 OSMIUM_API int32_t Osmium_UninstallVirtualDrivers(void);

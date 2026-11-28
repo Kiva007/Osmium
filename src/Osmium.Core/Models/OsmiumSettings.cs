@@ -288,6 +288,30 @@ public sealed class OsmiumSettings
         set;
     } = HardwarePreference.Auto;
 
+    public string PreferredEncoderGpuId
+    {
+        get;
+        set;
+    } = string.Empty;
+
+    public string PreferredEncoderGpuName
+    {
+        get;
+        set;
+    } = string.Empty;
+
+    public string PreferredDecoderGpuId
+    {
+        get;
+        set;
+    } = string.Empty;
+
+    public string PreferredDecoderGpuName
+    {
+        get;
+        set;
+    } = string.Empty;
+
     public bool EnableVsync
     {
         get;

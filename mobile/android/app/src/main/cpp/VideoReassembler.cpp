@@ -55,11 +55,25 @@ namespace osmium::mobile
 
         if (m_Pending.find(hdr->frameId) == m_Pending.end())
         {
-            // Keep pending reassembly table tightly bounded so bursts of incomplete
-            // frames never bloat memory or slow down stale purging.
-            while (m_Pending.size() >= 16)
+            // Keep enough in-flight reassembly slots for high-FPS streams (64 frames ~= 267ms at 240fps)
+            // and prefer evicting non-keyframes first so tiny P-frames cannot evict an in-flight IDR.
+            constexpr size_t kMaxPendingReasmFrames = 64;
+            while (m_Pending.size() >= kMaxPendingReasmFrames)
             {
-                m_Pending.erase(m_Pending.begin());
+                auto victim = m_Pending.end();
+                for (auto it = m_Pending.begin(); it != m_Pending.end(); ++it)
+                {
+                    if (!it->second.isKeyFrame)
+                    {
+                        victim = it;
+                        break;
+                    }
+                }
+                if (victim == m_Pending.end())
+                {
+                    victim = m_Pending.begin();
+                }
+                m_Pending.erase(victim);
             }
         }
 
@@ -165,7 +179,7 @@ namespace osmium::mobile
 
     bool VideoReassembler::PurgeStale(uint64_t nowMs, uint32_t rttMs)
     {
-        uint64_t timeoutMs = std::clamp<uint64_t>(static_cast<uint64_t>(rttMs) * 3ULL + 80ULL, 120ULL, 450ULL);
+        uint64_t timeoutMs = std::clamp<uint64_t>(static_cast<uint64_t>(rttMs) * 3ULL + 100ULL, 150ULL, 650ULL);
         bool purged = false;
         for (auto it = m_Pending.begin(); it != m_Pending.end();)
         {
