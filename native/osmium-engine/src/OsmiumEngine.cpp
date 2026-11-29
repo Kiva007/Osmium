@@ -1306,7 +1306,10 @@ namespace
 
             const uint64_t frameIntervalUs = 1000000ULL / static_cast<uint64_t>(activeFps);
             const bool wantPqCapture = ctx->encoder.IsPqHdrActive();
-            const int initialCaptureWaitMs = std::clamp<int>(static_cast<int>(frameIntervalUs / 1000ULL), 4, 16);
+            // [PATCH] +1ms 余量：60fps 时 frameInterval 取整是 16ms，而 DWM 的 Present
+            // 间隔是 16.67ms，等 16ms 会周期性错过一个 Present。多给 1ms 让等待窗口
+            // 完整覆盖一个 Present 周期；有帧时 AcquireNextFrame 会立即返回，不受影响。
+            const int initialCaptureWaitMs = std::clamp<int>(static_cast<int>(frameIntervalUs / 1000ULL) + 1, 4, 16);
 
             const uint64_t captureStartUs = NowMicros();
             const bool captured = ctx->capture.CaptureNextFrame(capFrame, initialCaptureWaitMs, wantPqCapture,
@@ -1426,7 +1429,13 @@ namespace
                             const size_t parityTotal = useFec ? fecPlan.parityTotal : 0;
                             const size_t totalPackets = totalChunks + parityTotal;
 
-                            const bool paceUdpBurst = (!isRelayRoute && totalPackets >= 2);
+                            // [PATCH] LAN 直连不做逐包节流。
+                            // 原来的条件对局域网也生效，于是每包插 100~110us 的等待：30Mbps 下
+                            // 一帧 ~173 包 = 17ms，被 maxSpanUs 封在 11ms，实测把 send 拖到 6.5ms，
+                            // 帧率死死卡在 45。这套 pacing 是给公网 ISP 尾队列和 Windows
+                            // NetworkThrottlingIndex 让路的，局域网既没有 ISP 队列、带宽也够，
+                            // 留着它纯粹是把等待烧进帧时间。
+                            const bool paceUdpBurst = (!isRelayRoute && !isLanRoute && totalPackets >= 2);
                             // On recovery keyframes up to 36 chunks (~41 KB), send a second decorrelated
                             // paced pass on direct UDP so 2-5% random WAN loss rarely drops recovery IDRs.
                             // FEC parity already covers that loss without doubling the burst.

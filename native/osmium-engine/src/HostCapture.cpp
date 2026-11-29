@@ -1790,6 +1790,25 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
     bool HostCapture::CaptureNextFrame(CapturedFrame& outFrame, int initialWaitMs, bool preferPqHdr,
                                        const std::atomic<bool>* privacyScreenActive)
     {
+        // [PATCH] 诊断：每 2 秒汇总一次 duplication 的真实行为
+        {
+            const uint64_t diagNow = NowMillis();
+            if (m_DiagLastLogMs == 0) m_DiagLastLogMs = diagNow;
+            if (diagNow - m_DiagLastLogMs >= 2000)
+            {
+                const double secs = static_cast<double>(diagNow - m_DiagLastLogMs) / 1000.0;
+                OSM_LOG_INFO("[diag] capture calls=%.1f/s timeout=%.1f/s pointerOnly=%.1f/s newFrames=%.1f/s waitMs=%d dupl=%d held=%d",
+                             m_DiagCalls / secs, m_DiagTimeouts / secs, m_DiagPointerOnly / secs,
+                             m_DiagNewFrames / secs, m_DiagLastWaitMs, m_Duplication ? 1 : 0,
+                             m_DuplicationFrameHeld ? 1 : 0);
+                m_DiagCalls = 0;
+                m_DiagTimeouts = 0;
+                m_DiagPointerOnly = 0;
+                m_DiagNewFrames = 0;
+                m_DiagLastLogMs = diagNow;
+            }
+            ++m_DiagCalls;
+        }
         const bool captureCursor = m_CaptureCursor.load(std::memory_order_relaxed);
         const auto privacyActive = [&] { return privacyScreenActive && privacyScreenActive->load(); };
         const auto captureGdi = [&](bool refreshBounds)
@@ -1865,7 +1884,24 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
 
         // The host loop already paces frame sampling. Reuse the cached desktop if no update is ready.
         const int minWaitMs = !m_HasLastFrame && m_OutputIsHdr ? 40 : 0;
-        const UINT effectiveTimeout = hasUsableCache ? 0 : static_cast<UINT>(std::max(initialWaitMs, minWaitMs));
+        // [PATCH] 有缓存帧时也必须给 DXGI 一个非零等待窗口。
+        // 原来这里是 `hasUsableCache ? 0 : ...`，即第一帧之后永远 AcquireNextFrame(0) 纯轮询。
+        // 零超时与 DWM 的 Present 相位稍一错开就返回 WAIT_TIMEOUT，上层只会拿到缓存帧
+        //（updated=false），于是 fresh fps 只有目标帧率的 1/3~1/6，画面卡成 PPT。
+        // 用调用方算好的 initialWaitMs（≈一个帧间隔）等待，有 Present 时立即返回，不拖慢
+        // 有帧的循环；只在桌面真的静止时才等满，而此时本来也没有新帧可发。
+        int waitMs = std::max(initialWaitMs, minWaitMs);
+        // [PATCH] 自适应放大等待窗口。initialWaitMs 是"一个目标帧间隔"，当目标帧率高于
+        // 桌面实际的 Present 频率时（例如 240fps 目标 → 4~5ms），这个窗口短于 DWM 的
+        // Present 间隔，AcquireNextFrame 会持续空转超时。连续超时就把窗口翻倍，
+        // 拿到帧后立刻回落，静止时才会停在放大值（而此时本来也没有新帧可发）。
+        if (m_TimeoutsSinceFrame > 0)
+        {
+            const int steps = std::min<int>(static_cast<int>(m_TimeoutsSinceFrame), 3);
+            waitMs = std::min(33, std::max(waitMs, 4) << steps);
+        }
+        const UINT effectiveTimeout = static_cast<UINT>(waitMs);
+        m_DiagLastWaitMs = waitMs;
 
         DXGI_OUTDUPL_FRAME_INFO frameInfo{};
         ComPtr<IDXGIResource> desktopRes;
@@ -1879,6 +1915,8 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
 
         if (hr == DXGI_ERROR_WAIT_TIMEOUT)
         {
+            ++m_TimeoutsSinceFrame;
+            ++m_DiagTimeouts;
             if (hasUsableCache)
             {
                 // When DXGI Desktop Duplication is healthy and simply waiting because desktop
@@ -1936,6 +1974,7 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         m_DuplicationFrameHeld = true;
         m_LastDxgiFrameOrGdiProbeMs = NowMillis();
         m_InitialHdrTimeouts = 0;
+        m_TimeoutsSinceFrame = 0;
 
         // Capture native DWM pointer updates (handles .ani frames & Accessibility oversized pointers)
         // while the DXGI duplication frame is held, even for pointer-only updates.
@@ -1944,6 +1983,17 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         // A pointer-only update can reuse the desktop unless a previous readback failed.
         if (frameInfo.LastPresentTime.QuadPart == 0 && hasUsableCache && m_ConsecutiveDuplFailures == 0)
         {
+            // [PATCH] DWM 的 pointer-only 更新（桌面内容没变、只有光标位置/形状变了）。
+            // 原来无条件 copyCachedFrame(false) 当"没变化"丢掉；在 240Hz 高刷屏上拖动窗口
+            // 或移动鼠标时，绝大多数采样都会落进这个分支，于是 fresh fps 被压到个位数。
+            // 开着光标捕获时，光标位置变了就是用户可见的画面变化：刷进缓存并标记为 updated。
+            if (captureCursor && m_LastFrameIsNv12)
+            {
+                ++m_DiagPointerOnly;
+                RefreshCachedNv12Cursor(m_LastFrameInGpu, captureCursor);
+                ++m_LastFrameRevision;
+                return copyCachedFrame(true);
+            }
             return copyCachedFrame(false);
         }
         if (frameInfo.LastPresentTime.QuadPart == 0 && !m_HasLastFrame)
@@ -2073,6 +2123,7 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
 
         m_ConsecutiveDuplFailures = 0;
         m_GdiFallbackUntilMs = 0;
+        ++m_DiagNewFrames;
 
         return copyCachedFrame(true);
     }
