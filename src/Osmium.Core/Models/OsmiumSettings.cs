@@ -114,6 +114,8 @@ public sealed class OsmiumSettings
 
     [JsonIgnore] public bool AutoConnectSignaling => true;
 
+    public bool RelayOnly { get; set; }
+
     public bool EnableEncryption
     {
         get;

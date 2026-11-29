@@ -454,6 +454,7 @@ public sealed partial class SettingsPage : Page
 
         StunPortBox.Value = s.StunPortOverride;
         PacketSizeBox.Value = Math.Clamp(s.PacketSize, 512, 1460);
+        RelayOnlySwitch.IsOn = s.RelayOnly;
         EnableEncryptionSwitch.IsOn = s.EnableEncryption;
 
         PopulateResolutionCombo(s.TargetWidth, s.TargetHeight);
@@ -712,6 +713,7 @@ public sealed partial class SettingsPage : Page
         LocalizationService.SetComboItems(CaptureSysKeysCombo,
             ("Set_SysKeysOff", "0"), ("Set_SysKeysFull", "1"), ("Set_SysKeysAlways", "2"));
 
+        RowRelayOnly.Title = LocalizationService.GetString("Set_RelayOnly");
         RowUdpPort.Title = LocalizationService.GetString("Set_UdpPort");
         RowUdpPort.Description = LocalizationService.GetString("Set_UdpPortDesc");
         RowPacketSize.Title = LocalizationService.GetString("Set_Mtu");

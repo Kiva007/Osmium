@@ -204,6 +204,7 @@
   <data name="Set_HdrDesc" xml:space="preserve"><value>需被控端开启Windows HDR后才可生效</value></data>
   <data name="Set_Yuv444" xml:space="preserve"><value>启用YUV 4:4:4无损色度采样</value></data>
   <data name="Set_PerfOverlay" xml:space="preserve"><value>默认显示性能监控悬浮窗</value></data>
+  <data name="Set_RelayOnly" xml:space="preserve"><value>仅使用云端中继</value></data>
   <data name="Set_ConnWarn" xml:space="preserve"><value>显示网络波动警告</value></data>
   <data name="Set_ConfWarn" xml:space="preserve"><value>显示解码与配置警告</value></data>
   <data name="Set_AudioChannels" xml:space="preserve"><value>声道配置</value></data>
@@ -656,6 +657,8 @@
   <data name="Host_RowFlashTaskbarOnConnectDesc" xml:space="preserve"><value>被控连接后任务栏上的Osmium窗口标签常亮红色，手动对焦窗口一次或断开后自动恢复常规</value></data>
   <data name="Conn_BlockedWhileHost" xml:space="preserve"><value>当前本机正在被远程控制，无法同时远控其他设备</value></data>
   <data name="Session_RouteRelay" xml:space="preserve"><value>云端中继</value></data>
+  <data name="Conn_ConnectingRelay" xml:space="preserve"><value>正在连接云端中继…</value></data>
+  <data name="Conn_RelayFailed" xml:space="preserve"><value>云端中继连接失败</value></data>
   <data name="Conn_SwitchingRelay" xml:space="preserve"><value>直连通道不可达，正在自动切换云端中继...</value></data>
   <data name="Conn_PunchRetryingFmt" xml:space="preserve"><value>直连通道重试中（第{0}/{1}次）...</value></data>
   <data name="Conn_VerifyingRelay" xml:space="preserve"><value>云端中继通道已建立，正在校验访问凭证...</value></data>

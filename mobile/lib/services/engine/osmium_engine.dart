@@ -160,13 +160,13 @@ class OsmiumEngine {
   }
 
   TransportCreationResult? createTransport({
-    required String stunHost,
+    required String? stunHost,
     required int stunPort,
   }) {
     final b = _bindings;
     if (b == null) return null;
 
-    final hostPtr = stunHost.toNativeUtf8();
+    final hostPtr = stunHost?.toNativeUtf8() ?? nullptr;
     final outTransport = calloc<Pointer<Void>>();
     final jsonBuf = calloc<Uint8>(16384);
     try {
@@ -184,7 +184,7 @@ class OsmiumEngine {
         candidatesJson: jsonStr,
       );
     } finally {
-      calloc.free(hostPtr);
+      if (hostPtr != nullptr) calloc.free(hostPtr);
       calloc.free(outTransport);
       calloc.free(jsonBuf);
     }

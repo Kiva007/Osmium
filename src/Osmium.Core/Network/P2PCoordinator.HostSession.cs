@@ -34,6 +34,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 return;
             }
 
+            bool relayOnly = _settings.Settings.RelayOnly;
             bool hostEncrypt = _settings.Settings.EnableEncryption;
             if (args.EnableEncryption != hostEncrypt)
             {
@@ -184,7 +185,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     Convert.ToBase64String(challengeNonce),
                     hostEncrypt);
 
-                var (preStunHost, preStunPort) = GetStunEndpoint();
+                var (preStunHost, preStunPort) = relayOnly ? (null, (ushort)0) : GetStunEndpoint();
                 preTransportTask = Task.Run(() =>
                 {
                     var sb = new StringBuilder(4096);
@@ -265,7 +266,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     return;
                 }
 
-                var (stunHost, stunPort) = GetStunEndpoint();
+                var (stunHost, stunPort) = relayOnly ? (null, (ushort)0) : GetStunEndpoint();
                 string preCandidatesJson = string.Empty;
                 if (preTransportTask != null)
                 {
@@ -313,6 +314,13 @@ public sealed partial class P2PCoordinator : IDisposable
                 bool reliableUnderlying = false;
                 if (args.WebRtcRequested || versionRes.WebRtc)
                 {
+                    if (relayOnly)
+                    {
+                        await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId,
+                            "TRANSPORT_ERROR", "Cloud relay only mode does not support WebRTC clients");
+                        return;
+                    }
+
                     bridgeReadyReached = true;
                     aesKey = DeriveSessionAesKey(hostEcdh, clientPubBytes, sessionToken);
                     if (audioTransport != IntPtr.Zero)
@@ -335,7 +343,7 @@ public sealed partial class P2PCoordinator : IDisposable
 
                     string rtcStunHost = !string.IsNullOrWhiteSpace(versionRes.StunHost)
                         ? versionRes.StunHost
-                        : stunHost;
+                        : (stunHost ?? string.Empty);
                     ushort rtcStunPort = versionRes.StunPort > 0 ? versionRes.StunPort : stunPort;
 
                     var rtc = new WebRtcPeerTransport(transport, audioTransport, _signaling, args.SessionId, _log);
@@ -513,8 +521,9 @@ public sealed partial class P2PCoordinator : IDisposable
                                 int aRoute = 0;
                                 var aEpSb = new StringBuilder(128);
                                 int aPunchOk = 0;
-                                if (!string.IsNullOrWhiteSpace(bridge.AudioCandidatesJson) &&
-                                    bridge.AudioCandidatesJson != "[]")
+                                bool skipDirectAudio = relayOnly || string.IsNullOrWhiteSpace(bridge.AudioCandidatesJson) ||
+                                    bridge.AudioCandidatesJson == "[]";
+                                if (!skipDirectAudio)
                                 {
                                     for (int aAttempt = 1; aAttempt <= 2 && !audioCt.IsCancellationRequested; aAttempt++)
                                     {
@@ -537,7 +546,10 @@ public sealed partial class P2PCoordinator : IDisposable
                                 {
                                     try
                                     {
-                                        await _signaling.SendRelayFallbackAsync(sidForAudio, "audio");
+                                        if (!skipDirectAudio || string.IsNullOrWhiteSpace(bridge.AudioRelayToken))
+                                        {
+                                            await _signaling.SendRelayFallbackAsync(sidForAudio, "audio");
+                                        }
                                     }
                                     catch
                                     {
@@ -642,9 +654,11 @@ public sealed partial class P2PCoordinator : IDisposable
                         }, CancellationToken.None);
                     }
 
+                    bool skipDirectVideo = relayOnly || string.IsNullOrWhiteSpace(bridge.CandidatesJson) ||
+                        bridge.CandidatesJson == "[]";
                     const int maxDirectAttempts = 2;
                     int punchOk = 0;
-                    for (int attempt = 1; attempt <= maxDirectAttempts; attempt++)
+                    for (int attempt = 1; !skipDirectVideo && attempt <= maxDirectAttempts; attempt++)
                     {
                         if (attempt > 1)
                         {
@@ -685,7 +699,10 @@ public sealed partial class P2PCoordinator : IDisposable
                     {
                         try
                         {
-                            await _signaling.SendRelayFallbackAsync(args.SessionId);
+                            if (!skipDirectVideo || string.IsNullOrWhiteSpace(bridge.RelayToken))
+                            {
+                                await _signaling.SendRelayFallbackAsync(args.SessionId);
+                            }
                         }
                         catch
                         {
@@ -734,7 +751,9 @@ public sealed partial class P2PCoordinator : IDisposable
                     {
                         if (!await SwitchHostToCloudRelayAsync())
                         {
-                            _log.Warn($"Host failed both direct P2P and Cloud Relay for {args.ClientDeviceId}");
+                            _log.Warn(skipDirectVideo
+                                ? $"Host failed to connect to Cloud Relay for {args.ClientDeviceId}"
+                                : $"Host failed both direct P2P and Cloud Relay for {args.ClientDeviceId}");
                             return;
                         }
                     }

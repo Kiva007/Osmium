@@ -1642,6 +1642,16 @@ class _MeTabState extends ConsumerState<MeTab> {
                                 ),
                                 const OsmiumCardDivider(),
                                 MiuixSwitchPreference(
+                                  title: '仅使用云端中继',
+                                  startAction: const OsmiumPrefIcon(
+                                    Icons.cloud_outlined,
+                                  ),
+                                  value: s.relayOnly,
+                                  onChanged: (v) =>
+                                      _update(s.copyWith(relayOnly: v)),
+                                ),
+                                const OsmiumCardDivider(),
+                                MiuixSwitchPreference(
                                   title: '剪贴板同步',
                                   startAction: const OsmiumPrefIcon(
                                     Icons.content_paste_rounded,

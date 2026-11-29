@@ -846,6 +846,12 @@
                             <TranslateTransform x:Name="PanelNetworkTranslate" X="0" />
                         </StackPanel.RenderTransform>
 
+                        <controls:SettingsRowCard x:Name="RowRelayOnly" Glyph="&#xE968;">
+                            <ToggleSwitch x:Name="RelayOnlySwitch"
+                                          Style="{StaticResource OsmiumCompactToggleStyle}"
+                                          Toggled="RelayOnlySwitch_Toggled" />
+                        </controls:SettingsRowCard>
+
                         <controls:SettingsRowCard x:Name="RowUdpPort" Glyph="&#xE99A;">
                             <NumberBox x:Name="StunPortBox" Style="{StaticResource OsmiumRowNumberBoxStyle}"
                                        Minimum="0" Maximum="65535" ValueChanged="NetworkNumberBox_ValueChanged" />

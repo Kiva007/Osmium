@@ -68,6 +68,7 @@ class OsmiumSettings {
     this.enableYuv444 = false,
     this.enableAudio = true,
     this.enableEncryption = true,
+    this.relayOnly = false,
     this.osdLevel = OsdLevel.compact,
     this.themePreference = ThemePreference.system,
     this.sharedClipboardEnabled = true,
@@ -141,6 +142,7 @@ class OsmiumSettings {
   final bool enableYuv444;
   final bool enableAudio;
   final bool enableEncryption;
+  final bool relayOnly;
   final OsdLevel osdLevel;
   final ThemePreference themePreference;
   final bool sharedClipboardEnabled;
@@ -164,6 +166,7 @@ class OsmiumSettings {
     bool? enableYuv444,
     bool? enableAudio,
     bool? enableEncryption,
+    bool? relayOnly,
     OsdLevel? osdLevel,
     ThemePreference? themePreference,
     bool? sharedClipboardEnabled,
@@ -188,6 +191,7 @@ class OsmiumSettings {
       enableYuv444: enableYuv444 ?? this.enableYuv444,
       enableAudio: enableAudio ?? this.enableAudio,
       enableEncryption: enableEncryption ?? this.enableEncryption,
+      relayOnly: relayOnly ?? this.relayOnly,
       osdLevel: osdLevel ?? this.osdLevel,
       themePreference: themePreference ?? this.themePreference,
       sharedClipboardEnabled:
@@ -214,6 +218,7 @@ class OsmiumSettings {
     'enableYuv444': enableYuv444,
     'enableAudio': enableAudio,
     'enableEncryption': enableEncryption,
+    'relayOnly': relayOnly,
     'osdLevel': osdLevel.index,
     'themePreference': themePreference.index,
     'sharedClipboardEnabled': sharedClipboardEnabled,
@@ -258,6 +263,7 @@ class OsmiumSettings {
       enableYuv444: json['enableYuv444'] == true,
       enableAudio: json['enableAudio'] != false,
       enableEncryption: json['enableEncryption'] != false,
+      relayOnly: json['relayOnly'] == true,
       osdLevel: enumAt(OsdLevel.values, json['osdLevel'], OsdLevel.compact),
       themePreference: enumAt(
         ThemePreference.values,

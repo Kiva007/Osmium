@@ -4169,7 +4169,11 @@ OSMIUM_API int32_t Osmium_CreateTransport(
     if (!outTransport) return 0;
     auto* t = new OsmiumTransport();
     std::string candidates;
-    if (!t->InitializeAndProbeStun(stunHost, stunPort, candidates))
+    if (!stunHost && stunPort == 0)
+    {
+        candidates = "[]";
+    }
+    else if (!t->InitializeAndProbeStun(stunHost, stunPort, candidates))
     {
         delete t;
         return 0;

@@ -238,6 +238,7 @@ OSMIUM_API int32_t Osmium_GetConnectedGamepads(OsmiumGamepadInfo* outGamepads, i
 OSMIUM_API int32_t Osmium_PollGamepadState(int32_t joystickIndex, OsmiumGamepadLiveState* outState);
 OSMIUM_API int32_t Osmium_AddGamepadMapping(const char* mappingString);
 
+// A null STUN host and zero port create a relay-only transport without UDP sockets.
 OSMIUM_API int32_t Osmium_CreateTransport(
     const char* stunHost,
     uint16_t stunPort,

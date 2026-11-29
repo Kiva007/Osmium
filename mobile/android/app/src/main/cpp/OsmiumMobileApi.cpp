@@ -861,7 +861,11 @@ extern "C"
         if (!outTransport) return 0;
         auto* t = new MobileTransport();
         std::string json;
-        if (!t->InitializeAndProbeStun(stunHost, stunPort, json))
+        if (!stunHost && stunPort == 0)
+        {
+            json = "[]";
+        }
+        else if (!t->InitializeAndProbeStun(stunHost, stunPort, json))
         {
             delete t;
             return 0;

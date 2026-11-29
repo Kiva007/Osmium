@@ -72,7 +72,7 @@ Future<T> _defaultEngineOpRunner<T>(FutureOr<T> Function() op) =>
 // unsendable, so worker-isolate ops are built here and capture only arguments.
 (int, String)? Function() _createTransportOp(
   OsmiumEngine Function() engineFactory,
-  String stunHost,
+  String? stunHost,
   int stunPort,
 ) => () {
   final created = engineFactory().createTransport(
@@ -366,6 +366,7 @@ class RemoteSessionController extends ChangeNotifier {
     }
 
     final epoch = ++_connectEpoch;
+    final relayOnly = _settings.relayOnly;
     _cancelling = false;
     _request = req;
     _hostName = req.targetDeviceName;
@@ -536,8 +537,8 @@ class RemoteSessionController extends ChangeNotifier {
     Future<NativeSurfaceInfo?>? preSurfaceFuture;
     try {
       final engineFactory = _isolateEngineFactory;
-      final preStunHost = signaling.advertisedStunHost;
-      final preStunPort = signaling.advertisedStunPort;
+      final preStunHost = relayOnly ? null : signaling.advertisedStunHost;
+      final preStunPort = relayOnly ? 0 : signaling.advertisedStunPort;
 
       preTransportFuture = _engineOpRunner<(int, String)?>(
         _createTransportOp(engineFactory, preStunHost, preStunPort),
@@ -661,10 +662,11 @@ class RemoteSessionController extends ChangeNotifier {
       preTransportFuture = null;
 
       // Rare fallback: challenge advertised a different STUN endpoint and pre-gather had no srflx.
-      if (!aborted() &&
+      if (!relayOnly &&
+          !aborted() &&
           transportRes != null &&
           !transportRes.$2.contains('"srflx"') &&
-          (stunHost.toLowerCase() != preStunHost.toLowerCase() ||
+          (stunHost.toLowerCase() != preStunHost?.toLowerCase() ||
               stunPort != preStunPort)) {
         engine.destroyTransport(Pointer<Void>.fromAddress(transportRes.$1));
         transportRes = await _engineOpRunner<(int, String)?>(
@@ -746,16 +748,21 @@ class RemoteSessionController extends ChangeNotifier {
               audioTransport: audioPtr,
               audioSessionToken: audioSessionToken,
               bridge: bridge,
+              relayOnly: relayOnly,
               engineFactory: engineFactory,
             ),
           );
         }
       }
 
-      final peerCandidates = bridge.candidatesJson;
+      final peerCandidates = bridge.candidatesJson.trim();
+      final skipDirectVideo = relayOnly ||
+          peerCandidates.isEmpty || peerCandidates == '[]';
       const maxDirectAttempts = 2;
       var p2p = (false, 0, '');
-      for (var attempt = 1; attempt <= maxDirectAttempts; attempt++) {
+      for (var attempt = 1;
+          !skipDirectVideo && attempt <= maxDirectAttempts;
+          attempt++) {
         if (aborted()) return;
         _setPhase(
           SessionPhase.negotiatingTransport,
@@ -790,10 +797,14 @@ class RemoteSessionController extends ChangeNotifier {
       if (aborted()) return;
 
       Future<bool> switchToRelay() async {
-        _setPhase(SessionPhase.connectingRelay, '正在切换云端高速中继');
-        signaling.sendRelayFallback(sessionId: sid);
-
+        _setPhase(
+          SessionPhase.connectingRelay,
+          skipDirectVideo ? '正在连接云端中继' : '正在切换云端高速中继',
+        );
         var relayToken = bridge.relayToken;
+        if (!skipDirectVideo || relayToken.trim().isEmpty) {
+          signaling.sendRelayFallback(sessionId: sid);
+        }
         var relayPath = bridge.relayPath;
         if (relayToken.trim().isEmpty) {
           try {
@@ -821,7 +832,9 @@ class RemoteSessionController extends ChangeNotifier {
       var usedRelay = false;
       if (!p2p.$1) {
         if (!await switchToRelay()) {
-          if (!aborted()) _fail('直连与云端中继均失败');
+          if (!aborted()) {
+            _fail(skipDirectVideo ? '云端中继连接失败' : '直连与云端中继均失败');
+          }
           return;
         }
         usedRelay = true;
@@ -1174,6 +1187,7 @@ class RemoteSessionController extends ChangeNotifier {
     required Pointer<Void> audioTransport,
     required Uint8List audioSessionToken,
     required BridgeReadyEvent bridge,
+    required bool relayOnly,
     required OsmiumEngine Function() engineFactory,
   }) async {
     bool aborted() => _isStale(epoch);
@@ -1189,8 +1203,10 @@ class RemoteSessionController extends ChangeNotifier {
 
     try {
       var audioConnected = false;
-      if (bridge.audioCandidatesJson.isNotEmpty &&
-          bridge.audioCandidatesJson != '[]') {
+      final audioCandidates = bridge.audioCandidatesJson.trim();
+      final skipDirectAudio = relayOnly ||
+          audioCandidates.isEmpty || audioCandidates == '[]';
+      if (!skipDirectAudio) {
         for (var attempt = 1; attempt <= 2; attempt++) {
           if (aborted()) return;
           final res = await _runTransportOp(
@@ -1199,7 +1215,7 @@ class RemoteSessionController extends ChangeNotifier {
               engineFactory,
               audioAddr,
               audioSessionToken,
-              bridge.audioCandidatesJson,
+              audioCandidates,
               1400,
             ),
           );
@@ -1213,8 +1229,10 @@ class RemoteSessionController extends ChangeNotifier {
       }
 
       if (!audioConnected && !aborted()) {
-        signaling.sendRelayFallback(sessionId: sessionId, channel: 'audio');
         var arToken = bridge.audioRelayToken;
+        if (!skipDirectAudio || arToken.trim().isEmpty) {
+          signaling.sendRelayFallback(sessionId: sessionId, channel: 'audio');
+        }
         var arPath = bridge.audioRelayPath.isNotEmpty
             ? bridge.audioRelayPath
             : '/relay-audio';

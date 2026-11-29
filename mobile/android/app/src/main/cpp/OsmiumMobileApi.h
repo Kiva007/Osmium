@@ -98,6 +98,7 @@ OSMIUM_MOBILE_API int32_t OsmiumMobile_DeriveAudioKey(
 // ---------------------------------------------------------------------------
 // Transport & Handshake
 // ---------------------------------------------------------------------------
+// A null STUN host and zero port create a relay-only transport without UDP sockets.
 OSMIUM_MOBILE_API int32_t OsmiumMobile_CreateTransport(
     const char* stunHost,
     uint16_t stunPort,

@@ -422,6 +422,14 @@ public sealed partial class SettingsPage : Page
         }
     }
 
+    private void RelayOnlySwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var settings = App.Engine.SettingsService;
+        settings.Settings.RelayOnly = RelayOnlySwitch.IsOn;
+        settings.SaveSettings();
+    }
+
     private void SettingSwitch_Toggled(object sender, RoutedEventArgs e)
     {
         if (_loading) return;

@@ -780,7 +780,8 @@ public sealed partial class P2PCoordinator : IDisposable
         byte[] sessionToken = RandomNumberGenerator.GetBytes(16);
         byte[] audioSessionToken = DeriveAudioSessionToken(sessionToken);
         string sessionId = Convert.ToHexString(sessionToken);
-        var (stunHost, stunPort) = GetStunEndpoint();
+        bool relayOnly = _settings.Settings.RelayOnly;
+        var (stunHost, stunPort) = relayOnly ? (null, (ushort)0) : GetStunEndpoint();
         IntPtr transport = IntPtr.Zero;
         IntPtr audioTransport = IntPtr.Zero;
         Task<(IntPtr Handle, string CandidatesJson)>? preTransportTask = null;
@@ -1123,7 +1124,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     return (false, Tr("Conn_VersionIncompatible", "Incompatible versions: {0}", reasonText));
                 }
 
-                ClientStageUpdated?.Invoke(Tr("Conn_Probing", "Detecting network endpoints..."));
+                if (!relayOnly) ClientStageUpdated?.Invoke(Tr("Conn_Probing", "Detecting network endpoints..."));
                 string localCandidatesJson;
                 if (preTransportTask != null)
                 {
@@ -1132,9 +1133,9 @@ public sealed partial class P2PCoordinator : IDisposable
                     transport = pre.Handle;
                     localCandidatesJson = pre.CandidatesJson;
 
-                    string chStunHost = !string.IsNullOrWhiteSpace(challenge.StunHost) ? challenge.StunHost : stunHost;
+                    string chStunHost = !string.IsNullOrWhiteSpace(challenge.StunHost) ? challenge.StunHost : (stunHost ?? string.Empty);
                     ushort chStunPort = challenge.StunPort > 0 ? challenge.StunPort : stunPort;
-                    if (transport != IntPtr.Zero &&
+                    if (!relayOnly && transport != IntPtr.Zero &&
                         !localCandidatesJson.Contains("\"srflx\"", StringComparison.Ordinal) &&
                         (!string.Equals(chStunHost, stunHost, StringComparison.OrdinalIgnoreCase) ||
                          chStunPort != stunPort))
@@ -1269,8 +1270,9 @@ public sealed partial class P2PCoordinator : IDisposable
                             int audioRoute = 0;
                             var audioEpSb = new StringBuilder(128);
                             int audioPunchOk = 0;
-                            if (!string.IsNullOrWhiteSpace(bridge.AudioCandidatesJson) &&
-                                bridge.AudioCandidatesJson != "[]")
+                            bool skipDirectAudio = relayOnly || string.IsNullOrWhiteSpace(bridge.AudioCandidatesJson) ||
+                                bridge.AudioCandidatesJson == "[]";
+                            if (!skipDirectAudio)
                             {
                                 for (int aAttempt = 1; aAttempt <= 2 && !audioCt.IsCancellationRequested; aAttempt++)
                                 {
@@ -1293,7 +1295,10 @@ public sealed partial class P2PCoordinator : IDisposable
                             {
                                 try
                                 {
-                                    await _signaling.SendRelayFallbackAsync(sessionId, "audio");
+                                    if (!skipDirectAudio || string.IsNullOrWhiteSpace(bridge.AudioRelayToken))
+                                    {
+                                        await _signaling.SendRelayFallbackAsync(sessionId, "audio");
+                                    }
                                 }
                                 catch
                                 {
@@ -1374,11 +1379,13 @@ public sealed partial class P2PCoordinator : IDisposable
                     }, CancellationToken.None);
                 }
 
+                bool skipDirectVideo = relayOnly || string.IsNullOrWhiteSpace(bridge.CandidatesJson) ||
+                    bridge.CandidatesJson == "[]";
                 const int maxDirectAttempts = 2;
                 var epSb = new StringBuilder(128);
                 int transportRoute = 0;
                 int punchOk = 0;
-                for (int attempt = 1; attempt <= maxDirectAttempts; attempt++)
+                for (int attempt = 1; !skipDirectVideo && attempt <= maxDirectAttempts; attempt++)
                 {
                     ct.ThrowIfCancellationRequested();
                     ClientStageUpdated?.Invoke(attempt == 1
@@ -1423,11 +1430,15 @@ public sealed partial class P2PCoordinator : IDisposable
 
                 async Task<bool> SwitchToCloudRelayAsync()
                 {
-                    ClientStageUpdated?.Invoke(Tr("Conn_SwitchingRelay",
-                        "Direct connection unavailable, switching to Cloud Relay..."));
+                    ClientStageUpdated?.Invoke(skipDirectVideo
+                        ? Tr("Conn_ConnectingRelay", "Connecting to Cloud Relay…")
+                        : Tr("Conn_SwitchingRelay", "Direct connection unavailable, switching to Cloud Relay..."));
                     try
                     {
-                        await _signaling.SendRelayFallbackAsync(sessionId);
+                        if (!skipDirectVideo || string.IsNullOrWhiteSpace(bridge.RelayToken))
+                        {
+                            await _signaling.SendRelayFallbackAsync(sessionId);
+                        }
                     }
                     catch
                     {
@@ -1478,8 +1489,9 @@ public sealed partial class P2PCoordinator : IDisposable
                 {
                     if (!await SwitchToCloudRelayAsync())
                     {
-                        return (false,
-                            Tr("Conn_PunchFailed", "Failed to establish connection (direct and relay failed)"));
+                        return (false, skipDirectVideo
+                            ? Tr("Conn_RelayFailed", "Could not connect to Cloud Relay")
+                            : Tr("Conn_PunchFailed", "Failed to establish connection (direct and relay failed)"));
                     }
                 }
 
