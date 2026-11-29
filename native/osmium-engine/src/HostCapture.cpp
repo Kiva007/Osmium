@@ -1295,6 +1295,9 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (FAILED(m_Device->CreateTexture2D(&desc, nullptr, &nv12.readback))) return false;
+        if (FAILED(m_Device->CreateTexture2D(&desc, nullptr, &nv12.readback2))) return false;
+        nv12.readbackIndex = 0;
+        nv12.readbackPending = false;
 
         if (FAILED(
                 videoDevice->CreateVideoProcessorOutputView(nv12.output.Get(), formats.Get(), &outView, &nv12.outputView
@@ -1753,11 +1756,41 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         if (SUCCEEDED(hr))
         {
             if (keepOnGpu) return true;
-            m_Context->CopyResource(nv12.readback.Get(), nv12.output.Get());
-            if (ReadStagingPixels(nv12.readback.Get(), nv12.outputWidth,
-                                  static_cast<size_t>(nv12.outputHeight) * 3 / 2))
+            const size_t rows = static_cast<size_t>(nv12.outputHeight) * 3 / 2;
+            if (nv12.readback2)
             {
-                return true;
+                // [PATCH] 双缓冲读回。VideoProcessorBlt 之后立刻 Map 当前这块，会同步等
+                // GPU 把 blit 写完（实测 3~4ms，偶发 30ms 级尖峰）。改成两块 staging
+                // 轮转：这一帧的结果写进 writeTex，同时读上一帧已经写完的 readTex，
+                // Map 永远不会等待。代价是画面延迟一帧，远控场景可以接受。
+                ID3D11Texture2D* writeTex =
+                    (nv12.readbackIndex == 0) ? nv12.readback.Get() : nv12.readback2.Get();
+                ID3D11Texture2D* readTex =
+                    (nv12.readbackIndex == 0) ? nv12.readback2.Get() : nv12.readback.Get();
+                bool ok = true;
+                if (!nv12.readbackPending)
+                {
+                    // 第一帧没有可读的旧数据，阻塞读一次把流水线建立起来
+                    m_Context->CopyResource(writeTex, nv12.output.Get());
+                    ok = ReadStagingPixels(writeTex, nv12.outputWidth, rows);
+                    nv12.readbackPending = true;
+                }
+                else
+                {
+                    ok = ReadStagingPixels(readTex, nv12.outputWidth, rows);
+                    if (ok) m_Context->CopyResource(writeTex, nv12.output.Get());
+                }
+                nv12.readbackIndex ^= 1;
+                if (ok) return true;
+            }
+            else
+            {
+                m_Context->CopyResource(nv12.readback.Get(), nv12.output.Get());
+                if (ReadStagingPixels(nv12.readback.Get(), nv12.outputWidth,
+                                      static_cast<size_t>(nv12.outputHeight) * 3 / 2))
+                {
+                    return true;
+                }
             }
         }
         OSM_LOG_WARN("HostCapture GPU NV12 readback failed; using BGRA capture");

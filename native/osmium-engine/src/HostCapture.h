@@ -180,6 +180,11 @@ namespace osmium
             Microsoft::WRL::ComPtr<ID3D11Buffer> cursorCb;
             Microsoft::WRL::ComPtr<ID3D11Texture2D> output;
             Microsoft::WRL::ComPtr<ID3D11Texture2D> readback;
+            // [PATCH] 双缓冲读回：一块用来接当前帧的 blit 结果，另一块留给下一轮读。
+            // 这样 Map() 读的永远是上一帧已经写完的纹理，不会同步等 GPU。
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> readback2;
+            int readbackIndex = 0;
+            bool readbackPending = false;
         } m_Nv12;
 
         HDC m_CursorScreenDc = nullptr;
