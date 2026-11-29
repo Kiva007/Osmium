@@ -65,8 +65,8 @@ jobs:
         id: package
         run: |
           app="build/macos/Build/Products/Release/Osmium.app"
-          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/Osmium"
-          lipo -verify_arch arm64 x86_64 "$app/Contents/Frameworks/libosmium_mac_engine.dylib"
+          lipo "$app/Contents/MacOS/Osmium" -verify_arch arm64 x86_64
+          lipo "$app/Contents/Frameworks/libosmium_mac_engine.dylib" -verify_arch arm64 x86_64
           codesign --verify --deep --strict "$app"
 
           version=$(awk '$1 == "version:" {print $2; exit}' pubspec.yaml)
