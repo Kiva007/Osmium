@@ -275,6 +275,10 @@ class TouchControlLayerState extends State<TouchControlLayer>
   void dispose() {
     _cancelRemoteContacts();
     if (_touchPointer != null) _touchLift(TouchPhase.cancel);
+    // Leaving mid-drag must not leave the host's left button held down.
+    if (_dragging || _precisionDragging) {
+      widget.controller.sendMouseButton(_leftButton, false);
+    }
     _longPressTimer?.cancel();
     _multiTapTimer?.cancel();
     _doubleTapTimer?.cancel();

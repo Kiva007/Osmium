@@ -841,6 +841,10 @@ public sealed partial class SignalingClient : IDisposable
                     string reason = root.TryGetProperty("reason", out var r) && r.ValueKind == JsonValueKind.String
                         ? r.GetString() ?? "Peer ended session"
                         : "Peer ended session";
+                    if (root.TryGetProperty("peerOffline", out var po) && po.ValueKind == JsonValueKind.True)
+                    {
+                        reason = PeerOfflineReason;
+                    }
                     int cooldownMs = root.TryGetProperty("remainingMs", out var rm) &&
                                      rm.ValueKind == JsonValueKind.Number
                         ? Math.Max(0, rm.GetInt32())
@@ -1242,25 +1246,13 @@ public sealed partial class SignalingClient : IDisposable
                             }
                         }
 
-                        if (addresses.Length > 0)
-                        {
-                            ResolvedServerIp = addresses[0].ToString();
-                        }
-
-                        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
-                        {
-                            NoDelay = true
-                        };
-                        try
-                        {
-                            await socket.ConnectAsync(addresses, port, token);
-                            return new NetworkStream(socket, ownsSocket: true);
-                        }
-                        catch
-                        {
-                            socket.Dispose();
-                            throw;
-                        }
+                        var socket = await StaggeredTcpConnect.ConnectAsync(addresses, port,
+                            () => new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+                            {
+                                NoDelay = true
+                            }, token);
+                        ResolvedServerIp = ((IPEndPoint?)socket.RemoteEndPoint)?.Address.ToString() ?? string.Empty;
+                        return new NetworkStream(socket, ownsSocket: true);
                     }
                 };
                 using var invoker = new HttpMessageInvoker(ipv4Handler);

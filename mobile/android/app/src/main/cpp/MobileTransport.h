@@ -111,6 +111,10 @@ namespace osmium::mobile
     private:
         bool ResolveIPv4(const char* host, uint16_t port, sockaddr_in& outAddr);
         bool RawSendTo(int sock, const sockaddr_storage& target, socklen_t addrLen, const void* data, size_t len);
+        // Path migration: after a silent spell the socket is disassociated so a Wi-Fi <-> cellular
+        // switch picks a new source address, and the peer is re-adopted from its next packet.
+        void OpenPathForMigrationIfSilent(int sock, uint64_t nowMs);
+        void AdoptPeerAddress(int sock, const sockaddr_storage& from, socklen_t fromLen, bool allowChange);
         bool EncryptFrame(const uint8_t* plain, size_t plainLen, uint8_t* outWire, size_t& outWireLen);
         bool FramePlaintext(const uint8_t* plain, size_t plainLen, uint8_t* outWire, size_t& outWireLen);
         bool DecryptFrame(const uint8_t* wire, size_t wireLen, std::vector<uint8_t>& outPlain);
@@ -138,6 +142,8 @@ namespace osmium::mobile
         int32_t m_PunchAttemptCount = 0;
         sockaddr_storage m_PeerAddr{};
         socklen_t m_PeerAddrLen = 0;
+        std::mutex m_PeerAddrMutex; // guards m_PeerAddr against migration while unconnected
+        std::atomic<uint64_t> m_LastAuthRxMs{0};
 
         uint8_t m_SessionToken[16]{};
         uint8_t m_NoncePrefix[4]{};

@@ -208,6 +208,11 @@ OSMIUM_MOBILE_API void OsmiumMobile_SendKey(
     int32_t isDown,
     int32_t isExtended);
 
+// Sends a release for every mouse button (and, with includeKeys, every key) still held down.
+OSMIUM_MOBILE_API void OsmiumMobile_ReleaseHeldInput(
+    void* session,
+    int32_t includeKeys);
+
 OSMIUM_MOBILE_API void OsmiumMobile_SendUnicodeText(
     void* session,
     const char* utf8Text,

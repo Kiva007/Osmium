@@ -26,11 +26,24 @@ namespace osmium
         proto::VideoCodecId codecId = proto::VideoCodecId::H264;
     };
 
+    struct AnnexBFrameInfo
+    {
+        bool hasIdr = false;
+        bool hasCraOrBla = false;
+        bool hasParamSets = false;
+    };
+
     class HostVideoEncoder
     {
     public:
         HostVideoEncoder() = default;
         ~HostVideoEncoder();
+
+        static int ComputeVbvBufferBits(int bitrateKbps, int fps, bool isWanRoute);
+        static AnnexBFrameInfo InspectAnnexBFrame(
+            proto::VideoCodecId codecId,
+            const uint8_t* data,
+            size_t len);
 
         bool Initialize(
             int srcWidth,
@@ -45,7 +58,8 @@ namespace osmium
             bool enableYuv444 = false,
             ID3D11Device* captureDevice = nullptr,
             const std::string& preferredGpuId = {},
-            bool allowHardwareFrames = true);
+            bool allowHardwareFrames = true,
+            bool isWanRoute = false);
 
         void Shutdown();
         void ForceKeyFrame() { m_ForceIdr.store(true); }
@@ -80,6 +94,11 @@ namespace osmium
         int GetOutWidth() const { return m_OutWidth; }
         int GetOutHeight() const { return m_OutHeight; }
         bool IsHardwareEncoder() const { return m_IsHardware; }
+        bool SupportsRuntimeBitrate() const { return m_RuntimeBitrate; }
+        // NVENC resets with a forced IDR on every bitrate change and reopening does too, so those
+        // changes need hysteresis; QSV retunes in place.
+        bool BitrateChangeForcesIdr() const { return m_IsNvenc || !m_RuntimeBitrate; }
+        bool IsWanRoute() const { return m_IsWanRoute; }
         bool IsHdrActive() const { return m_HdrActive; }
         bool IsPqHdrActive() const { return m_PqHdrActive; }
         bool IsYuv444Active() const { return m_Yuv444Active; }
@@ -138,9 +157,15 @@ namespace osmium
         std::string m_ActiveGpuId;
         proto::VideoCodecId m_CodecId = proto::VideoCodecId::H264;
         bool m_IsHardware = false;
+        bool m_IsNvenc = false;
+        bool m_IsWanRoute = false;
         bool m_HdrActive = false;
         bool m_PqHdrActive = false;
         bool m_Yuv444Active = false;
+        uint32_t m_ForcedIdrMissCount = 0;
+        uint32_t m_ConsecutiveForcedIdrMisses = 0;
+        int64_t m_PendingForcedPts = -1;
+        bool m_RuntimeBitrate = false;
         std::atomic<bool> m_ForceIdr{true};
         std::vector<uint8_t> m_CachedParamSets;
         std::vector<std::string> m_ExcludedEncoders;

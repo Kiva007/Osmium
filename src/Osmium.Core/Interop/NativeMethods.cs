@@ -188,6 +188,7 @@ public unsafe struct OsmiumClientStats
     private fixed byte _decoderName[64];
     private fixed byte _peerEndpoint[64];
     private fixed byte _localEndpoint[64];
+    public int LinkSilentMs;
 
     public string CodecName
     {
@@ -563,6 +564,9 @@ public static class NativeMethods
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void Osmium_ClientSendMouseButton(IntPtr clientHandle, byte button, int isDown);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void Osmium_ClientReleaseHeldInput(IntPtr clientHandle, int includeKeys);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void Osmium_ClientSendMouseWheel(IntPtr clientHandle, short deltaX, short deltaY);

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import '../constants/osmium_constants.dart';
 
 enum ControlMode {
@@ -60,6 +62,7 @@ class OsmiumSettings {
     this.desiredHeight = 1080,
     this.desiredFps = 60,
     this.desiredBitrateKbps = 12000,
+    this.autoBitrate = true,
     this.codecPref = VideoCodecPref.auto,
     this.enableHdr = false,
     this.enableYuv444 = false,
@@ -82,7 +85,58 @@ class OsmiumSettings {
   final int desiredHeight;
   final int desiredFps;
   final int desiredBitrateKbps;
+  final bool autoBitrate;
   final VideoCodecPref codecPref;
+
+  /// Bitrate ceiling sent to the host. In auto mode it follows resolution and
+  /// frame rate (same table as the desktop client); the host's congestion
+  /// control then adapts below it to what the link carries.
+  int get streamBitrateKbps => autoBitrate
+      ? recommendedBitrateKbps(
+          desiredWidth,
+          desiredHeight,
+          desiredFps,
+          yuv444: enableYuv444,
+        )
+      : desiredBitrateKbps;
+
+  static int recommendedBitrateKbps(
+    int width,
+    int height,
+    int fps, {
+    bool yuv444 = false,
+  }) {
+    final effW = width > 0 ? width : 1920;
+    final effH = height > 0 ? height : 1080;
+    final fpsFactor = (fps <= 60 ? fps : math.sqrt(fps / 60.0) * 60.0) / 30.0;
+    final pixels = effW * effH;
+    const table = <(int, double)>[
+      (640 * 360, 1.0),
+      (854 * 480, 2.0),
+      (1280 * 720, 5.0),
+      (1920 * 1080, 10.0),
+      (2560 * 1440, 20.0),
+      (3840 * 2160, 40.0),
+      (5120 * 2880, 65.0),
+      (7680 * 4320, 120.0),
+    ];
+    var resFactor = table.last.$2;
+    for (var i = 0; i < table.length; i++) {
+      if (pixels <= table[i].$1) {
+        if (i == 0 || pixels == table[i].$1) {
+          resFactor = table[i].$2;
+        } else {
+          final t =
+              (pixels - table[i - 1].$1) / (table[i].$1 - table[i - 1].$1);
+          resFactor = table[i - 1].$2 + t * (table[i].$2 - table[i - 1].$2);
+        }
+        break;
+      }
+    }
+    if (yuv444) resFactor *= 2.0;
+    return ((resFactor * fpsFactor).round() * 1000).clamp(1000, 500000);
+  }
+
   final bool enableHdr;
   final bool enableYuv444;
   final bool enableAudio;
@@ -104,6 +158,7 @@ class OsmiumSettings {
     int? desiredHeight,
     int? desiredFps,
     int? desiredBitrateKbps,
+    bool? autoBitrate,
     VideoCodecPref? codecPref,
     bool? enableHdr,
     bool? enableYuv444,
@@ -127,6 +182,7 @@ class OsmiumSettings {
       desiredHeight: desiredHeight ?? this.desiredHeight,
       desiredFps: desiredFps ?? this.desiredFps,
       desiredBitrateKbps: desiredBitrateKbps ?? this.desiredBitrateKbps,
+      autoBitrate: autoBitrate ?? this.autoBitrate,
       codecPref: codecPref ?? this.codecPref,
       enableHdr: enableHdr ?? this.enableHdr,
       enableYuv444: enableYuv444 ?? this.enableYuv444,
@@ -152,6 +208,7 @@ class OsmiumSettings {
     'desiredHeight': desiredHeight,
     'desiredFps': desiredFps,
     'desiredBitrateKbps': desiredBitrateKbps,
+    'autoBitrate': autoBitrate,
     'codecPref': codecPref.index,
     'enableHdr': enableHdr,
     'enableYuv444': enableYuv444,
@@ -191,6 +248,7 @@ class OsmiumSettings {
       ),
       desiredBitrateKbps:
           (json['desiredBitrateKbps'] as num?)?.toInt() ?? 12000,
+      autoBitrate: json['autoBitrate'] != false,
       codecPref: enumAt(
         VideoCodecPref.values,
         json['codecPref'],

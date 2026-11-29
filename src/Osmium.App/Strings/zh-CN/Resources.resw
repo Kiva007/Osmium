@@ -420,6 +420,9 @@
   <data name="Session_CopyBtn" xml:space="preserve"><value>复制</value></data>
   <data name="Session_EndedByHost" xml:space="preserve"><value>被控端已主动断开连接</value></data>
   <data name="Session_EndedFmt" xml:space="preserve"><value>连接已断开: {0}</value></data>
+  <data name="Session_ToastLinkInterruptedFmt" xml:space="preserve"><value>网络波动，正在恢复连接…（已中断 {0} 秒）</value></data>
+  <data name="Session_ToastLinkRestored" xml:space="preserve"><value>连接已恢复</value></data>
+  <data name="Session_LinkLostReason" xml:space="preserve"><value>网络中断超过 20 秒</value></data>
   <data name="Session_ToastCursorCaptured" xml:space="preserve"><value>已捕获光标至被控端虚拟鼠标 - 按Ctrl+Alt+Shift+M退出锁定</value></data>
   <data name="Session_ToastDriverInstallSent" xml:space="preserve"><value>已向被控端发起虚拟驱动安装请求...</value></data>
   <data name="Session_ToastDriverUninstallSent" xml:space="preserve"><value>已向被控端发起虚拟驱动卸载请求...</value></data>

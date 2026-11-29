@@ -672,6 +672,7 @@ public sealed partial class RemoteSessionWindow : Window
 
                 _lastStatsSampleTime = sampleTime;
                 _latestStats = copy;
+                UpdateLinkInterruptionNotice(copy.LinkSilentMs);
                 if (copy.VideoWidth > 0 && copy.VideoHeight > 0)
                 {
                     _cachedStreamWidth = copy.VideoWidth;

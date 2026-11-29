@@ -257,6 +257,17 @@ namespace osmium
 
         if (!isInputPkt) return;
 
+        if (pktType == proto::AppPacketType::InputKey && len >= sizeof(proto::InputKeyPayload))
+        {
+            InjectKey(*reinterpret_cast<const proto::InputKeyPayload*>(data));
+            return;
+        }
+        if (pktType == proto::AppPacketType::InputMouseButton && len >= sizeof(proto::InputMouseButtonPayload))
+        {
+            InjectMouseButton(*reinterpret_cast<const proto::InputMouseButtonPayload*>(data));
+            return;
+        }
+
         if (m_AllowAgentForwarding && !WillUseVirtualMouse(data, len))
         {
             if (TryForwardPacketToAgent(data, len))
@@ -267,22 +278,10 @@ namespace osmium
 
         switch (pktType)
         {
-        case proto::AppPacketType::InputKey:
-            if (len >= sizeof(proto::InputKeyPayload))
-            {
-                HandleKey(*reinterpret_cast<const proto::InputKeyPayload*>(data));
-            }
-            break;
         case proto::AppPacketType::InputMouseMove:
             if (len >= sizeof(proto::InputMouseMovePayload))
             {
                 HandleMouseMove(*reinterpret_cast<const proto::InputMouseMovePayload*>(data));
-            }
-            break;
-        case proto::AppPacketType::InputMouseButton:
-            if (len >= sizeof(proto::InputMouseButtonPayload))
-            {
-                HandleMouseButton(*reinterpret_cast<const proto::InputMouseButtonPayload*>(data));
             }
             break;
         case proto::AppPacketType::InputMouseWheel:
@@ -302,8 +301,183 @@ namespace osmium
         }
     }
 
+    namespace
+    {
+        uint8_t HidButtonBit(uint8_t button)
+        {
+            switch (button)
+            {
+            case 1: return 0x01;
+            case 3: return 0x02;
+            case 2: return 0x04;
+            case 4: return 0x08;
+            case 5: return 0x10;
+            default: return 0;
+            }
+        }
+    }
+
+    HeldInputRoute HostInputInjector::RouteMouseButton(const proto::InputMouseButtonPayload& pkt,
+                                                       HeldInputRoute forced)
+    {
+        const uint8_t hidBit = HidButtonBit(pkt.button);
+        const bool useHid = (forced == HeldInputRoute::None)
+                                ? (m_UseVirtualMouse.load() && m_VirtualDevices &&
+                                    m_VirtualDevices->HasActiveHidConsumer())
+                                : (forced == HeldInputRoute::VirtualHid);
+        if (useHid && hidBit != 0 && m_VirtualDevices)
+        {
+            m_VirtualDevices->PushMouseButton(hidBit, pkt.isDown != 0);
+            return HeldInputRoute::VirtualHid;
+        }
+        if (forced != HeldInputRoute::Local && m_AllowAgentForwarding &&
+            TryForwardPacketToAgent(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)))
+        {
+            return HeldInputRoute::Agent;
+        }
+        HandleMouseButtonLocal(pkt);
+        return HeldInputRoute::Local;
+    }
+
+    HeldInputRoute HostInputInjector::RouteKey(const proto::InputKeyPayload& pkt, HeldInputRoute forced)
+    {
+        if (forced != HeldInputRoute::Local && m_AllowAgentForwarding &&
+            TryForwardPacketToAgent(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)))
+        {
+            return HeldInputRoute::Agent;
+        }
+        HandleKey(pkt);
+        return HeldInputRoute::Local;
+    }
+
+    void HostInputInjector::InjectMouseButton(const proto::InputMouseButtonPayload& pkt)
+    {
+        const int idx = static_cast<int>(pkt.button) - 1;
+        if (idx < 0 || idx >= 8)
+        {
+            RouteMouseButton(pkt, HeldInputRoute::None);
+            return;
+        }
+        if (pkt.isDown)
+        {
+            const HeldInputRoute route = RouteMouseButton(pkt, HeldInputRoute::None);
+            std::lock_guard<std::mutex> lock(m_HeldMutex);
+            m_HeldButtons[idx] = route;
+            return;
+        }
+        HeldInputRoute held = HeldInputRoute::None;
+        {
+            std::lock_guard<std::mutex> lock(m_HeldMutex);
+            held = m_HeldButtons[idx];
+            m_HeldButtons[idx] = HeldInputRoute::None;
+        }
+        // Nothing we pressed: a duplicate/late release (already reconciled) or a button the local
+        // host user is holding; injecting it would only produce a stray button-up.
+        if (held == HeldInputRoute::None) return;
+        RouteMouseButton(pkt, held);
+    }
+
+    void HostInputInjector::InjectKey(const proto::InputKeyPayload& pkt)
+    {
+        if (pkt.vkCode >= 256)
+        {
+            RouteKey(pkt, HeldInputRoute::None);
+            return;
+        }
+        if (pkt.isDown)
+        {
+            const HeldInputRoute route = RouteKey(pkt, HeldInputRoute::None);
+            std::lock_guard<std::mutex> lock(m_HeldMutex);
+            m_HeldKeys[pkt.vkCode] = {route, pkt.isExtended, pkt.scanCode};
+            return;
+        }
+        HeldInputRoute held = HeldInputRoute::None;
+        {
+            std::lock_guard<std::mutex> lock(m_HeldMutex);
+            held = m_HeldKeys[pkt.vkCode].route;
+            m_HeldKeys[pkt.vkCode] = {};
+        }
+        if (held == HeldInputRoute::None) return;
+        RouteKey(pkt, held);
+    }
+
+    void HostInputInjector::ReconcileHeldInput(uint8_t heldButtons, const uint8_t* heldKeys32)
+    {
+        HeldInputRoute buttons[8]{};
+        HeldKey keys[256]{};
+        bool any = false;
+        {
+            std::lock_guard<std::mutex> lock(m_HeldMutex);
+            for (int i = 0; i < 8; ++i)
+            {
+                if (m_HeldButtons[i] != HeldInputRoute::None && (heldButtons & (1U << i)) == 0)
+                {
+                    buttons[i] = m_HeldButtons[i];
+                    m_HeldButtons[i] = HeldInputRoute::None;
+                    any = true;
+                }
+            }
+            for (int vk = 0; vk < 256; ++vk)
+            {
+                const bool clientHeld = heldKeys32 && (heldKeys32[vk >> 3] & (1U << (vk & 7))) != 0;
+                if (m_HeldKeys[vk].route != HeldInputRoute::None && !clientHeld)
+                {
+                    keys[vk] = m_HeldKeys[vk];
+                    m_HeldKeys[vk] = {};
+                    any = true;
+                }
+            }
+        }
+        if (!any) return;
+
+        for (int i = 0; i < 8; ++i)
+        {
+            if (buttons[i] == HeldInputRoute::None) continue;
+            proto::InputMouseButtonPayload up{};
+            up.hdr.type = static_cast<uint8_t>(proto::AppPacketType::InputMouseButton);
+            up.button = static_cast<uint8_t>(i + 1);
+            up.isDown = 0;
+            RouteMouseButton(up, buttons[i]);
+            OSM_LOG_INFO("HostInputInjector released stale mouse button %d (route=%d)", i + 1,
+                         static_cast<int>(buttons[i]));
+        }
+        for (int vk = 0; vk < 256; ++vk)
+        {
+            if (keys[vk].route == HeldInputRoute::None) continue;
+            proto::InputKeyPayload up{};
+            up.hdr.type = static_cast<uint8_t>(proto::AppPacketType::InputKey);
+            up.vkCode = static_cast<uint16_t>(vk);
+            up.scanCode = keys[vk].scanCode;
+            up.isExtended = keys[vk].isExtended;
+            up.isDown = 0;
+            RouteKey(up, keys[vk].route);
+            OSM_LOG_INFO("HostInputInjector released stale key vk=0x%02X (route=%d)", vk,
+                         static_cast<int>(keys[vk].route));
+        }
+    }
+
+    void HostInputInjector::ReleaseHeldInput()
+    {
+        ReconcileHeldInput(0, nullptr);
+    }
+
+    bool HostInputInjector::HasHeldInput() const
+    {
+        std::lock_guard<std::mutex> lock(m_HeldMutex);
+        for (const auto route : m_HeldButtons)
+        {
+            if (route != HeldInputRoute::None) return true;
+        }
+        for (const auto& key : m_HeldKeys)
+        {
+            if (key.route != HeldInputRoute::None) return true;
+        }
+        return false;
+    }
+
     void HostInputInjector::ReleaseAllInputs()
     {
+        ReleaseHeldInput();
         {
             std::lock_guard<std::mutex> lock(m_RectMutex);
             if (m_Touch) m_Touch->ReleaseAll();
@@ -474,32 +648,8 @@ namespace osmium
         }
     }
 
-    void HostInputInjector::HandleMouseButton(const proto::InputMouseButtonPayload& pkt)
+    void HostInputInjector::HandleMouseButtonLocal(const proto::InputMouseButtonPayload& pkt)
     {
-        if (m_UseVirtualMouse.load() && m_VirtualDevices && m_VirtualDevices->HasActiveHidConsumer())
-        {
-            uint8_t bit = 0;
-            switch (pkt.button)
-            {
-            case 1: bit = 0x01;
-                break;
-            case 3: bit = 0x02;
-                break;
-            case 2: bit = 0x04;
-                break;
-            case 4: bit = 0x08;
-                break;
-            case 5: bit = 0x10;
-                break;
-            default: break;
-            }
-            if (bit != 0)
-            {
-                m_VirtualDevices->PushMouseButton(bit, pkt.isDown != 0);
-                return;
-            }
-        }
-
         HostSystemAgent::SyncThreadDesktopToInput(&m_LastInputDesk);
 
         INPUT input{};

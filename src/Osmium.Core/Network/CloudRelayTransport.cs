@@ -36,7 +36,13 @@ public sealed class CloudRelayTransport : IDisposable
     private readonly Queue<(byte[] Buf, int Len)> _audioQueue = new();
     private int _queuedAudioCount;
     private readonly object _videoQueueLock = new();
-    private readonly Queue<(byte[] Buf, int Len, int GroupId)> _videoQueue = new();
+    private readonly Queue<(byte[] Buf, int Len, int GroupId, long QueuedAt)> _videoQueue = new();
+    private readonly RelaySendWindow _sendWindow = new();
+    private bool _flowControl;
+    private bool _isHost;
+    private long _lastAckBytes;
+    private long _lastAckMs;
+    private long _pendingAckBytes;
     private readonly SemaphoreSlim _sendSignal = new(0, 1);
     private int _signalPending;
     private int _queuedVideoBytes;
@@ -78,7 +84,7 @@ public sealed class CloudRelayTransport : IDisposable
     {
         string rawPath = string.IsNullOrWhiteSpace(relayPath) ? "/relay" : relayPath.Trim();
         string query =
-            $"sessionId={Uri.EscapeDataString(sessionId)}&role={Uri.EscapeDataString(role)}&token={Uri.EscapeDataString(relayToken)}";
+            $"sessionId={Uri.EscapeDataString(sessionId)}&role={Uri.EscapeDataString(role)}&token={Uri.EscapeDataString(relayToken)}&flow=1";
 
         if (Uri.TryCreate(rawPath, UriKind.Absolute, out var absUri) &&
             (string.Equals(absUri.Scheme, "ws", StringComparison.OrdinalIgnoreCase) ||
@@ -158,22 +164,14 @@ public sealed class CloudRelayTransport : IDisposable
 
                         if (v4Addrs.Length > 0)
                         {
-                            socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
-                            {
-                                NoDelay = true,
-                                SendBufferSize = SocketBufferBytes,
-                                ReceiveBufferSize = SocketBufferBytes
-                            };
-                            try
-                            {
-                                await socket.ConnectAsync(v4Addrs, port, token);
-                                return new NetworkStream(socket, ownsSocket: true);
-                            }
-                            catch
-                            {
-                                socket.Dispose();
-                                throw;
-                            }
+                            socket = await StaggeredTcpConnect.ConnectAsync(v4Addrs, port,
+                                () => new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+                                {
+                                    NoDelay = true,
+                                    SendBufferSize = SocketBufferBytes,
+                                    ReceiveBufferSize = SocketBufferBytes
+                                }, token);
+                            return new NetworkStream(socket, ownsSocket: true);
                         }
                     }
                     catch when (!token.IsCancellationRequested)
@@ -200,6 +198,7 @@ public sealed class CloudRelayTransport : IDisposable
             };
             using var invoker = new HttpMessageInvoker(handler);
 
+            _isHost = localRole == 2;
             await _ws.ConnectAsync(relayUri, invoker, connectLinked.Token);
             _log.Info($"CloudRelayTransport connected ({(localRole == 2 ? "host" : "client")}): {EndpointLabel}");
 
@@ -341,22 +340,26 @@ public sealed class CloudRelayTransport : IDisposable
                 byte[] rentedVideo = ArrayPool<byte>.Shared.Rent(length);
                 Marshal.Copy(dataPtr, rentedVideo, 0, length);
                 _queuedVideoBytes += length;
-                _videoQueue.Enqueue((rentedVideo, length, dropGroupId));
+                _videoQueue.Enqueue((rentedVideo, length, dropGroupId, Environment.TickCount64));
             }
         }
 
+        SignalSendLoop();
+        return 1;
+    }
+
+    private void SignalSendLoop()
+    {
         if (Interlocked.Exchange(ref _signalPending, 1) == 0)
         {
             try
             {
                 _sendSignal.Release();
             }
-            catch
+            catch (ObjectDisposedException)
             {
             }
         }
-
-        return 1;
     }
 
     private bool TryDequeueAudioPacket(out (byte[] Buf, int Len) item)
@@ -383,21 +386,30 @@ public sealed class CloudRelayTransport : IDisposable
         return false;
     }
 
-    private bool TryDequeueVideoChunk(out (byte[] Buf, int Len, int GroupId) item)
+    private bool TryDequeueVideoChunk(int available, out (byte[] Buf, int Len) item)
     {
         lock (_videoQueueLock)
         {
-            while (_videoQueue.Count > 0)
+            while (_videoQueue.TryPeek(out var next))
             {
-                var next = _videoQueue.Dequeue();
-                _queuedVideoBytes -= next.Len;
-                if (next.GroupId > 0 && next.GroupId == _droppedVideoGroupId)
+                if (next.GroupId > 0 && (next.GroupId == _droppedVideoGroupId ||
+                    (Volatile.Read(ref _flowControl) && Environment.TickCount64 - next.QueuedAt > 300)))
                 {
+                    _videoQueue.Dequeue();
+                    _queuedVideoBytes -= next.Len;
+                    if (next.GroupId != _droppedVideoGroupId)
+                    {
+                        Volatile.Write(ref _droppedVideoGroupId, next.GroupId);
+                        Interlocked.Increment(ref _diagDropPFrames);
+                    }
                     ArrayPool<byte>.Shared.Return(next.Buf);
                     continue;
                 }
 
-                item = next;
+                if (next.Len + 2 > available) break;
+                _videoQueue.Dequeue();
+                _queuedVideoBytes -= next.Len;
+                item = (next.Buf, next.Len);
                 return true;
             }
         }
@@ -409,6 +421,16 @@ public sealed class CloudRelayTransport : IDisposable
     private async Task SendLoopAsync(CancellationToken ct)
     {
         byte[] batchBuf = new byte[MaxBatchPayloadBytes + MaxPacketBytes + 16];
+        async Task SendBatchAsync(int length)
+        {
+            _sendWindow.Sent(length);
+            long start = Environment.TickCount64;
+            await _ws.SendAsync(new ArraySegment<byte>(batchBuf, 0, length), WebSocketMessageType.Binary, true, ct);
+            Interlocked.Add(ref _diagTxBytes, length);
+            Volatile.Write(ref _diagMaxSendMs, Math.Max(Volatile.Read(ref _diagMaxSendMs), Environment.TickCount64 - start));
+            MaybeLogRelayDiag(start);
+        }
+
         try
         {
             while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
@@ -418,6 +440,13 @@ public sealed class CloudRelayTransport : IDisposable
 
                 while (!ct.IsCancellationRequested && _ws.State == WebSocketState.Open)
                 {
+                    long ack = Interlocked.Exchange(ref _pendingAckBytes, 0);
+                    if (ack != 0)
+                    {
+                        byte[] text = Encoding.UTF8.GetBytes(FormattableString.Invariant($"{{\"type\":\"relay_ack\",\"bytes\":{ack}}}"));
+                        await _ws.SendAsync(new ArraySegment<byte>(text), WebSocketMessageType.Text, true, ct);
+                    }
+
                     int offset = 0;
 
                     // 1. Always pack critical control packets first (Ping/Pong/Input/Auth/IDR).
@@ -428,8 +457,7 @@ public sealed class CloudRelayTransport : IDisposable
                             int needed = 2 + ctrl.Len;
                             if (offset > 0 && offset + needed > MaxBatchPayloadBytes)
                             {
-                                await _ws.SendAsync(new ArraySegment<byte>(batchBuf, 0, offset),
-                                    WebSocketMessageType.Binary, endOfMessage: true, ct);
+                                await SendBatchAsync(offset);
                                 offset = 0;
                             }
 
@@ -457,8 +485,7 @@ public sealed class CloudRelayTransport : IDisposable
                             int needed = 2 + aud.Len;
                             if (offset > 0 && offset + needed > MaxBatchPayloadBytes)
                             {
-                                await _ws.SendAsync(new ArraySegment<byte>(batchBuf, 0, offset),
-                                    WebSocketMessageType.Binary, endOfMessage: true, ct);
+                                await SendBatchAsync(offset);
                                 offset = 0;
                             }
 
@@ -476,15 +503,16 @@ public sealed class CloudRelayTransport : IDisposable
                     while (offset < MaxBatchPayloadBytes &&
                            _ctrlQueue.IsEmpty &&
                            Volatile.Read(ref _queuedAudioCount) == 0 &&
-                           TryDequeueVideoChunk(out var vid))
+                           TryDequeueVideoChunk(Volatile.Read(ref _flowControl) && _isHost
+                               ? Math.Min(MaxBatchPayloadBytes, _sendWindow.Available) - offset
+                               : int.MaxValue, out var vid))
                     {
                         try
                         {
                             int needed = 2 + vid.Len;
                             if (offset > 0 && offset + needed > MaxBatchPayloadBytes)
                             {
-                                await _ws.SendAsync(new ArraySegment<byte>(batchBuf, 0, offset),
-                                    WebSocketMessageType.Binary, endOfMessage: true, ct);
+                                await SendBatchAsync(offset);
                                 offset = 0;
                             }
 
@@ -508,17 +536,7 @@ public sealed class CloudRelayTransport : IDisposable
                         break;
                     }
 
-                    long sendT0 = Environment.TickCount64;
-                    await _ws.SendAsync(new ArraySegment<byte>(batchBuf, 0, offset),
-                        WebSocketMessageType.Binary, endOfMessage: true, ct);
-                    long sendElapsed = Environment.TickCount64 - sendT0;
-                    Interlocked.Add(ref _diagTxBytes, offset);
-                    if (sendElapsed > Volatile.Read(ref _diagMaxSendMs))
-                    {
-                        Volatile.Write(ref _diagMaxSendMs, sendElapsed);
-                    }
-
-                    MaybeLogRelayDiag(sendT0);
+                    await SendBatchAsync(offset);
                 }
             }
         }
@@ -555,7 +573,7 @@ public sealed class CloudRelayTransport : IDisposable
                     {
                         _peerReadyTcs.TrySetResult(true);
                         Interlocked.Increment(ref _diagRxBatches);
-                        Interlocked.Add(ref _diagRxBytes, result.Count);
+                        RecordReceivedBatch(result.Count);
                         if (Volatile.Read(ref _disposed) == 0)
                         {
                             if (NativeMethods.Osmium_PushTransportRelayBatch(_nativeTransport, recvBuf, result.Count) == 0)
@@ -629,7 +647,7 @@ public sealed class CloudRelayTransport : IDisposable
                 {
                     _peerReadyTcs.TrySetResult(true);
                     Interlocked.Increment(ref _diagRxBatches);
-                    Interlocked.Add(ref _diagRxBytes, frameMs.Length);
+                    RecordReceivedBatch((int)frameMs.Length);
                     if (Volatile.Read(ref _disposed) == 0)
                     {
                         if (NativeMethods.Osmium_PushTransportRelayBatch(_nativeTransport, frameMs.GetBuffer(),
@@ -658,6 +676,18 @@ public sealed class CloudRelayTransport : IDisposable
         }
     }
 
+    private void RecordReceivedBatch(int bytes)
+    {
+        long received = Interlocked.Add(ref _diagRxBytes, bytes);
+        if (_isHost || !Volatile.Read(ref _flowControl)) return;
+        long now = Environment.TickCount64;
+        if (now - _lastAckMs < 50 && received - _lastAckBytes < 24 * 1024) return;
+        _lastAckMs = now;
+        _lastAckBytes = received;
+        Interlocked.Exchange(ref _pendingAckBytes, received);
+        SignalSendLoop();
+    }
+
     private void MaybeLogRelayDiag(long nowMs)
     {
         long prev = Volatile.Read(ref _diagLastLogMs);
@@ -674,7 +704,7 @@ public sealed class CloudRelayTransport : IDisposable
         long maxSendMs = Interlocked.Exchange(ref _diagMaxSendMs, 0);
         int qBytes = Volatile.Read(ref _queuedVideoBytes);
         _log.Info(
-            $"CloudRelay diag ({EndpointLabel}): txBytes={txBytes}, rxBytes={rxBytes} (batches={rxBatches}), qVidB={qBytes}, maxSendMs={maxSendMs}, dropP={dropP}, evictKey={evictK}, rxOverflow={ov}, pushFail={pushFails}");
+            $"CloudRelay diag ({EndpointLabel}): txBytes={txBytes}, rxBytes={rxBytes} (batches={rxBatches}), qVidB={qBytes}, flow={Volatile.Read(ref _flowControl)}, inFlight={(_isHost && Volatile.Read(ref _flowControl) ? _sendWindow.InFlight : 0)}, maxSendMs={maxSendMs}, dropP={dropP}, evictKey={evictK}, rxOverflow={ov}, pushFail={pushFails}");
     }
 
     private void HandleControlText(string text)
@@ -682,10 +712,18 @@ public sealed class CloudRelayTransport : IDisposable
         try
         {
             using var doc = JsonDocument.Parse(text);
-            if (doc.RootElement.TryGetProperty("type", out var tProp) &&
-                string.Equals(tProp.GetString(), "relay_peer_ready", StringComparison.Ordinal))
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("type", out var type)) return;
+            if (type.GetString() == "relay_peer_ready")
             {
+                Volatile.Write(ref _flowControl, root.TryGetProperty("flowControl", out var flow) && flow.ValueKind == JsonValueKind.True);
                 _peerReadyTcs.TrySetResult(true);
+            }
+            else if (_isHost && Volatile.Read(ref _flowControl) && type.GetString() == "relay_ack" &&
+                     root.TryGetProperty("bytes", out var bytes) && bytes.TryGetInt64(out long received) &&
+                     _sendWindow.Acknowledge(received, Environment.TickCount64))
+            {
+                SignalSendLoop();
             }
         }
         catch

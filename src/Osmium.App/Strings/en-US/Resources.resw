@@ -420,6 +420,9 @@
   <data name="Session_CopyBtn" xml:space="preserve"><value>Copy</value></data>
   <data name="Session_EndedByHost" xml:space="preserve"><value>Host ended the session</value></data>
   <data name="Session_EndedFmt" xml:space="preserve"><value>Disconnected: {0}</value></data>
+  <data name="Session_ToastLinkInterruptedFmt" xml:space="preserve"><value>Network interrupted, reconnecting… ({0}s)</value></data>
+  <data name="Session_ToastLinkRestored" xml:space="preserve"><value>Connection restored</value></data>
+  <data name="Session_LinkLostReason" xml:space="preserve"><value>network interrupted for over 20 seconds</value></data>
   <data name="Session_ToastCursorCaptured" xml:space="preserve"><value>Cursor locked to host virtual mouse - Press Ctrl+Alt+Shift+M to release</value></data>
   <data name="Session_ToastDriverInstallSent" xml:space="preserve"><value>Requested remote virtual driver install...</value></data>
   <data name="Session_ToastDriverUninstallSent" xml:space="preserve"><value>Requested remote virtual driver uninstall...</value></data>

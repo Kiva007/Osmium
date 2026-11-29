@@ -72,6 +72,9 @@ namespace osmium
         bool IsEncryptionEnabled() const { return m_EncryptionEnabled.load(std::memory_order_acquire); }
         void SetKcpEnabled(bool enabled);
         bool IsKcpActive() const { return m_KcpActive.load(std::memory_order_acquire); }
+        // proto::kPeerCap* bits exchanged in the auth handshake.
+        void SetPeerCaps(uint8_t caps) { m_PeerCaps.store(caps, std::memory_order_release); }
+        uint8_t GetPeerCaps() const { return m_PeerCaps.load(std::memory_order_acquire); }
 
         bool SendEncrypted(
             proto::AppPacketType pktType,
@@ -100,6 +103,7 @@ namespace osmium
             m_RttSampleSeq.fetch_add(1, std::memory_order_release);
         }
         uint32_t GetLastRttMs() const { return m_LastRttMs.load(std::memory_order_relaxed); }
+        uint32_t GetPathMigrationCount() const { return m_PathMigrations.load(std::memory_order_relaxed); }
         uint64_t GetRttSampleSeq() const { return m_RttSampleSeq.load(std::memory_order_acquire); }
         void GetPacketStats(uint64_t& outReceived, uint64_t& outLost) const;
         uint32_t GetRecentLossPercentX100() const { return m_RecentLossX100.load(std::memory_order_relaxed); }
@@ -126,6 +130,11 @@ namespace osmium
         std::vector<CandidateEndpoint> ParseCandidatesJson(const char* jsonStr);
         std::string BuildCandidatesJson(const std::vector<CandidateEndpoint>& list);
         bool RawSendTo(SOCKET sock, const sockaddr_storage& target, int addrLen, const void* data, size_t len);
+        // Path migration (QUIC-style): after a silent spell the direct socket is disassociated, so a
+        // peer whose NAT mapping or network changed is re-adopted from the address its next
+        // authenticated (AEAD-verified, replay-checked) packet arrives from.
+        void OpenPathForMigrationIfSilent(SOCKET sock, uint64_t nowMs);
+        void AdoptPeerAddress(SOCKET sock, const sockaddr_storage& from, int fromLen, bool allowChange);
         bool EncryptFrameWithEncKey(const uint8_t* plain, size_t plainLen, uint8_t* outWire, size_t& outWireLen);
         bool FramePlaintext(const uint8_t* plain, size_t plainLen, uint8_t* outWire, size_t& outWireLen);
         bool DecryptFrame(const uint8_t* wire, size_t wireLen, std::vector<uint8_t>& outPlain);
@@ -155,6 +164,9 @@ namespace osmium
 
         sockaddr_storage m_PeerDirectAddr{};
         int m_PeerDirectAddrLen = 0;
+        mutable std::mutex m_PeerAddrMutex; // guards m_PeerDirectAddr against migration while unconnected
+        std::atomic<uint64_t> m_LastAuthRxMs{0};
+        std::atomic<uint32_t> m_PathMigrations{0};
         std::atomic<int32_t> m_Route{0};
         std::atomic<bool> m_Connected{false};
         std::atomic<bool> m_UdpConnected{false};
@@ -216,6 +228,7 @@ namespace osmium
 
         std::atomic<bool> m_KcpEnabled{false};
         std::atomic<bool> m_KcpActive{false};
+        std::atomic<uint8_t> m_PeerCaps{0};
         std::mutex m_KcpMutex;
         std::condition_variable m_KcpPumpCv;
         bool m_KcpStop = false;

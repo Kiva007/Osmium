@@ -185,6 +185,31 @@ public sealed partial class RemoteSessionWindow : Window
         UpdateMouseModeStatusLabel();
     }
 
+    private bool _linkInterrupted;
+
+    // The transport keeps the session alive through short outages (path migration re-adopts a
+    // changed address), so show what is happening instead of a silently frozen picture.
+    private void UpdateLinkInterruptionNotice(int silentMs)
+    {
+        // The host gives up after 15 s of silence; past that a session_end may never reach us
+        // (we are the side that is offline), so stop waiting instead of freezing forever.
+        if (silentMs >= 20000)
+        {
+            HandleRemoteSessionEnded(LocalizationService.GetString("Session_LinkLostReason"));
+            return;
+        }
+        if (silentMs >= 2000)
+        {
+            _linkInterrupted = true;
+            ShowTopToast(LocalizationService.Format("Session_ToastLinkInterruptedFmt", silentMs / 1000));
+        }
+        else if (_linkInterrupted && silentMs < 1000)
+        {
+            _linkInterrupted = false;
+            ShowTopToast(LocalizationService.GetString("Session_ToastLinkRestored"));
+        }
+    }
+
     private void ShowTopToast(string text)
     {
         _toastHideTimer.Stop();
@@ -610,6 +635,7 @@ public sealed partial class RemoteSessionWindow : Window
 
         _openFlyoutCount++;
         ReleaseCursorCapture(manualPause: false);
+        ReleaseHeldRemoteInput(includeKeys: false);
         SyncKeyboardHookAndCursorCapture();
         try
         {
@@ -782,6 +808,7 @@ public sealed partial class RemoteSessionWindow : Window
         _isDebugDialogOpen = true;
         _openFlyoutCount++;
         ReleaseCursorCapture(manualPause: false);
+        ReleaseHeldRemoteInput(includeKeys: false);
         SyncKeyboardHookAndCursorCapture();
         try
         {
@@ -915,6 +942,7 @@ public sealed partial class RemoteSessionWindow : Window
     {
         _openFlyoutCount++;
         ReleaseCursorCapture(manualPause: false);
+        ReleaseHeldRemoteInput(includeKeys: false);
         SyncKeyboardHookAndCursorCapture();
     }
 

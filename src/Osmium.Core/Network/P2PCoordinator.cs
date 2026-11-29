@@ -397,6 +397,7 @@ public sealed partial class P2PCoordinator : IDisposable
     private string? _activeClientTargetId;
     private bool _peerEndedClientSession;
     private bool _activeClientSessionEstablished;
+    private bool _activeClientDirectRoute;
     private int _activeClientSessionCount;
     private long _connectCooldownUntilTickMs;
     private readonly ReaderWriterLockSlim _hostNativeHandleLock = new(LockRecursionPolicy.NoRecursion);
@@ -1657,6 +1658,7 @@ public sealed partial class P2PCoordinator : IDisposable
                         _activeClientTargetId = normalizedTarget;
                         _peerEndedClientSession = false;
                         _activeClientSessionEstablished = false;
+                        _activeClientDirectRoute = transportRoute != 4;
                     }
 
                     try
@@ -1732,6 +1734,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     _activeClientTargetId = normalizedTarget;
                     _peerEndedClientSession = false;
                     _activeClientSessionEstablished = false;
+                    _activeClientDirectRoute = transportRoute != 4;
                 }
 
                 try

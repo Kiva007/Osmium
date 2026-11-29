@@ -846,8 +846,8 @@ class RemoteSessionController extends ChangeNotifier {
       );
 
       OsmiumSettings authSettingsFor(bool relay) =>
-          relay && _settings.desiredBitrateKbps > 16000
-          ? _settings.copyWith(desiredBitrateKbps: 16000)
+          relay && _settings.streamBitrateKbps > 16000
+          ? _settings.copyWith(autoBitrate: false, desiredBitrateKbps: 16000)
           : _settings;
       Future<(int, String)> authenticate({required bool relay}) =>
           _runTransportOp(
@@ -1014,6 +1014,7 @@ class RemoteSessionController extends ChangeNotifier {
       'sessionId': sessionId,
       'role': 'client',
       'token': relayToken,
+      'flow': '1',
     };
     if (trimmed.startsWith('wss://') ||
         trimmed.startsWith('ws://') ||
@@ -1076,13 +1077,19 @@ class RemoteSessionController extends ChangeNotifier {
       }
 
       final peerReady = Completer<bool>();
+      var flowControl = false;
+      var receivedBytes = 0;
+      var lastAckBytes = 0;
+      var lastAckMs = 0;
+      final ackClock = Stopwatch()..start();
       ws.listen(
         (dynamic data) {
           if (data is String) {
             try {
               final map = jsonDecode(data) as Map<String, dynamic>;
-              if (map['type'] == 'relay_peer_ready' && !peerReady.isCompleted) {
-                peerReady.complete(true);
+              if (map['type'] == 'relay_peer_ready') {
+                flowControl = map['flowControl'] == true;
+                if (!peerReady.isCompleted) peerReady.complete(true);
               }
             } catch (_) {}
           } else if (data is List<int>) {
@@ -1092,6 +1099,16 @@ class RemoteSessionController extends ChangeNotifier {
             if (!aborted() && _transportHandle?.address == transportAddr) {
               final bytes = data is Uint8List ? data : Uint8List.fromList(data);
               engine.pushRelayBatch(transport, bytes);
+              receivedBytes += bytes.length;
+              final now = ackClock.elapsedMilliseconds;
+              if (flowControl &&
+                  ws.readyState == WebSocket.open &&
+                  (lastAckBytes == 0 || now - lastAckMs >= 50 ||
+                      receivedBytes - lastAckBytes >= 24 * 1024)) {
+                ws.add('{"type":"relay_ack","bytes":$receivedBytes}');
+                lastAckBytes = receivedBytes;
+                lastAckMs = now;
+              }
             }
           }
         },
@@ -1375,6 +1392,9 @@ class RemoteSessionController extends ChangeNotifier {
     _sessionEndSub?.cancel();
     _sessionEndSub = signaling.sessionEndedStream.listen((evt) {
       if (evt.$1 == _sessionId && _phase == SessionPhase.streaming) {
+        // Only the host's signaling dropped: a direct UDP session keeps streaming,
+        // and the native transport times out on its own if the host is gone.
+        if (evt.$2 == SignalingClient.peerOfflineReason && _relayWs == null) return;
         _handleRemoteEnded(evt.$2);
       }
     });
@@ -1679,7 +1699,9 @@ class RemoteSessionController extends ChangeNotifier {
         width: next.desiredWidth,
         height: next.desiredHeight,
         fps: next.desiredFps,
-        bitrateKbps: next.desiredBitrateKbps,
+        bitrateKbps: _relayWs != null
+            ? next.streamBitrateKbps.clamp(1000, 16000)
+            : next.streamBitrateKbps,
         hdr: next.enableHdr,
         yuv444: next.enableYuv444,
       );

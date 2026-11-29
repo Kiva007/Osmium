@@ -1309,12 +1309,26 @@ public sealed partial class P2PCoordinator : IDisposable
 
     private void OnSignalingSessionEnded(string sessionId, string fromDeviceId, string reason)
     {
+        // A peer whose signaling socket dropped (Wi-Fi blip, network switch) may still be streaming
+        // over the direct UDP path, which migrates to its new address on its own. Leave those
+        // sessions to the media path: the native keepalive ends them if the peer is really gone,
+        // and a deliberate disconnect also arrives there as a Disconnect packet.
+        bool peerSignalingOffline = string.Equals(reason, SignalingClient.PeerOfflineReason, StringComparison.Ordinal);
+
         bool matchesHost;
+        bool hostDirect;
         lock (_hostLock)
         {
             matchesHost = _activeHostHandle != IntPtr.Zero &&
                           !string.IsNullOrEmpty(sessionId) &&
                           string.Equals(_activeHostSessionId, sessionId, StringComparison.Ordinal);
+            hostDirect = _activeHostRelay == null && _activeHostWebRtc == null;
+        }
+
+        if (matchesHost && peerSignalingOffline && hostDirect)
+        {
+            _log.Info($"Peer signaling dropped ({sessionId}); keeping direct media session alive");
+            matchesHost = false;
         }
 
         if (matchesHost)
@@ -1329,6 +1343,11 @@ public sealed partial class P2PCoordinator : IDisposable
             matchesClient = !string.IsNullOrEmpty(_activeClientSessionId) &&
                             !string.IsNullOrEmpty(sessionId) &&
                             string.Equals(_activeClientSessionId, sessionId, StringComparison.Ordinal);
+            if (matchesClient && peerSignalingOffline && _activeClientDirectRoute)
+            {
+                _log.Info($"Host signaling dropped ({sessionId}); keeping direct media session alive");
+                matchesClient = false;
+            }
             if (matchesClient)
             {
                 _peerEndedClientSession = true;

@@ -11,7 +11,9 @@ namespace osmium
 {
     inline constexpr std::uint64_t kVideoReorderGraceMs = 30;
     inline constexpr std::size_t kVideoMaxOrderedBacklog = 4;
-    inline constexpr std::size_t kVideoMaxQueuedFrames = 96;
+    // Must cover the keyframe NACK repair window (key stale timeout up to 1400ms) at 180-240fps,
+    // otherwise K+1.. are slid out of the queue before the repaired keyframe K arrives.
+    inline constexpr std::size_t kVideoMaxQueuedFrames = 256;
 
     // The host emits no B-frames. Feed contiguous frame IDs to the decoder
     // and skip a missing reference only when an IDR can restart the stream.

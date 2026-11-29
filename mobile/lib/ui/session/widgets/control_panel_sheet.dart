@@ -583,15 +583,27 @@ class _ControlPanelSheetState extends State<ControlPanelSheet>
             onSelect: (i) => applyVideo(s.copyWith(desiredFps: fps[i])),
           ),
         ),
-        _SliderRow(
-          label: '码率',
-          valueText: '${(s.desiredBitrateKbps / 1000).toStringAsFixed(0)} Mbps',
-          value: (s.desiredBitrateKbps / 1000.0).clamp(2.0, 50.0),
-          min: 2.0,
-          max: 50.0,
-          onChanged: (v) =>
-              applyVideo(s.copyWith(desiredBitrateKbps: v.round() * 1000)),
+        _ToggleRow(
+          label: '自动码率',
+          value: s.autoBitrate,
+          onChanged: (v) => applyVideo(
+            s.copyWith(
+              autoBitrate: v,
+              desiredBitrateKbps: v ? null : s.streamBitrateKbps.clamp(2000, 50000),
+            ),
+          ),
         ),
+        if (!s.autoBitrate)
+          _SliderRow(
+            label: '码率',
+            valueText:
+                '${(s.desiredBitrateKbps / 1000).toStringAsFixed(0)} Mbps',
+            value: (s.desiredBitrateKbps / 1000.0).clamp(2.0, 50.0),
+            min: 2.0,
+            max: 50.0,
+            onChanged: (v) =>
+                applyVideo(s.copyWith(desiredBitrateKbps: v.round() * 1000)),
+          ),
         _ToggleRow(
           label: 'HDR',
           value: s.enableHdr,

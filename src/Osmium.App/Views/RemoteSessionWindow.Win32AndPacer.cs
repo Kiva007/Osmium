@@ -166,6 +166,7 @@ public sealed partial class RemoteSessionWindow : Window
                 }
             }
 
+            ForwardRawButtonReleases(bf);
             return;
         }
 
@@ -231,6 +232,36 @@ public sealed partial class RemoteSessionWindow : Window
         if ((bf & 0x0200) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 5, 0);
         if ((bf & 0x0400) != 0) SendMouseWheelInput(0, (short)rm.ButtonData);
         if ((bf & 0x0800) != 0) SendMouseWheelInput((short)rm.ButtonData, 0);
+    }
+
+    // Uncaptured mode takes presses from XAML, but releases also come through raw input: a drag
+    // that ends outside the window, or after XAML pointer capture was lost, never raises
+    // PointerReleased. The engine drops ups for buttons it never sent down, so the duplicate
+    // from PointerReleased is harmless.
+    private void ForwardRawButtonReleases(ushort bf)
+    {
+        const ushort upFlags = 0x0002 | 0x0008 | 0x0020 | 0x0080 | 0x0200;
+        if ((bf & upFlags) == 0) return;
+        IntPtr handle = Volatile.Read(ref _clientHandle);
+        if (handle == IntPtr.Zero || _isClosed || _remoteSessionEnded) return;
+
+        lock (_mousePacerLock)
+        {
+            if (TrySampleCurrentCursorNorm(out float nx, out float ny))
+            {
+                _lastSentNormX = nx;
+                _lastSentNormY = ny;
+                _hasPendingAbsMove = false;
+                _lastMouseSendTicks = Stopwatch.GetTimestamp();
+                NativeMethods.Osmium_ClientSendMouseMove(handle, 1, nx, ny);
+            }
+        }
+
+        if ((bf & 0x0002) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 1, 0);
+        if ((bf & 0x0008) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 3, 0);
+        if ((bf & 0x0020) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 2, 0);
+        if ((bf & 0x0080) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 4, 0);
+        if ((bf & 0x0200) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 5, 0);
     }
 
     private void ReleaseAllSwallowedRemoteKeys(bool keepSwallowUp = false)

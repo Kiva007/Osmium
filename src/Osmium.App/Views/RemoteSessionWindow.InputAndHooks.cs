@@ -103,15 +103,7 @@ public sealed partial class RemoteSessionWindow : Window
         var (nx, ny) = ComputeNormalizedVideoCoords(pt.Position);
         SendAbsoluteMouseImmediate(nx, ny, force: true);
 
-        byte btn = pt.Properties.PointerUpdateKind switch
-        {
-            PointerUpdateKind.LeftButtonPressed => 1,
-            PointerUpdateKind.MiddleButtonPressed => 2,
-            PointerUpdateKind.RightButtonPressed => 3,
-            PointerUpdateKind.XButton1Pressed => 4,
-            PointerUpdateKind.XButton2Pressed => 5,
-            _ => 0
-        };
+        byte btn = PressedButtonOf(pt.Properties.PointerUpdateKind);
         if (btn != 0)
         {
             NativeMethods.Osmium_ClientSendMouseButton(_clientHandle, btn, 1);
@@ -123,21 +115,18 @@ public sealed partial class RemoteSessionWindow : Window
 
     private void VideoInputSurface_PointerReleased(object sender, PointerRoutedEventArgs e)
     {
-        if (_clientHandle == IntPtr.Zero || _isCursorCaptured || _remoteSessionEnded) return;
+        if (_clientHandle == IntPtr.Zero || _remoteSessionEnded) return;
 
         var pt = e.GetCurrentPoint(VideoInputSurface);
-        var (nx, ny) = ComputeNormalizedVideoCoords(pt.Position);
-        SendAbsoluteMouseImmediate(nx, ny, force: true);
-
-        byte btn = pt.Properties.PointerUpdateKind switch
+        if (!_isCursorCaptured)
         {
-            PointerUpdateKind.LeftButtonReleased => 1,
-            PointerUpdateKind.MiddleButtonReleased => 2,
-            PointerUpdateKind.RightButtonReleased => 3,
-            PointerUpdateKind.XButton1Released => 4,
-            PointerUpdateKind.XButton2Released => 5,
-            _ => 0
-        };
+            var (nx, ny) = ComputeNormalizedVideoCoords(pt.Position);
+            SendAbsoluteMouseImmediate(nx, ny, force: true);
+        }
+
+        // Still forward the release when cursor capture engaged mid-drag: the press went out
+        // through XAML, and the engine ignores ups for buttons it never sent down.
+        byte btn = ReleasedButtonOf(pt.Properties.PointerUpdateKind);
         if (btn != 0)
         {
             NativeMethods.Osmium_ClientSendMouseButton(_clientHandle, btn, 0);
@@ -153,8 +142,45 @@ public sealed partial class RemoteSessionWindow : Window
         e.Handled = true;
     }
 
+    private static byte PressedButtonOf(PointerUpdateKind kind) => kind switch
+    {
+        PointerUpdateKind.LeftButtonPressed => 1,
+        PointerUpdateKind.MiddleButtonPressed => 2,
+        PointerUpdateKind.RightButtonPressed => 3,
+        PointerUpdateKind.XButton1Pressed => 4,
+        PointerUpdateKind.XButton2Pressed => 5,
+        _ => 0
+    };
+
+    private static byte ReleasedButtonOf(PointerUpdateKind kind) => kind switch
+    {
+        PointerUpdateKind.LeftButtonReleased => 1,
+        PointerUpdateKind.MiddleButtonReleased => 2,
+        PointerUpdateKind.RightButtonReleased => 3,
+        PointerUpdateKind.XButton1Released => 4,
+        PointerUpdateKind.XButton2Released => 5,
+        _ => 0
+    };
+
     private void VideoInputSurface_PointerMoved(object sender, PointerRoutedEventArgs e)
     {
+        // WinUI raises PointerPressed/PointerReleased only for the first press and last release;
+        // pressing or releasing another button while one is held arrives as PointerMoved.
+        if (_clientHandle != IntPtr.Zero && !_isCursorCaptured && !_isClosed && !_remoteSessionEnded)
+        {
+            var kind = e.GetCurrentPoint(VideoInputSurface).Properties.PointerUpdateKind;
+            byte released = ReleasedButtonOf(kind);
+            byte pressed = PressedButtonOf(kind);
+            if (released != 0)
+            {
+                NativeMethods.Osmium_ClientSendMouseButton(_clientHandle, released, 0);
+            }
+            else if (pressed != 0 && _openFlyoutCount == 0)
+            {
+                NativeMethods.Osmium_ClientSendMouseButton(_clientHandle, pressed, 1);
+            }
+        }
+
         if (_clientHandle == IntPtr.Zero || _isCursorCaptured || _isClosed || _remoteSessionEnded ||
             _openFlyoutCount > 0) return;
         if (!_isWindowFocused)
@@ -351,12 +377,22 @@ public sealed partial class RemoteSessionWindow : Window
         {
             ReleaseCursorCapture(manualPause: false);
             SetLowLevelKeyboardHook(false);
+            ReleaseHeldRemoteInput(includeKeys: true);
         }
         else
         {
             SyncKeyboardHookAndCursorCapture();
             OnSessionWindowActivatedForClipboard();
         }
+    }
+
+    // Once the window loses focus (or a flyout takes the mouse) the matching releases can no longer
+    // reach us, so release whatever the host still holds on our behalf.
+    private void ReleaseHeldRemoteInput(bool includeKeys)
+    {
+        IntPtr handle = _clientHandle;
+        if (handle == IntPtr.Zero || _remoteSessionEnded) return;
+        NativeMethods.Osmium_ClientReleaseHeldInput(handle, includeKeys ? 1 : 0);
     }
 
     private void VideoSwapChainPanel_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -727,6 +763,7 @@ public sealed partial class RemoteSessionWindow : Window
                         win._isWindowFocused = false;
                         win.ReleaseCursorCaptureWin32();
                         win.SetLowLevelKeyboardHook(false);
+                        win.ReleaseHeldRemoteInput(includeKeys: true);
                         win.DispatcherQueue.TryEnqueue(() =>
                         {
                             if (!win._isClosed)

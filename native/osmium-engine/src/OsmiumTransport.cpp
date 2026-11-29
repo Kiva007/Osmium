@@ -989,9 +989,12 @@ namespace osmium
             RawSendTo(bestSock, bestPeer, bestPeerLen, punchAckPkt, sizeof(punchAckPkt));
         }
 
+        {
+            std::lock_guard<std::mutex> lock(m_PeerAddrMutex);
+            m_PeerDirectAddr = bestPeer;
+            m_PeerDirectAddrLen = bestPeerLen;
+        }
         m_ActiveSock.store(bestSock, std::memory_order_release);
-        m_PeerDirectAddr = bestPeer;
-        m_PeerDirectAddrLen = bestPeerLen;
         m_ActiveLocalPort.store((bestSock == m_Sock6) ? m_LocalPort6 : m_LocalPort4);
         m_Route.store(RouteFromTier(bestTier));
         m_Connected.store(true);
@@ -1030,6 +1033,7 @@ namespace osmium
         {
             m_UdpConnected.store(false, std::memory_order_release);
         }
+        m_LastAuthRxMs.store(NowMillis(), std::memory_order_relaxed);
 
         outTransportRoute = m_Route.load();
         outActiveEndpoint = SockAddrToString(m_PeerDirectAddr);
@@ -2103,7 +2107,72 @@ namespace osmium
             return true;
         }
 
-        return RawSendTo(sendSock, m_PeerDirectAddr, m_PeerDirectAddrLen, wireBuf, wireLen);
+        sockaddr_storage peer{};
+        int peerLen = 0;
+        {
+            std::lock_guard<std::mutex> pl(m_PeerAddrMutex);
+            peer = m_PeerDirectAddr;
+            peerLen = m_PeerDirectAddrLen;
+        }
+        return RawSendTo(sendSock, peer, peerLen, wireBuf, wireLen);
+    }
+
+    void OsmiumTransport::OpenPathForMigrationIfSilent(SOCKET sock, uint64_t nowMs)
+    {
+        constexpr uint64_t kMigrationSilenceMs = 1500;
+        if (!m_EncryptionEnabled.load(std::memory_order_acquire) ||
+            !m_UdpConnected.load(std::memory_order_acquire)) return;
+        const uint64_t lastMs = m_LastAuthRxMs.load(std::memory_order_relaxed);
+        if (lastMs == 0 || nowMs < lastMs || nowMs - lastMs < kMigrationSilenceMs) return;
+
+        // A connected UDP socket drops datagrams from any other source and pins the local address
+        // chosen at connect time, so neither a rebinding peer nor our own new interface would ever
+        // get through. Dissolve the association (all-zero address) and fall back to sendto/recvfrom.
+        m_UdpConnected.store(false, std::memory_order_release);
+        sockaddr_storage none{};
+        int noneLen = 0;
+        {
+            std::lock_guard<std::mutex> pl(m_PeerAddrMutex);
+            none.ss_family = m_PeerDirectAddr.ss_family;
+            noneLen = m_PeerDirectAddrLen;
+        }
+        connect(sock, reinterpret_cast<const sockaddr*>(&none), noneLen);
+        OSM_LOG_WARN("OsmiumTransport peer silent for %llums; direct path open for migration", nowMs - lastMs);
+    }
+
+    void OsmiumTransport::AdoptPeerAddress(SOCKET sock, const sockaddr_storage& from, int fromLen, bool allowChange)
+    {
+        if (fromLen <= 0) return;
+        std::string oldEp;
+        std::string newEp;
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> pl(m_PeerAddrMutex);
+            if (from.ss_family != m_PeerDirectAddr.ss_family) return;
+            oldEp = SockAddrToString(m_PeerDirectAddr);
+            newEp = SockAddrToString(from);
+            changed = (oldEp != newEp);
+            // Only an AEAD-verified packet may move the path; plaintext mode just re-associates.
+            if (changed && !allowChange) return;
+            if (changed)
+            {
+                m_PeerDirectAddr = from;
+                m_PeerDirectAddrLen = fromLen;
+            }
+        }
+        if (connect(sock, reinterpret_cast<const sockaddr*>(&from), fromLen) == 0)
+        {
+            m_UdpConnected.store(true, std::memory_order_release);
+        }
+        if (changed)
+        {
+            m_PathMigrations.fetch_add(1, std::memory_order_relaxed);
+            OSM_LOG_INFO("OsmiumTransport peer path migrated %s -> %s", oldEp.c_str(), newEp.c_str());
+        }
+        else
+        {
+            OSM_LOG_INFO("OsmiumTransport peer %s reachable again; direct path re-associated", newEp.c_str());
+        }
     }
 
     int OsmiumTransport::ReceiveEncrypted(std::vector<uint8_t>& outPlaintext, int timeoutMs)
@@ -2197,6 +2266,7 @@ namespace osmium
 
         const bool nonBlocking = (timeoutMs <= 0);
         uint64_t deadline = 0;
+        OpenPathForMigrationIfSilent(activeSock, NowMillis());
         const bool udpConn = m_UdpConnected.load(std::memory_order_acquire);
         while (!m_Closed.load())
         {
@@ -2287,6 +2357,11 @@ namespace osmium
             }
             if (decoded)
             {
+                m_LastAuthRxMs.store(NowMillis(), std::memory_order_relaxed);
+                if (!udpConn && !m_UdpConnected.load(std::memory_order_acquire))
+                {
+                    AdoptPeerAddress(activeSock, from, fromLen, m_EncryptionEnabled.load(std::memory_order_acquire));
+                }
                 if (outPlaintext.size() > sizeof(proto::AppPacketHeader) &&
                     static_cast<proto::AppPacketType>(outPlaintext[0]) == proto::AppPacketType::KcpSegment)
                 {
@@ -2315,6 +2390,7 @@ namespace osmium
             std::lock_guard<std::mutex> sl(m_StatsMutex);
             return m_RelayEndpointStr;
         }
+        std::lock_guard<std::mutex> lock(m_PeerAddrMutex);
         return SockAddrToString(m_PeerDirectAddr);
     }
 
@@ -2333,6 +2409,7 @@ namespace osmium
                 std::lock_guard<std::mutex> sl(m_StatsMutex);
                 return m_RelayEndpointStr;
             }
+            std::lock_guard<std::mutex> lock(m_PeerAddrMutex);
             return SockAddrToString(m_PeerDirectAddr);
         }
         std::lock_guard<std::mutex> sl(m_StatsMutex);

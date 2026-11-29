@@ -87,7 +87,20 @@ namespace
         std::atomic<uint32_t> renderedFramesWindow{0};
         std::atomic<uint32_t> micSeqCounter{1};
         std::atomic<uint32_t> actionSeqCounter{1};
+
+        // Keys/buttons this client has sent down; mirrored to the host in InputStateSync snapshots
+        // so a lost release can never leave the host stuck.
+        std::mutex inputStateMutex;
+        uint8_t heldMouseButtons = 0;
+        uint8_t heldKeys[32] = {};
+        uint16_t heldKeyScan[256] = {};
+        uint8_t heldKeyExt[256] = {};
+        uint64_t nextInputSyncMs = 0;
+        uint8_t inputSyncBurst = 0;
         std::atomic<uint64_t> lastIdrRequestMs{0};
+        // While the first keyframe NACK round trip is in flight, hold off competing IDR requests;
+        // the host repairs the missing chunks without encoding a new keyframe.
+        std::atomic<uint64_t> activeKeyNackUntilMs{0};
         std::atomic<uint32_t> idrRetryCount{0};
         std::atomic<uint64_t> lastVideoChunkMs{0};
         std::atomic<uint64_t> lastRenderedMs{0};
@@ -127,9 +140,42 @@ namespace
             }
         }
 
+        // Caller holds inputStateMutex.
+        void ScheduleInputSyncBurstLocked()
+        {
+            inputSyncBurst = 2;
+            nextInputSyncMs = std::min<uint64_t>(nextInputSyncMs, MobileTransport::NowMillis() + 40ULL);
+        }
+
+        void MaybeSendInputStateSync(uint64_t nowMs)
+        {
+            if (!transport) return;
+            osmium::proto::InputStateSyncPayload sync{};
+            sync.hdr.type = static_cast<uint8_t>(osmium::proto::AppPacketType::InputStateSync);
+            {
+                std::lock_guard<std::mutex> il(inputStateMutex);
+                if (nowMs < nextInputSyncMs) return;
+                bool anyHeld = heldMouseButtons != 0;
+                for (uint8_t b : heldKeys) anyHeld = anyHeld || b != 0;
+                uint64_t intervalMs = anyHeld ? 250ULL : 1000ULL;
+                if (inputSyncBurst > 0 && --inputSyncBurst > 0) intervalMs = 110ULL;
+                nextInputSyncMs = nowMs + intervalMs;
+                sync.lastActionSeq = static_cast<uint16_t>(
+                    (actionSeqCounter.load(std::memory_order_relaxed) - 1U) & 0xFFFFU);
+                sync.mouseButtons = heldMouseButtons;
+                std::memcpy(sync.heldKeys, heldKeys, sizeof(sync.heldKeys));
+            }
+            transport->SendEncrypted(osmium::proto::AppPacketType::InputStateSync, &sync, sizeof(sync));
+        }
+
         void RequestIdr(uint64_t minGapMs, bool useBackoff = true)
         {
             uint64_t nowMs = MobileTransport::NowMillis();
+            if (minGapMs > 0 && firstFrameRendered.load(std::memory_order_relaxed) &&
+                nowMs < activeKeyNackUntilMs.load(std::memory_order_relaxed))
+            {
+                return;
+            }
             const uint64_t rttMs = transport ? static_cast<uint64_t>(transport->GetRttMs()) : 0ULL;
             uint64_t effectiveGap = minGapMs;
             if (minGapMs > 0)
@@ -201,6 +247,7 @@ namespace
         uint64_t lastReportedRttSeq = 0;
         uint64_t lastStatsMs = MobileTransport::NowMillis();
         uint64_t lastStalePurgeMs = lastStatsMs;
+        uint64_t lastKeyNackCheckMs = lastStatsMs;
         uint64_t lastRxMs = lastStatsMs;
         ctx->lastRenderedMs.store(lastStatsMs, std::memory_order_relaxed);
         std::vector<uint8_t> plain;
@@ -215,6 +262,27 @@ namespace
             }
 
             uint64_t nowMs = MobileTransport::NowMillis();
+            ctx->MaybeSendInputStateSync(nowMs);
+
+            if (nowMs - lastKeyNackCheckMs >= 15ULL &&
+                ctx->transport->GetRoute() != static_cast<int32_t>(TransportRoute::CloudRelay))
+            {
+                lastKeyNackCheckMs = nowMs;
+                osmium::proto::VideoKeyChunkNackPayload nack{};
+                bool firstAttempt = false;
+                const uint32_t rttMs = ctx->transport->GetRttMs();
+                const size_t nackBytes = ctx->reassembler.CollectKeyframeNack(nowMs, rttMs, nack, firstAttempt);
+                if (nackBytes > 0)
+                {
+                    ctx->transport->SendEncrypted(osmium::proto::AppPacketType::VideoKeyChunkNack, &nack, nackBytes);
+                    if (firstAttempt)
+                    {
+                        ctx->activeKeyNackUntilMs.store(
+                            nowMs + std::clamp<uint64_t>(static_cast<uint64_t>(rttMs) + 220ULL, 260ULL, 650ULL),
+                            std::memory_order_relaxed);
+                    }
+                }
+            }
 
             // Send Ping every 250ms; only attach RTT when a fresh Pong updated it so
             // transient Wi-Fi stalls are never echoed multiple times to Host congestion control.
@@ -250,8 +318,9 @@ namespace
                 lastStatsMs = nowMs;
             }
 
-            // Detect peer timeout (10s silence)
-            if (nowMs - lastRxMs > 10000ULL)
+            // Detect peer timeout. Past the host's own 15s keepalive, so a network switch has time
+            // to finish and the transport to migrate to the new path.
+            if (nowMs - lastRxMs > 20000ULL)
             {
                 ctx->sessionActive.store(false, std::memory_order_release);
                 ctx->PushStringEvent(4, "Connection timed out");
@@ -304,18 +373,28 @@ namespace
 
                 auto type = static_cast<osmium::proto::AppPacketType>(plain[0]);
 
-                if (type == osmium::proto::AppPacketType::VideoChunk &&
-                    plain.size() > sizeof(osmium::proto::VideoChunkHeader))
+                const bool isVideoData = type == osmium::proto::AppPacketType::VideoChunk &&
+                    plain.size() > sizeof(osmium::proto::VideoChunkHeader);
+                const bool isVideoParity = type == osmium::proto::AppPacketType::VideoFecChunk &&
+                    plain.size() > sizeof(osmium::proto::VideoFecHeader);
+                if (isVideoData || isVideoParity)
                 {
                     ctx->lastVideoChunkMs.store(nowMs, std::memory_order_relaxed);
-                    const auto* hdr = reinterpret_cast<const osmium::proto::VideoChunkHeader*>(plain.data());
                     AssembledVideoFrame frame;
-                    if (ctx->reassembler.PushChunk(
-                            hdr,
-                            plain.data() + sizeof(osmium::proto::VideoChunkHeader),
-                            plain.size() - sizeof(osmium::proto::VideoChunkHeader),
-                            nowMs,
-                            frame))
+                    const bool assembled = isVideoData
+                        ? ctx->reassembler.PushChunk(
+                              reinterpret_cast<const osmium::proto::VideoChunkHeader*>(plain.data()),
+                              plain.data() + sizeof(osmium::proto::VideoChunkHeader),
+                              plain.size() - sizeof(osmium::proto::VideoChunkHeader),
+                              nowMs,
+                              frame)
+                        : ctx->reassembler.PushParity(
+                              reinterpret_cast<const osmium::proto::VideoFecHeader*>(plain.data()),
+                              plain.data() + sizeof(osmium::proto::VideoFecHeader),
+                              plain.size() - sizeof(osmium::proto::VideoFecHeader),
+                              nowMs,
+                              frame);
+                    if (assembled)
                     {
                         ctx->receivedFrames.fetch_add(1, std::memory_order_relaxed);
                         ctx->colorFlags.store(frame.colorFlags, std::memory_order_relaxed);
@@ -1093,6 +1172,21 @@ extern "C"
     {
         if (!session) return;
         auto* ctx = static_cast<MobileSessionContext*>(session);
+        std::lock_guard<std::mutex> il(ctx->inputStateMutex);
+        if (button >= 1 && button <= 8)
+        {
+            const uint8_t bit = static_cast<uint8_t>(1U << (button - 1));
+            if (isDown)
+            {
+                ctx->heldMouseButtons |= bit;
+            }
+            else
+            {
+                if ((ctx->heldMouseButtons & bit) == 0) return;
+                ctx->heldMouseButtons &= static_cast<uint8_t>(~bit);
+                ctx->ScheduleInputSyncBurstLocked();
+            }
+        }
         if (ctx->hasLastAbsMouse.load(std::memory_order_relaxed) &&
             ctx->transport->GetRoute() != static_cast<int32_t>(TransportRoute::CloudRelay))
         {
@@ -1127,7 +1221,59 @@ extern "C"
         pkt.scanCode = scan;
         pkt.isDown = isDown ? 1 : 0;
         pkt.isExtended = isExtended ? 1 : 0;
+        std::lock_guard<std::mutex> il(ctx->inputStateMutex);
+        if (vk < 256)
+        {
+            uint8_t& byte = ctx->heldKeys[vk >> 3];
+            const uint8_t bit = static_cast<uint8_t>(1U << (vk & 7));
+            if (isDown)
+            {
+                byte |= bit;
+                ctx->heldKeyScan[vk] = scan;
+                ctx->heldKeyExt[vk] = pkt.isExtended;
+            }
+            else
+            {
+                if ((byte & bit) == 0) return;
+                byte &= static_cast<uint8_t>(~bit);
+                ctx->ScheduleInputSyncBurstLocked();
+            }
+        }
         ctx->SendMustExecuteAction(osmium::proto::AppPacketType::InputKey, &pkt, sizeof(pkt));
+    }
+
+    void OsmiumMobile_ReleaseHeldInput(void* session, int32_t includeKeys)
+    {
+        if (!session) return;
+        auto* ctx = static_cast<MobileSessionContext*>(session);
+        std::lock_guard<std::mutex> il(ctx->inputStateMutex);
+        bool released = false;
+        for (uint8_t button = 1; button <= 8; ++button)
+        {
+            const uint8_t bit = static_cast<uint8_t>(1U << (button - 1));
+            if ((ctx->heldMouseButtons & bit) == 0) continue;
+            ctx->heldMouseButtons &= static_cast<uint8_t>(~bit);
+            osmium::proto::InputMouseButtonPayload pkt{};
+            pkt.button = button;
+            pkt.isDown = 0;
+            ctx->SendMustExecuteAction(osmium::proto::AppPacketType::InputMouseButton, &pkt, sizeof(pkt));
+            released = true;
+        }
+        for (uint16_t vk = 0; includeKeys && vk < 256; ++vk)
+        {
+            uint8_t& byte = ctx->heldKeys[vk >> 3];
+            const uint8_t bit = static_cast<uint8_t>(1U << (vk & 7));
+            if ((byte & bit) == 0) continue;
+            byte &= static_cast<uint8_t>(~bit);
+            osmium::proto::InputKeyPayload pkt{};
+            pkt.vkCode = vk;
+            pkt.scanCode = ctx->heldKeyScan[vk];
+            pkt.isExtended = ctx->heldKeyExt[vk];
+            pkt.isDown = 0;
+            ctx->SendMustExecuteAction(osmium::proto::AppPacketType::InputKey, &pkt, sizeof(pkt));
+            released = true;
+        }
+        if (released) ctx->ScheduleInputSyncBurstLocked();
     }
 
     void OsmiumMobile_SendUnicodeText(void* session, const char* utf8Text, int32_t len)

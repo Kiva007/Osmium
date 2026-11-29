@@ -758,7 +758,8 @@ public sealed partial class SignalingClient : IDisposable
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan HeartbeatRetryDelay = TimeSpan.FromMilliseconds(1500);
-    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
+    // DNS + TCP + TLS + upgrade through a CDN whose slower nodes take 2-3 s for TLS alone.
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ReconnectDelay = TimeSpan.FromMilliseconds(1500);
     private const long StaleConnectAbortMinAgeMs = 800;
@@ -871,6 +872,10 @@ public sealed partial class SignalingClient : IDisposable
     public event Action<ConnectRejectEventArgs>? ConnectRejected;
     public event Action<int, string>? ConnectCooldownUpdated;
     public event Action<string, string, string>? SessionEnded;
+
+    // session_end reason when the server tore the session down only because the peer's signaling
+    // socket dropped; the direct media path may still be alive.
+    public const string PeerOfflineReason = "PEER_SIGNALING_OFFLINE";
     public event Action<string, string>? SignalingErrorReceived;
     public event Action<IReadOnlyList<AccountDeviceDto>>? AccountDevicesSyncReceived;
     public event Action<string>? AccountRevokedReceived;

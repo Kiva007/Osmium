@@ -116,6 +116,7 @@ typedef struct OsmiumClientStats
     char decoderName[64];
     char peerEndpoint[64];
     char localEndpoint[64];
+    int32_t linkSilentMs; // time since the last packet from the host (network interruption)
 } OsmiumClientStats;
 
 typedef struct OsmiumHostStats
@@ -336,6 +337,8 @@ OSMIUM_API void Osmium_ClientSendKey(void* clientHandle, uint16_t vkCode, uint16
                                      int32_t isExtended);
 OSMIUM_API void Osmium_ClientSendMouseMove(void* clientHandle, int32_t isAbsolute, float xOrDeltaX, float yOrDeltaY);
 OSMIUM_API void Osmium_ClientSendMouseButton(void* clientHandle, uint8_t button, int32_t isDown);
+// Sends a release for every mouse button (and, with includeKeys, every key) this client still holds down.
+OSMIUM_API void Osmium_ClientReleaseHeldInput(void* clientHandle, int32_t includeKeys);
 OSMIUM_API void Osmium_ClientSendMouseWheel(void* clientHandle, int16_t deltaX, int16_t deltaY);
 OSMIUM_API void Osmium_ClientPollInput(void* clientHandle, int32_t windowFocused);
 OSMIUM_API void Osmium_ClientSetOverlayVisible(void* clientHandle, int32_t visible);

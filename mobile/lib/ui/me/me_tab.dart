@@ -1566,17 +1566,25 @@ class _MeTabState extends ConsumerState<MeTab> {
                                   startAction: const OsmiumPrefIcon(
                                     Icons.data_usage_rounded,
                                   ),
-                                  items: _bitrates
-                                      .map((b) => '${b ~/ 1000} Mbps')
-                                      .toList(),
-                                  selectedIndex: _bitrates
-                                      .indexOf(s.desiredBitrateKbps)
-                                      .clamp(0, _bitrates.length - 1),
+                                  items: [
+                                    '自动',
+                                    ..._bitrates.map((b) => '${b ~/ 1000} Mbps'),
+                                  ],
+                                  selectedIndex: s.autoBitrate
+                                      ? 0
+                                      : _bitrates
+                                                .indexOf(s.desiredBitrateKbps)
+                                                .clamp(0, _bitrates.length - 1) +
+                                            1,
                                   onSelectedIndexChange: (i) {
                                     _update(
-                                      s.copyWith(
-                                        desiredBitrateKbps: _bitrates[i],
-                                      ),
+                                      i == 0
+                                          ? s.copyWith(autoBitrate: true)
+                                          : s.copyWith(
+                                              autoBitrate: false,
+                                              desiredBitrateKbps:
+                                                  _bitrates[i - 1],
+                                            ),
                                     );
                                   },
                                 ),

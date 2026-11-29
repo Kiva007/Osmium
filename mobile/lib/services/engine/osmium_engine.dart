@@ -660,7 +660,7 @@ class OsmiumEngine {
       ..desiredWidth = s.desiredWidth
       ..desiredHeight = s.desiredHeight
       ..desiredFps = s.desiredFps
-      ..desiredBitrateKbps = s.desiredBitrateKbps
+      ..desiredBitrateKbps = s.streamBitrateKbps
       ..codecPreference = s.codecPref.index
       ..enableHdr = s.enableHdr ? 1 : 0
       ..enableYuv444 = s.enableYuv444 ? 1 : 0

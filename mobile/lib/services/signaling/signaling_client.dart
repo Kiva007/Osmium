@@ -133,6 +133,10 @@ class QuickLaunchStartResponseEvent {
 }
 
 class SignalingClient {
+  /// session_end reason when the server tore the session down only because the
+  /// peer's signaling socket dropped; a direct media path may still be alive.
+  static const peerOfflineReason = 'PEER_SIGNALING_OFFLINE';
+
   /// Consecutive failures before the server counts as unreachable; Windows
   /// `SignalingClient.OfflineFailureThreshold`.
   static const int offlineFailureThreshold = 3;
@@ -800,7 +804,9 @@ class SignalingClient {
       case 'session_end':
         _sessionEndedCtrl.add((
           (root['sessionId'] ?? '').toString(),
-          (root['reason'] ?? '会话已结束').toString(),
+          root['peerOffline'] == true
+              ? peerOfflineReason
+              : (root['reason'] ?? '会话已结束').toString(),
         ));
         break;
 

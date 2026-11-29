@@ -39,6 +39,8 @@ namespace osmium::proto
         AudioPing = 0x24,
         AudioPong = 0x25,
         AudioControl = 0x26,
+        VideoKeyChunkNack = 0x27,
+        VideoFecChunk = 0x28,
 
         InputKey = 0x30,
         InputMouseMove = 0x31,
@@ -58,6 +60,7 @@ namespace osmium::proto
         HostTextFocus = 0x3E,
         HostStatusJson = 0x3F,
         AuxData = 0x40,
+        InputStateSync = 0x41,
         KcpSegment = 0x50
     };
 
@@ -76,6 +79,12 @@ namespace osmium::proto
     //   hdr.flags    = kPingFlagHasTelemetry | ((min(lossStep02Pct, 63)) << 1)  (0.2% units, 0..12.6%)
     //   hdr.reserved = min(lastRttMs, 65535)
     constexpr uint8_t kPingFlagHasTelemetry = 0x80;
+    // Capability bits carried in AuthRequestPayload::hdr.flags (client) and AuthResponsePayload::hdr.flags
+    // (host). Legacy peers send zero and ignore them. Bit 0 stays clear: hosts read it as
+    // kAppFlagHasActionSeq on other packet types.
+    constexpr uint8_t kPeerCapVideoFec = 0x80;
+    constexpr uint8_t kPeerCapInputStateSync = 0x40;
+    constexpr uint8_t kLocalPeerCaps = kPeerCapVideoFec | kPeerCapInputStateSync;
 
     // AudioFrameHeader::hdr.flags bits (protocol v2, independent audio transport)
     constexpr uint8_t kAudioFlagStreamStart = 0x01;
@@ -165,6 +174,43 @@ namespace osmium::proto
         uint64_t captureTimeUs;
     };
 
+    constexpr uint16_t kMaxNackChunksPerPacket = 64;
+
+    struct VideoKeyChunkNackPayload
+    {
+        AppPacketHeader hdr;
+        uint32_t frameId;
+        uint16_t totalChunks;
+        uint16_t missingCount;
+        uint16_t missingIndices[kMaxNackChunksPerPacket];
+    };
+
+    constexpr size_t kVideoKeyChunkNackHeaderSize = sizeof(AppPacketHeader) + 8;
+
+    // Reed-Solomon parity shard for one FEC block of a video frame (see OsmiumFec.h). Data shards
+    // stay ordinary VideoChunk packets, so clients that ignore this type keep working unchanged.
+    // Block b covers data chunks [blockStart, blockStart + blockDataCount); every data shard is
+    // shardBytes long, the frame's final chunk zero-padded. Frame metadata is repeated so a frame
+    // whose first data chunk was lost can still be created and rebuilt from parity.
+    struct VideoFecHeader
+    {
+        AppPacketHeader hdr;
+        uint32_t frameId;
+        uint16_t totalChunks;
+        uint16_t blockStart;
+        uint8_t blockDataCount;
+        uint8_t blockParityCount;
+        uint8_t parityIndex;
+        uint8_t codecId;
+        uint8_t isKeyFrame;
+        uint8_t colorFlags;
+        uint16_t width;
+        uint16_t height;
+        uint16_t shardBytes;
+        uint32_t frameBytes;
+        uint64_t captureTimeUs;
+    };
+
     struct AudioFrameHeader
     {
         AppPacketHeader hdr;
@@ -228,6 +274,19 @@ namespace osmium::proto
         AppPacketHeader hdr;
         int16_t deltaX;
         int16_t deltaY;
+    };
+
+    // Client's full held-input state, sent periodically over raw UDP (independent of the KCP
+    // control lane). lastActionSeq is the newest action sequence the client had allocated when the
+    // snapshot was taken; the host applies it (release-only) unless it already executed a newer
+    // action, so a lost or stalled key/button-up can never leave the host stuck.
+    struct InputStateSyncPayload
+    {
+        AppPacketHeader hdr;
+        uint16_t lastActionSeq;
+        uint8_t mouseButtons; // bit (n-1) set while InputMouseButtonPayload::button n is held
+        uint8_t reserved2;
+        uint8_t heldKeys[32]; // bitmap of held VK codes
     };
 
     struct InputGamepadPayload
@@ -338,6 +397,10 @@ namespace osmium::proto
     constexpr size_t kMaxRelayVideoChunkPayload = 16384;
     static_assert(kMaxWanVideoChunkPayload + sizeof(EncryptedFrameHeader) + sizeof(VideoChunkHeader) + 48 <= 1280,
                   "WAN video datagrams must fit the minimum IPv6 MTU");
+    static_assert(kMaxWanVideoChunkPayload + sizeof(EncryptedFrameHeader) + sizeof(VideoFecHeader) + 48 <= 1280,
+                  "WAN FEC parity datagrams must fit the minimum IPv6 MTU");
+    static_assert(kMaxLanVideoChunkPayload + sizeof(EncryptedFrameHeader) + sizeof(VideoFecHeader) + 28 <= 1500,
+                  "LAN FEC parity datagrams must fit a 1500-byte IPv4 MTU");
     constexpr size_t kMaxAuxDataPayload = 1240;
 
     constexpr uint32_t kKcpConvControl = 1;
@@ -361,6 +424,7 @@ namespace osmium::proto
         case AppPacketType::HostTextFocus:
         case AppPacketType::HostStatusJson:
         case AppPacketType::VideoIdrRequest:
+        case AppPacketType::VideoKeyChunkNack:
             return kKcpConvControl;
 
         case AppPacketType::InputTouch:

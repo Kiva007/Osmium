@@ -856,6 +856,7 @@ namespace osmium::mobile
         {
             m_UdpConnected.store(false, std::memory_order_release);
         }
+        m_LastAuthRxMs.store(NowMillis(), std::memory_order_relaxed);
 
         if (m_KcpEnabled.load(std::memory_order_acquire))
         {
@@ -1571,7 +1572,61 @@ namespace osmium::mobile
             return sent == static_cast<ssize_t>(wireLen);
         }
 
-        return RawSendTo(activeSock, m_PeerAddr, m_PeerAddrLen, wirePtr, wireLen);
+        sockaddr_storage peer{};
+        socklen_t peerLen = 0;
+        {
+            std::lock_guard<std::mutex> pl(m_PeerAddrMutex);
+            peer = m_PeerAddr;
+            peerLen = m_PeerAddrLen;
+        }
+        return RawSendTo(activeSock, peer, peerLen, wirePtr, wireLen);
+    }
+
+    void MobileTransport::OpenPathForMigrationIfSilent(int sock, uint64_t nowMs)
+    {
+        constexpr uint64_t kMigrationSilenceMs = 1500;
+        if (!m_EncryptionEnabled.load(std::memory_order_acquire) ||
+            !m_UdpConnected.load(std::memory_order_acquire)) return;
+        const uint64_t lastMs = m_LastAuthRxMs.load(std::memory_order_relaxed);
+        if (lastMs == 0 || nowMs < lastMs || nowMs - lastMs < kMigrationSilenceMs) return;
+
+        // A connected UDP socket pins the source address of the network it connected on and drops
+        // datagrams from any other source; AF_UNSPEC dissolves both.
+        m_UdpConnected.store(false, std::memory_order_release);
+        sockaddr unspec{};
+        unspec.sa_family = AF_UNSPEC;
+        ::connect(sock, &unspec, sizeof(unspec));
+        LOGW("Peer silent for %llums; direct path open for migration",
+             static_cast<unsigned long long>(nowMs - lastMs));
+    }
+
+    void MobileTransport::AdoptPeerAddress(int sock, const sockaddr_storage& from, socklen_t fromLen, bool allowChange)
+    {
+        if (fromLen == 0) return;
+        bool changed = false;
+        std::string oldEp;
+        std::string newEp;
+        {
+            std::lock_guard<std::mutex> pl(m_PeerAddrMutex);
+            if (from.ss_family != m_PeerAddr.ss_family) return;
+            oldEp = SockAddrToString(m_PeerAddr);
+            newEp = SockAddrToString(from);
+            changed = (oldEp != newEp);
+            if (changed && !allowChange) return;
+            if (changed)
+            {
+                m_PeerAddr = from;
+                m_PeerAddrLen = fromLen;
+            }
+        }
+        if (::connect(sock, reinterpret_cast<const sockaddr*>(&from), fromLen) == 0)
+        {
+            m_UdpConnected.store(true, std::memory_order_release);
+        }
+        if (changed)
+        {
+            LOGI("Peer path migrated %s -> %s", oldEp.c_str(), newEp.c_str());
+        }
     }
 
     int MobileTransport::ReceiveEncrypted(std::vector<uint8_t>& outPlain, int timeoutMs)
@@ -1615,6 +1670,7 @@ namespace osmium::mobile
 
         const int activeSock = m_ActiveSock.load(std::memory_order_acquire);
         if (activeSock < 0) return -1;
+        OpenPathForMigrationIfSilent(activeSock, NowMillis());
         const bool udpConn = m_UdpConnected.load(std::memory_order_acquire);
         const bool nonBlocking = (timeoutMs <= 0);
         uint64_t deadline = 0;
@@ -1678,6 +1734,11 @@ namespace osmium::mobile
                           ? DecryptFrame(wireBuf, static_cast<size_t>(n), outPlain)
                           : UnframePlaintext(wireBuf, static_cast<size_t>(n), outPlain);
             if (!ok) continue;
+            m_LastAuthRxMs.store(NowMillis(), std::memory_order_relaxed);
+            if (!udpConn && !m_UdpConnected.load(std::memory_order_acquire))
+            {
+                AdoptPeerAddress(activeSock, from, fromLen, m_EncryptionEnabled.load(std::memory_order_acquire));
+            }
 
             if (outPlain.size() > sizeof(proto::AppPacketHeader) &&
                 static_cast<proto::AppPacketType>(outPlain[0]) == proto::AppPacketType::KcpSegment)
@@ -1710,6 +1771,7 @@ namespace osmium::mobile
     {
         proto::AuthRequestPayload req{};
         req.hdr.type = static_cast<uint8_t>(proto::AppPacketType::AuthRequest);
+        req.hdr.flags = proto::kPeerCapVideoFec | proto::kPeerCapInputStateSync;
         if (authTag) std::memcpy(req.authTag, authTag, 32);
         req.desiredWidth = desiredWidth;
         req.desiredHeight = desiredHeight;
