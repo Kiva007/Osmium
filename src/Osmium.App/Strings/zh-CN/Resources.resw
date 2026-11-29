@@ -204,6 +204,7 @@
   <data name="Set_HdrDesc" xml:space="preserve"><value>需被控端开启Windows HDR后才可生效</value></data>
   <data name="Set_Yuv444" xml:space="preserve"><value>启用YUV 4:4:4无损色度采样</value></data>
   <data name="Set_PerfOverlay" xml:space="preserve"><value>默认显示性能监控悬浮窗</value></data>
+  <data name="Set_BypassProxy" xml:space="preserve"><value>绕过本地代理</value></data>
   <data name="Set_RelayOnly" xml:space="preserve"><value>仅使用云端中继</value></data>
   <data name="Set_ConnWarn" xml:space="preserve"><value>显示网络波动警告</value></data>
   <data name="Set_ConfWarn" xml:space="preserve"><value>显示解码与配置警告</value></data>

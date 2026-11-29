@@ -79,6 +79,7 @@ public sealed partial class AccountService : IDisposable
 
         var handler = new HttpClientHandler
         {
+            Proxy = Osmium.Core.Network.LocalProxyPolicy.Instance,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
             AllowAutoRedirect = false
         };

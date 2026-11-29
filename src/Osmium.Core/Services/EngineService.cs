@@ -132,6 +132,7 @@ public sealed class EngineService : IDisposable
     {
         SettingsService = new SettingsService(overrideDataDirectory, isServiceHostMode);
         Logging = new LoggingService(SettingsService.DataDirectory);
+        LocalProxyPolicy.Bypass = SettingsService.Settings.BypassLocalProxy;
         Signaling = new SignalingClient(Logging);
         AccountService = new AccountService(SettingsService, Logging);
         Coordinator = new P2PCoordinator(SettingsService, Signaling, AccountService, Logging);

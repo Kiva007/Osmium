@@ -116,6 +116,8 @@ public sealed class OsmiumSettings
 
     public bool RelayOnly { get; set; }
 
+    public bool BypassLocalProxy { get; set; } = true;
+
     public bool EnableEncryption
     {
         get;

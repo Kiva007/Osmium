@@ -204,6 +204,7 @@
   <data name="Set_HdrDesc" xml:space="preserve"><value>Effective only when Windows HDR is enabled on the host</value></data>
   <data name="Set_Yuv444" xml:space="preserve"><value>Enable YUV 4:4:4 Chroma</value></data>
   <data name="Set_PerfOverlay" xml:space="preserve"><value>Show Performance HUD by Default</value></data>
+  <data name="Set_BypassProxy" xml:space="preserve"><value>Bypass local proxy</value></data>
   <data name="Set_RelayOnly" xml:space="preserve"><value>Cloud relay only</value></data>
   <data name="Set_ConnWarn" xml:space="preserve"><value>Show Connection Warnings</value></data>
   <data name="Set_ConfWarn" xml:space="preserve"><value>Show Configuration Warnings</value></data>

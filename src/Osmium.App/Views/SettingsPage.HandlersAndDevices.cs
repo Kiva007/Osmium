@@ -422,6 +422,15 @@ public sealed partial class SettingsPage : Page
         }
     }
 
+    private void BypassProxySwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var settings = App.Engine.SettingsService;
+        settings.Settings.BypassLocalProxy = BypassProxySwitch.IsOn;
+        LocalProxyPolicy.Bypass = BypassProxySwitch.IsOn;
+        settings.SaveSettings();
+    }
+
     private void RelayOnlySwitch_Toggled(object sender, RoutedEventArgs e)
     {
         if (_loading) return;

@@ -20,7 +20,11 @@ internal static class UpdateService
 {
     private sealed record UpdateResponse(bool Ok, UpdateRelease? Data);
 
-    private static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false })
+    private static readonly HttpClient Client = new(new HttpClientHandler
+    {
+        AllowAutoRedirect = false,
+        Proxy = Osmium.Core.Network.LocalProxyPolicy.Instance
+    })
     {
         Timeout = TimeSpan.FromSeconds(8),
         MaxResponseContentBufferSize = 128 * 1024

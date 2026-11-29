@@ -454,6 +454,7 @@ public sealed partial class SettingsPage : Page
 
         StunPortBox.Value = s.StunPortOverride;
         PacketSizeBox.Value = Math.Clamp(s.PacketSize, 512, 1460);
+        BypassProxySwitch.IsOn = s.BypassLocalProxy;
         RelayOnlySwitch.IsOn = s.RelayOnly;
         EnableEncryptionSwitch.IsOn = s.EnableEncryption;
 
@@ -713,6 +714,7 @@ public sealed partial class SettingsPage : Page
         LocalizationService.SetComboItems(CaptureSysKeysCombo,
             ("Set_SysKeysOff", "0"), ("Set_SysKeysFull", "1"), ("Set_SysKeysAlways", "2"));
 
+        RowBypassProxy.Title = LocalizationService.GetString("Set_BypassProxy");
         RowRelayOnly.Title = LocalizationService.GetString("Set_RelayOnly");
         RowUdpPort.Title = LocalizationService.GetString("Set_UdpPort");
         RowUdpPort.Description = LocalizationService.GetString("Set_UdpPortDesc");

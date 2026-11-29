@@ -136,6 +136,7 @@ public sealed class CloudRelayTransport : IDisposable
 
             using var handler = new SocketsHttpHandler
             {
+                Proxy = LocalProxyPolicy.Instance,
                 ConnectCallback = async (context, token) =>
                 {
                     string host = context.DnsEndPoint.Host;

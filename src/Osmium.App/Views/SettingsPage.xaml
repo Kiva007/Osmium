@@ -846,6 +846,12 @@
                             <TranslateTransform x:Name="PanelNetworkTranslate" X="0" />
                         </StackPanel.RenderTransform>
 
+                        <controls:SettingsRowCard x:Name="RowBypassProxy" Glyph="&#xE774;">
+                            <ToggleSwitch x:Name="BypassProxySwitch"
+                                          Style="{StaticResource OsmiumCompactToggleStyle}"
+                                          Toggled="BypassProxySwitch_Toggled" />
+                        </controls:SettingsRowCard>
+
                         <controls:SettingsRowCard x:Name="RowRelayOnly" Glyph="&#xE968;">
                             <ToggleSwitch x:Name="RelayOnlySwitch"
                                           Style="{StaticResource OsmiumCompactToggleStyle}"

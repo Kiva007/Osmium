@@ -1223,6 +1223,7 @@ public sealed partial class SignalingClient : IDisposable
 
                 using var ipv4Handler = new SocketsHttpHandler
                 {
+                    Proxy = LocalProxyPolicy.Instance,
                     ConnectCallback = async (context, token) =>
                     {
                         string host = context.DnsEndPoint.Host;
