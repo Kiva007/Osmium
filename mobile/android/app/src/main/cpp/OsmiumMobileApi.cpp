@@ -1,6 +1,11 @@
 #include "OsmiumMobileApi.h"
 #include "AndroidAudioEngine.h"
+#if defined(__ANDROID__)
 #include "AndroidVideoDecoder.h"
+#else
+// macOS client (mac/macos/engine): VideoToolbox decoder + CoreAudio-backed AAudio shim.
+#include "AppleVideoDecoder.h"
+#endif
 #include "MobileCrypto.h"
 #include "MobileTransport.h"
 #include "OsmiumProtocol.h"
@@ -8,9 +13,14 @@
 #include "VideoReassembler.h"
 
 #include <android/log.h>
+#if defined(__ANDROID__)
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
+#else
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 #include <sys/resource.h>
 
 #include <algorithm>
@@ -32,6 +42,12 @@ namespace
 {
     using namespace osmium::mobile;
 
+#if defined(__ANDROID__)
+    using PlatformVideoDecoder = AndroidVideoDecoder;
+
+    // Linux applies PRIO_PROCESS with pid 0 to the calling thread only.
+    void RaiseThreadPriority(int nice) { setpriority(PRIO_PROCESS, 0, nice); }
+
     // Surface handle registry managed via JNI from Kotlin VideoSurfaceBridge
     std::mutex g_SurfaceMutex;
     int64_t g_NextSurfaceId = 1;
@@ -46,6 +62,17 @@ namespace
         ANativeWindow_acquire(it->second);
         return it->second;
     }
+#else
+    using PlatformVideoDecoder = AppleVideoDecoder;
+
+    // Darwin's setpriority(PRIO_PROCESS, 0) would target the whole process and
+    // needs root for negative values; QoS classes are the per-thread equivalent.
+    void RaiseThreadPriority(int nice)
+    {
+        pthread_set_qos_class_self_np(
+            nice <= -6 ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
+    }
+#endif
 
     struct QueuedEvent
     {
@@ -61,7 +88,7 @@ namespace
         std::mutex audioAttachMutex;
         std::atomic<bool> audioMuted{false};
         OsmiumMobileClientConfig config{};
-        AndroidVideoDecoder decoder;
+        PlatformVideoDecoder decoder;
         AndroidAudioEngine audio;
         VideoReassembler reassembler;
 
@@ -242,7 +269,7 @@ namespace
 
     void RecvLoop(MobileSessionContext* ctx)
     {
-        setpriority(PRIO_PROCESS, 0, -10);
+        RaiseThreadPriority(-10);
         uint64_t lastPingMs = 0;
         uint64_t lastReportedRttSeq = 0;
         uint64_t lastStatsMs = MobileTransport::NowMillis();
@@ -471,7 +498,7 @@ namespace
     {
         if (!ctx || !audioTransport) return;
         // Strictly below video RecvLoop (-10) and DecodeLoop (-6) so audio can NEVER starve video.
-        setpriority(PRIO_PROCESS, 0, -4);
+        RaiseThreadPriority(-4);
         std::vector<uint8_t> plain;
         uint64_t lastAudioPingMs = 0;
 
@@ -574,7 +601,7 @@ namespace
 
     void DecodeLoop(MobileSessionContext* ctx)
     {
-        setpriority(PRIO_PROCESS, 0, -6);
+        RaiseThreadPriority(-6);
         uint64_t lastWatchdogRecoverMs = 0;
         uint32_t watchdogRecoverCount = 0;
         uint64_t lastSurfaceRebindReqMs = 0;
@@ -738,6 +765,7 @@ namespace
     }
 }
 
+#if defined(__ANDROID__)
 // ---------------------------------------------------------------------------
 // JNI Surface Bridge (called from Kotlin VideoSurfaceBridge.kt)
 // ---------------------------------------------------------------------------
@@ -782,6 +810,7 @@ Java_com_osmium_osmium_1mobile_VideoSurfaceBridge_nativeUnregisterSurface(
         LOGI("Unregistered ANativeWindow id=%lld", static_cast<long long>(handleId));
     }
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // Pure C ABI for Dart FFI
@@ -1001,12 +1030,16 @@ extern "C"
         ctx->transport = static_cast<MobileTransport*>(transport);
         ctx->config = *cfg;
 
+#if defined(__ANDROID__)
         ANativeWindow* win = AcquireSurfaceById(surfaceHandleId);
         if (win)
         {
             ctx->decoder.SetSurface(win);
             ANativeWindow_release(win);
         }
+#else
+        ctx->decoder.SetSurface(AcquireAppleFrameSink(surfaceHandleId));
+#endif
 
         ctx->audioMuted.store(cfg->enableAudio == 0, std::memory_order_release);
         ctx->audio.SetMuted(cfg->enableAudio == 0);
@@ -1088,11 +1121,19 @@ extern "C"
     {
         if (!session) return;
         auto* ctx = static_cast<MobileSessionContext*>(session);
+#if defined(__ANDROID__)
         ANativeWindow* win = AcquireSurfaceById(surfaceHandleId);
         ctx->decoder.SetSurface(win);
         if (win)
         {
             ANativeWindow_release(win);
+#else
+        auto sink = AcquireAppleFrameSink(surfaceHandleId);
+        const bool hasSink = sink != nullptr;
+        ctx->decoder.SetSurface(std::move(sink));
+        if (hasSink)
+        {
+#endif
             {
                 std::lock_guard<std::mutex> lock(ctx->frameQueueMutex);
                 ctx->frameQueue.clear();

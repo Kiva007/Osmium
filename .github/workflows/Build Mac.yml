@@ -1,0 +1,89 @@
+name: Build Mac
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - 'macos/**'
+    paths:
+      - '.github/workflows/Build Mac.yml'
+      - '.gitmodules'
+      - 'mac/**'
+      - 'mobile/android/app/src/main/cpp/**'
+      - 'mobile/third_party/mbedtls'
+      - 'native/deps/opus/**'
+      - 'native/osmium-engine/include/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osmium-mac-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Package macOS app
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: mac
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - name: Check native build tools
+        run: |
+          xcodebuild -version
+          if ! command -v cmake >/dev/null; then
+            brew install cmake
+          fi
+          cmake --version
+
+      - name: Analyze and test
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+      - name: Build Release app
+        run: flutter build macos --release --no-pub
+
+      - name: Verify and package universal app
+        id: package
+        run: |
+          app="build/macos/Build/Products/Release/Osmium.app"
+          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/Osmium"
+          lipo -verify_arch arm64 x86_64 "$app/Contents/Frameworks/libosmium_mac_engine.dylib"
+          codesign --verify --deep --strict "$app"
+
+          version=$(awk '$1 == "version:" {print $2; exit}' pubspec.yaml)
+          package="Osmium-macOS-v${version}-${GITHUB_SHA:0:7}"
+          mkdir -p "$RUNNER_TEMP/osmium-image" "$RUNNER_TEMP/osmium-artifacts"
+          ditto "$app" "$RUNNER_TEMP/osmium-image/Osmium.app"
+          ln -s /Applications "$RUNNER_TEMP/osmium-image/Applications"
+          cd "$RUNNER_TEMP/osmium-artifacts"
+          hdiutil create -volname Osmium -srcfolder "$RUNNER_TEMP/osmium-image" -format UDZO "$package.dmg"
+          hdiutil verify "$package.dmg"
+          shasum -a 256 "$package.dmg" > SHA256SUMS.txt
+          echo "name=$package" >> "$GITHUB_OUTPUT"
+
+      - name: Upload macOS disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ runner.temp }}/osmium-artifacts/
+          if-no-files-found: error
+          compression-level: 0
