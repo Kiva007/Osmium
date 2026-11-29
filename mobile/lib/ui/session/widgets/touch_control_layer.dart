@@ -160,7 +160,16 @@ class TouchControlLayerState extends State<TouchControlLayer>
   bool _touchZoomed = false;
   bool _touchPanning = false;
   bool _touchMovePending = false;
+  // A tap right after a tap nearby lands on that tap's host spot, so Windows
+  // pairs the two into a double tap (see [_click]).
+  Offset _touchTapPos = Offset.zero;
   Timer? _touchDownTimer;
+  // With zoom off every contact is forwarded; a lone one is pinned to its
+  // landing spot (or the previous tap's) until it slides past the slop.
+  int? _soloPointer;
+  Offset _soloDownAt = Offset.zero;
+  Offset _soloTapPos = Offset.zero;
+  Offset _soloNorm = Offset.zero;
   Timer? _touchHeartbeat;
   // Long enough for the second finger of a pinch to land before the host
   // sees the first.
@@ -589,7 +598,25 @@ class TouchControlLayerState extends State<TouchControlLayer>
           .toSet();
       final id = Iterable<int>.generate(TouchContact.maxContacts)
           .firstWhere((id) => !usedIds.contains(id));
-      _setRemoteContact(e, viewport, id, TouchPhase.down);
+      if (_remoteContacts.isEmpty) {
+        final followUp = _followUpNorm(e.localPosition);
+        _soloPointer = e.pointer;
+        _soloDownAt = e.localPosition;
+        _soloTapPos = followUp != null ? _lastTapPos! : e.localPosition;
+        _soloNorm =
+            followUp ??
+            _viewportToNorm(e.localPosition, _computeVideoRect(viewport));
+      } else {
+        _soloPointer = null;
+        _forgetTap();
+      }
+      _setRemoteContact(
+        e,
+        viewport,
+        id,
+        TouchPhase.down,
+        norm: e.pointer == _soloPointer ? _soloNorm : null,
+      );
       _addRipple(e.localPosition);
       _touchHeartbeat ??= Timer.periodic(
         _touchHeartbeatInterval,
@@ -665,7 +692,18 @@ class TouchControlLayerState extends State<TouchControlLayer>
   void _onPointerMove(PointerMoveEvent e, Size viewport) {
     final remote = _remoteContacts[e.pointer];
     if (remote != null) {
-      _setRemoteContact(e, viewport, remote.id, TouchPhase.move);
+      if (e.pointer == _soloPointer &&
+          (e.localPosition - _soloDownAt).distance > _touchSlop) {
+        _soloPointer = null;
+        _forgetTap();
+      }
+      _setRemoteContact(
+        e,
+        viewport,
+        remote.id,
+        TouchPhase.move,
+        norm: e.pointer == _soloPointer ? _soloNorm : null,
+      );
       return;
     }
     if (e.pointer == _touchPointer) {
@@ -776,7 +814,17 @@ class TouchControlLayerState extends State<TouchControlLayer>
 
   void _onPointerUp(PointerUpEvent e, Size viewport) {
     if (_remoteContacts.containsKey(e.pointer)) {
-      _finishRemoteContact(e, viewport, TouchPhase.up);
+      final tap = e.pointer == _soloPointer;
+      _finishRemoteContact(
+        e,
+        viewport,
+        TouchPhase.up,
+        norm: tap ? _soloNorm : null,
+      );
+      if (tap) {
+        _soloPointer = null;
+        _rememberTap(_soloTapPos, _soloNorm);
+      }
       return;
     }
     if (e.pointer == _touchPointer) {
@@ -810,7 +858,16 @@ class TouchControlLayerState extends State<TouchControlLayer>
 
   void _onPointerCancel(PointerCancelEvent e, Size viewport) {
     if (_remoteContacts.containsKey(e.pointer)) {
-      _finishRemoteContact(e, viewport, TouchPhase.cancel);
+      _finishRemoteContact(
+        e,
+        viewport,
+        TouchPhase.cancel,
+        norm: e.pointer == _soloPointer ? _soloNorm : null,
+      );
+      if (e.pointer == _soloPointer) {
+        _soloPointer = null;
+        _forgetTap();
+      }
       return;
     }
     if (e.pointer == _touchPointer) {
@@ -831,12 +888,10 @@ class TouchControlLayerState extends State<TouchControlLayer>
     PointerEvent event,
     Size viewport,
     int id,
-    TouchPhase phase,
-  ) {
-    final norm = _viewportToNorm(
-      event.localPosition,
-      _computeVideoRect(viewport),
-    );
+    TouchPhase phase, {
+    Offset? norm,
+  }) {
+    norm ??= _viewportToNorm(event.localPosition, _computeVideoRect(viewport));
     _remoteContacts[event.pointer] = TouchContact(
       id: id,
       phase: phase,
@@ -857,13 +912,15 @@ class TouchControlLayerState extends State<TouchControlLayer>
   void _finishRemoteContact(
     PointerEvent event,
     Size viewport,
-    TouchPhase phase,
-  ) {
+    TouchPhase phase, {
+    Offset? norm,
+  }) {
     _setRemoteContact(
       event,
       viewport,
       _remoteContacts[event.pointer]!.id,
       phase,
+      norm: norm,
     );
     _remoteContacts.remove(event.pointer);
     if (_remoteContacts.isEmpty) {
@@ -884,6 +941,7 @@ class TouchControlLayerState extends State<TouchControlLayer>
         ),
     ]);
     _remoteContacts.clear();
+    _soloPointer = null;
     _touchHeartbeat?.cancel();
     _touchHeartbeat = null;
   }
@@ -892,7 +950,11 @@ class TouchControlLayerState extends State<TouchControlLayer>
     _touchPointer = e.pointer;
     _touchDownAt = e.localPosition;
     _touchLastPos = e.localPosition;
-    _touchNorm = _viewportToNorm(e.localPosition, _computeVideoRect(viewport));
+    final followUp = _followUpNorm(e.localPosition);
+    _touchTapPos = followUp != null ? _lastTapPos! : e.localPosition;
+    _touchNorm =
+        followUp ??
+        _viewportToNorm(e.localPosition, _computeVideoRect(viewport));
     _touchDownSent = false;
     _touchTravelled = false;
     _touchZoomed = _zoomed;
@@ -938,6 +1000,7 @@ class TouchControlLayerState extends State<TouchControlLayer>
       // drag and break press-and-hold.
       if ((e.localPosition - _touchDownAt).distance <= _touchSlop) return;
       _touchTravelled = true;
+      _forgetTap();
       if (_touchZoomed && !_touchDownSent) {
         // When zoomed in, a quick single-finger slide pans the local view
         // instead of dragging on the host.
@@ -948,6 +1011,10 @@ class TouchControlLayerState extends State<TouchControlLayer>
         _touchLastPos = e.localPosition;
         setState(() => _pan = _clampPan(_pan + step, _zoom, viewport));
         return;
+      }
+      // A drag starts where the finger landed, not on a borrowed tap spot.
+      if (!_touchDownSent) {
+        _touchNorm = _viewportToNorm(_touchDownAt, _computeVideoRect(viewport));
       }
       _sendTouchDown();
     }
@@ -970,6 +1037,11 @@ class TouchControlLayerState extends State<TouchControlLayer>
       }
     }
     if (_touchDownSent) _sendTouch(phase);
+    if (phase == TouchPhase.up && !_touchPanning && !_touchTravelled) {
+      _rememberTap(_touchTapPos, _touchNorm);
+    } else {
+      _forgetTap();
+    }
     _touchDownTimer?.cancel();
     _touchDownTimer = null;
     _touchHeartbeat?.cancel();
@@ -1017,6 +1089,12 @@ class TouchControlLayerState extends State<TouchControlLayer>
     widget.controller.sendMouseClick(right ? _rightButton : _leftButton);
     _addRipple(ripplePos, rightClick: right);
   }
+
+  /// The last tap's host spot when a tap at [pos] can pair with it.
+  Offset? _followUpNorm(Offset pos) =>
+      _lastTapPos != null && (pos - _lastTapPos!).distance <= _doubleTapSlop
+      ? _lastTapNorm
+      : null;
 
   void _rememberTap(Offset pos, Offset norm) {
     _lastTapPos = pos;
