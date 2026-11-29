@@ -68,6 +68,17 @@ jobs:
           lipo "$app/Contents/MacOS/Osmium" -verify_arch arm64 x86_64
           lipo "$app/Contents/Frameworks/libosmium_mac_engine.dylib" -verify_arch arm64 x86_64
           codesign --verify --deep --strict "$app"
+          codesign -d --entitlements - "$app"
+
+          # Launch through LaunchServices like Finder does; AMFI rejections kill it at exec.
+          open -n "$app"
+          sleep 15
+          if ! pgrep -x Osmium >/dev/null; then
+            log show --last 2m --style compact --predicate 'process == "amfid" OR sender == "AppleMobileFileIntegrity" OR process == "Osmium"' | tail -n 80
+            echo "::error::Osmium.app exited right after launch"
+            exit 1
+          fi
+          pkill -x Osmium || true
 
           version=$(awk '$1 == "version:" {print $2; exit}' pubspec.yaml)
           package="Osmium-macOS-v${version}-${GITHUB_SHA:0:7}"

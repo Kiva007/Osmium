@@ -9,6 +9,9 @@ class SecureStorageService {
 
   final FlutterSecureStorage _storage = const FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
+    // The data-protection keychain needs keychain-access-groups, which an
+    // ad-hoc signature cannot carry; the login keychain still encrypts.
+    mOptions: MacOsOptions(useDataProtectionKeyChain: false),
   );
 
   Future<AccountSessionData?> loadAccountSession() async {
