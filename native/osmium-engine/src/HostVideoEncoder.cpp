@@ -896,7 +896,9 @@ namespace osmium
         const bool isQsv = (name.find("qsv") != std::string::npos);
         if (isNvenc)
         {
-            av_opt_set(ctx->priv_data, "preset", (compatMode || fps > 120) ? "p2" : "p3", 0);
+            // [PATCH] p3/p2 是偏质量档，1080p 上单帧要 12~13ms，单线程撑不过 60fps。
+            // ull（ultra low latency）场景本来就不追画质，直接上 p1（NVENC 最快档）。
+            av_opt_set(ctx->priv_data, "preset", "p1", 0);
             av_opt_set(ctx->priv_data, "tune", compatMode ? "ll" : "ull", 0);
             av_opt_set(ctx->priv_data, "rc", "vbr", 0);
             av_opt_set(ctx->priv_data, "zerolatency", "1", 0);
@@ -908,10 +910,10 @@ namespace osmium
             av_opt_set(ctx->priv_data, "b_ref_mode", "disabled", 0);
             // Older GTX GPUs (e.g. Maxwell GTX 9xx HEVC) reject spatial-aq at nvEncInitializeEncoder
             // because FFmpeg does not capability-check spatial AQ; retry without it in compatMode.
+            // [PATCH] spatial-aq 每帧多花 2~4ms，ull 低延迟下视觉收益很小，关掉换帧时。
             if (!compatMode)
             {
-                av_opt_set(ctx->priv_data, "spatial-aq", "1", 0);
-                av_opt_set(ctx->priv_data, "aq-strength", m_IsWanRoute ? "5" : "8", 0);
+                av_opt_set(ctx->priv_data, "spatial-aq", "0", 0);
             }
             if (yuv444Used && name == "hevc_nvenc")
             {

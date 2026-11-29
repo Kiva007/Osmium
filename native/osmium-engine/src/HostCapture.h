@@ -100,6 +100,15 @@ namespace osmium
         uint64_t m_LastDxgiFrameOrGdiProbeMs = 0;
         uint32_t m_InitialHdrTimeouts = 0;
         uint32_t m_ConsecutiveDuplFailures = 0;
+        // [PATCH] 连续多少次 AcquireNextFrame 没等到新帧；用来把等待窗口自适应放大。
+        uint32_t m_TimeoutsSinceFrame = 0;
+        // [PATCH] 诊断计数：每 2 秒打一次，用来判断 duplication 到底是"没帧"还是"被判成没变化"。
+        uint32_t m_DiagCalls = 0;
+        uint32_t m_DiagTimeouts = 0;
+        uint32_t m_DiagPointerOnly = 0;
+        uint32_t m_DiagNewFrames = 0;
+        uint64_t m_DiagLastLogMs = 0;
+        int m_DiagLastWaitMs = 0;
         DXGI_FORMAT m_LastLoggedAcqFmt = DXGI_FORMAT_UNKNOWN;
 
         Microsoft::WRL::ComPtr<ID3D11Device> m_Device;
