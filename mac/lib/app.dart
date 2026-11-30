@@ -2,6 +2,7 @@ import 'package:flutter/material.dart' show Material, MaterialType, ThemeMode;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:macos_glass/macos_glass.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import 'core/models/osmium_settings.dart';
@@ -36,9 +37,21 @@ class OsmiumMacApp extends ConsumerWidget {
       ],
       // Material ancestor so the few material primitives (selection areas,
       // tooltips) render without a Scaffold.
-      builder: (context, child) => Material(
-        type: MaterialType.transparency,
-        child: child ?? const SizedBox.shrink(),
+      builder: (context, child) => GlassTheme(
+        data: switch (pref) {
+          ThemePreference.dark => GlassThemeData.dark(),
+          ThemePreference.light => GlassThemeData.light(),
+          ThemePreference.system =>
+            MediaQuery.platformBrightnessOf(context) == Brightness.dark
+                ? GlassThemeData.dark()
+                : GlassThemeData.light(),
+        },
+        child: Material(
+          type: MaterialType.transparency,
+          // Without this, Material applies the fallback light theme's text color.
+          textStyle: MacosTheme.of(context).typography.body,
+          child: child ?? const SizedBox.shrink(),
+        ),
       ),
       home: const MacShell(),
     );

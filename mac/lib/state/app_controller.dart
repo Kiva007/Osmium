@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,6 +13,8 @@ import '../services/account/account_service.dart';
 import '../services/engine/osmium_engine.dart';
 import '../services/engine/platform_bridge.dart';
 import '../services/network/wake_on_lan_service.dart';
+import '../services/session/host_account_actions.dart';
+import '../services/session/host_session_controller.dart';
 import '../services/signaling/signaling_client.dart';
 import '../services/storage/device_wallpaper_store.dart';
 import '../services/storage/secure_storage_service.dart';
@@ -57,7 +60,13 @@ class AppController extends ChangeNotifier {
     required this.accountService,
     required this.signaling,
     DeviceWallpaperStore? wallpaperStore,
-  }) : wallpaperStore = wallpaperStore ?? DeviceWallpaperStore(),
+    PlatformBridge? platformBridge,
+    OsmiumEngine? engine,
+    SecureStorageService? secureStorage,
+  }) : platformBridge = platformBridge ?? PlatformBridge(),
+       secureStorage = secureStorage ?? SecureStorageService(),
+       engine = engine ?? OsmiumEngine(),
+       wallpaperStore = wallpaperStore ?? DeviceWallpaperStore(),
        _account = accountService.session,
        // A saved sign-in shows device placeholders until the list arrives.
        _refreshingDevices = accountService.isLoggedIn;
@@ -66,13 +75,101 @@ class AppController extends ChangeNotifier {
   final AccountService accountService;
   final SignalingClient signaling;
   final DeviceWallpaperStore wallpaperStore;
+  final SecureStorageService secureStorage;
+  final PlatformBridge platformBridge;
+  final OsmiumEngine engine;
+  late final HostSessionController host = HostSessionController(
+    signaling,
+    engine,
+    platformBridge,
+    () => _settings,
+  );
+
+  late final _hostAccountActions = HostAccountActions(
+    signaling,
+    platformBridge,
+    host,
+    () => _settings,
+    () => isProfileComplete && isLoggedIn ? _account?.userId : null,
+    () => _identity.deviceId,
+  );
+  StreamSubscription<Map<String, dynamic>>? _hostCommands;
+
+  int _powerProfileRevision = 0;
+
+  Future<void> _publishAccountActions() async {
+    final revision = ++_powerProfileRevision;
+    if (!_settings.hostAllowRemotePower || !Platform.isMacOS) {
+      signaling.setHostAccountActions(
+        quickLaunch: _settings.hostAllowQuickLaunch,
+        remotePower: _settings.hostAllowRemotePower,
+      );
+      return;
+    }
+    Map<Object?, Object?>? addresses;
+    try {
+      final preferences = await Process.run('/usr/bin/pmset', [
+        '-g',
+        'live',
+      ]).timeout(const Duration(seconds: 2));
+      if (preferences.exitCode == 0 &&
+          WakeOnLanService.wakeForNetworkAccessEnabled(
+            preferences.stdout as String,
+          )) {
+        addresses = await platformBridge.ethernetWakeAddresses();
+      }
+    } on Exception {
+      // Keep restart and shutdown available if the wake profile cannot be read.
+    }
+    if (revision != _powerProfileRevision) return;
+    final macs = (addresses?['macs'] as List?)?.whereType<String>() ?? const [];
+    final broadcasts =
+        (addresses?['broadcasts'] as List?)?.whereType<String>() ?? const [];
+    signaling.setHostAccountActions(
+      quickLaunch: _settings.hostAllowQuickLaunch,
+      remotePower: _settings.hostAllowRemotePower,
+      wolMacs: macs
+          .where((mac) => WakeOnLanService.tryParseMacAddress(mac) != null)
+          .toSet()
+          .take(6)
+          .toList(),
+      wolBroadcasts: broadcasts
+          .where((address) {
+            final ip = InternetAddress.tryParse(address);
+            return ip != null && WakeOnLanService.isPrivateOrBroadcastIpv4(ip);
+          })
+          .toSet()
+          .take(8)
+          .toList(),
+    );
+  }
+
+  Future<void> _applyProxyPolicy() async {
+    final policy = signaling.proxy;
+    policy.bypass = _settings.bypassLocalProxy;
+    if (policy.bypass) return;
+    final origins = <Uri>{
+      Uri.parse(OsmiumConstants.defaultApiBaseUrl),
+      Uri.parse(OsmiumConstants.defaultSignalingUrl),
+    };
+    final proxies = <String, String>{};
+    for (final uri in origins) {
+      final secure = uri.scheme == 'https' || uri.scheme == 'wss';
+      final scheme = secure ? 'https' : 'http';
+      final port = uri.hasPort ? uri.port : (secure ? 443 : 80);
+      final key = '$scheme://${uri.host}:$port';
+      final proxy = await platformBridge.systemProxyForUrl('$key/');
+      if (proxy != null) proxies[key] = proxy;
+    }
+    policy.systemProxy = proxies;
+  }
 
   bool _initialized = false;
   bool get initialized => _initialized;
 
   DeviceIdentity _identity = const DeviceIdentity(
     deviceId: '000000000',
-    deviceName: 'Mac',
+    deviceName: '—',
   );
   DeviceIdentity get identity => _identity;
 
@@ -148,8 +245,16 @@ class AppController extends ChangeNotifier {
   Future<void> initialize() async {
     if (_initialized) return;
 
-    _identity = await settingsRepo.loadOrCreateIdentity();
+    final macName = (await platformBridge.getComputerName())?.trim();
+    _identity = await settingsRepo.loadOrCreateIdentity(
+      systemName: macName != null && macName.isNotEmpty
+          ? macName
+          : Platform.localHostname,
+    );
     _settings = await settingsRepo.loadSettings();
+    host.fixedAccessCode = await secureStorage.loadFixedAccessCode();
+    await _applyProxyPolicy();
+    accountService.useProxyPolicy(signaling.proxy);
     _history = await settingsRepo.loadHistory();
     _deviceWallpapers = Map.unmodifiable(await wallpaperStore.loadAll());
     _account = await accountService.initialize();
@@ -240,6 +345,10 @@ class AppController extends ChangeNotifier {
       notifyListeners();
     });
 
+    _hostCommands = signaling.hostCommandStream.listen(
+      _hostAccountActions.handle,
+    );
+    await _publishAccountActions();
     signaling.start(
       deviceId: _identity.deviceId,
       deviceName: _identity.deviceName,
@@ -347,6 +456,7 @@ class AppController extends ChangeNotifier {
     _appInForeground = true;
     if (!_initialized) return;
     signaling.ensureAlive(forceProbe: true);
+    unawaited(_publishAccountActions());
     if (!accountService.isLoggedIn) return;
     final sess = accountService.session;
     if (sess == null ||
@@ -565,9 +675,53 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> updateSettings(OsmiumSettings next) async {
+    if (_settings.enableEncryption != next.enableEncryption ||
+        _settings.hostAllowInputControl != next.hostAllowInputControl ||
+        _settings.hostCaptureAudio != next.hostCaptureAudio ||
+        _settings.hostCaptureCursor != next.hostCaptureCursor) {
+      host.disconnect();
+    }
+    final proxyChanged = _settings.bypassLocalProxy != next.bypassLocalProxy;
+    final accountActionsChanged =
+        _settings.hostAllowQuickLaunch != next.hostAllowQuickLaunch ||
+        _settings.hostAllowRemotePower != next.hostAllowRemotePower;
     _settings = next;
+    if (accountActionsChanged) unawaited(_publishAccountActions());
+    if (proxyChanged) await _applyProxyPolicy();
     notifyListeners();
     await settingsRepo.saveSettings(next);
+  }
+
+  String get fixedAccessCode => host.fixedAccessCode;
+
+  Future<void> setFixedAccessCode(String code) async {
+    final trimmed = code.trim();
+    if (trimmed == host.fixedAccessCode) return;
+    host.fixedAccessCode = trimmed;
+    if (trimmed.isEmpty && _settings.useFixedAccessCode) {
+      await updateSettings(_settings.copyWith(useFixedAccessCode: false));
+    } else {
+      notifyListeners();
+    }
+    await secureStorage.saveFixedAccessCode(trimmed);
+  }
+
+  /// Windows `IsSameAccountController` for the session this Mac is hosting.
+  bool isSameAccountController(IncomingConnectEvent request) {
+    final uid = _account?.userId ?? '';
+    return request.sameAccountVerified ||
+        (accountService.isLoggedIn &&
+            uid.isNotEmpty &&
+            (request.controllerUserId ?? '').toLowerCase() ==
+                uid.toLowerCase());
+  }
+
+  /// Blocks the account controlling this Mac and ends the session.
+  void blacklistHostController() {
+    final request = host.controllerRequest;
+    if (request == null || isSameAccountController(request)) return;
+    signaling.sendBlacklistUser(_identity.deviceId);
+    host.disconnect();
   }
 
   Future<void> renameSelf(String nextName) async {
@@ -1045,6 +1199,9 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _powerProfileRevision++;
+    _hostAccountActions.dispose();
+    _hostCommands?.cancel();
     _ltokenRefreshTimer?.cancel();
     _foregroundPresenceTimer?.cancel();
     _sigStateSub?.cancel();
@@ -1055,6 +1212,7 @@ class AppController extends ChangeNotifier {
     _sigDeviceIdSub?.cancel();
     _acctSub?.cancel();
     _serverUnreachableCtrl.close();
+    host.dispose();
     super.dispose();
   }
 }
@@ -1065,5 +1223,8 @@ final appControllerProvider = ChangeNotifierProvider<AppController>((ref) {
     accountService: ref.read(accountServiceProvider),
     signaling: ref.read(signalingClientProvider),
     wallpaperStore: ref.read(deviceWallpaperStoreProvider),
+    platformBridge: ref.read(platformBridgeProvider),
+    engine: ref.read(osmiumEngineProvider),
+    secureStorage: ref.read(secureStorageProvider),
   );
 });

@@ -15,6 +15,29 @@ Uint8List _transferStart(AuxTransferType type, int bytes, int chunks) =>
         .asUint8List();
 
 void main() {
+  test('a malformed file batch is canceled without a completion ACK', () async {
+    final sent = <Uint8List>[];
+    final channel = AuxTransferChannel(
+      sendRaw: (packet) {
+        sent.add(packet);
+        return true;
+      },
+    );
+    addTearDown(channel.dispose);
+    channel.sendFeatureConfig(sharedClipboard: false, fileTransfer: true);
+    channel.handleIncomingPacket(
+      _transferStart(AuxTransferType.fileBatch, 4, 1),
+    );
+    final chunk = ByteData(17)
+      ..setUint8(0, 12)
+      ..setUint32(1, 2, Endian.little)
+      ..setUint32(9, 0x2144df1c, Endian.little); // CRC32 of four zero bytes.
+    channel.handleIncomingPacket(chunk.buffer.asUint8List());
+    await Future<void>.delayed(Duration.zero);
+    expect(sent.map((packet) => packet.first), [1, 11, 14]);
+    expect(sent.last[5], 4);
+  });
+
   test('Aux receiver honors file preference and transfer dimensions', () {
     final sent = <Uint8List>[];
     final channel = AuxTransferChannel(

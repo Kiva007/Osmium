@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,7 +12,10 @@ import '../theme/osmium_mac_theme.dart';
 import '../widgets/osmium_card.dart';
 import '../widgets/osmium_dialogs.dart';
 import '../widgets/osmium_page.dart';
+import 'device_hero.dart';
 
+/// Mirrors the Windows PeerDevicePage: header, active-session banner,
+/// wallpaper hero with action dock, and the OS / IP / last-active strip.
 class PeerDevicePage extends ConsumerWidget {
   const PeerDevicePage({super.key, required this.deviceId});
 
@@ -27,12 +28,13 @@ class PeerDevicePage extends ConsumerWidget {
     String action,
     String label,
   ) async {
-    if (!await showOsmiumConfirm(
-      context,
-      title: '$label「${device.displayName}」？',
-      confirmLabel: label,
-      destructive: action != 'wake',
-    )) {
+    if (action != 'wake' &&
+        !await showOsmiumConfirm(
+          context,
+          title: '$label「${device.displayName}」？',
+          confirmLabel: label,
+          destructive: true,
+        )) {
       return;
     }
     final res = await app.executeRemotePowerAction(device, action);
@@ -53,8 +55,16 @@ class PeerDevicePage extends ConsumerWidget {
         ],
       );
     }
-    final wallpaper = app.wallpaperPathFor(deviceId);
-    final canConnect = d.isOnline && d.allowRemote;
+    final hostStreaming = app.host.streaming;
+    final canConnect = !hostStreaming && d.isOnline && d.allowRemote;
+    final controlled = d.isBeingControlled;
+    final uid = app.account?.userId ?? '';
+    final selfController =
+        uid.isNotEmpty &&
+        (d.controllerUserId ?? '').toLowerCase() == uid.toLowerCase();
+    final supportsPower = d.isComputerDevice && d.allowRemotePower;
+    final canPower = !hostStreaming && app.isLoggedIn;
+
     void connect(bool viewOnly) => ShellScope.of(context).openSession(
       SessionConnectRequest(
         targetDeviceId: deviceId,
@@ -63,166 +73,252 @@ class PeerDevicePage extends ConsumerWidget {
         viewOnly: viewOnly,
       ),
     );
+    Future<void> disconnect() async {
+      app.forceDisconnectDevice(deviceId);
+      await app.refreshAccountDevices();
+    }
+
+    Future<void> blacklist() async {
+      if (selfController) return;
+      app.signaling.sendBlacklistUser(deviceId);
+      await app.refreshAccountDevices();
+    }
+
+    Future<void> rename() async {
+      final name = await showOsmiumTextInput(
+        context,
+        title: '重命名设备',
+        initial: d.displayName,
+        maxLength: 32,
+      );
+      if (name == null || name.isEmpty) return;
+      final ok = await app.renameRemoteDevice(deviceId, name);
+      if (!ok && context.mounted) OsmiumToast.show(context, '重命名失败');
+    }
+
+    void copyId() => Clipboard.setData(
+      ClipboardData(text: DeviceIdentity.formatDeviceId(deviceId)),
+    );
+
+    String? title;
+    if (controlled) {
+      String pick(List<String?> names, String fallback) => names
+          .map((n) => n?.trim() ?? '')
+          .firstWhere((n) => n.isNotEmpty, orElse: () => fallback);
+      final controllerId = d.controllerDeviceId ?? '';
+      final who = selfController
+          ? pick([
+              app.findAccountDevice(controllerId)?.displayName,
+              d.controllerDeviceName,
+            ], DeviceIdentity.formatDeviceId(controllerId))
+          : pick([d.controllerUserName, d.controllerDeviceName], '远控用户');
+      final whom = selfController
+          ? d.displayName
+          : pick([d.hostDisplayName], d.displayName);
+      title = '$who正在远控$whom';
+    }
+
     return OsmiumPage(
-      title: d.displayName,
+      title: '设备',
+      spacing: 18,
       children: [
-        Row(
-          children: [
-            StatusPill(
-              label: d.isBeingControlled
-                  ? '远控中'
-                  : d.isOnline
-                  ? '在线'
-                  : '离线',
-              color: d.isBeingControlled
-                  ? OsmiumMacTheme.warning
-                  : d.isOnline
-                  ? OsmiumMacTheme.success
-                  : OsmiumMacTheme.secondaryText(context),
+        DeviceHeader(
+          name: d.displayName,
+          subtitle: DeviceIdentity.formatDeviceId(deviceId),
+          online: d.isOnline,
+          controlled: controlled,
+          menu: [
+            MacosPulldownMenuItem(
+              title: const Text('远程控制'),
+              enabled: canConnect,
+              onTap: () => connect(false),
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                DeviceIdentity.formatDeviceId(deviceId),
-                style: const TextStyle(fontFeatures: OsmiumMacTheme.tabular),
-              ),
+            MacosPulldownMenuItem(
+              title: const Text('仅观看'),
+              enabled: canConnect,
+              onTap: () => connect(true),
             ),
-            MacosPulldownButton(
-              icon: CupertinoIcons.ellipsis,
-              items: [
-                MacosPulldownMenuItem(
-                  title: const Text('复制设备码'),
-                  onTap: () => Clipboard.setData(ClipboardData(text: deviceId)),
-                ),
-                MacosPulldownMenuItem(
-                  title: const Text('重命名'),
-                  onTap: () async {
-                    final name = await showOsmiumTextInput(
-                      context,
-                      title: '重命名设备',
-                      initial: d.displayName,
-                      maxLength: 32,
-                    );
-                    if (name != null && name.isNotEmpty) {
-                      final ok = await app.renameRemoteDevice(deviceId, name);
-                      if (!ok && context.mounted) {
-                        OsmiumToast.show(context, '重命名失败');
-                      }
-                    }
-                  },
-                ),
-                MacosPulldownMenuItem(
-                  title: const Text('刷新'),
-                  onTap: () => app.refreshAccountDevices(),
-                ),
-              ],
+            const MacosPulldownMenuDivider(),
+            MacosPulldownMenuItem(
+              title: const Text('重命名设备'),
+              enabled: !hostStreaming,
+              onTap: rename,
+            ),
+            MacosPulldownMenuItem(title: const Text('复制识别码'), onTap: copyId),
+            MacosPulldownMenuItem(
+              title: const Text('刷新'),
+              onTap: app.refreshAccountDevices,
             ),
           ],
         ),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(10),
-          child: AspectRatio(
-            aspectRatio: 2.25,
-            child: Stack(
-              fit: StackFit.expand,
+        if (title != null)
+          OsmiumCard(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(
+              spacing: 8,
               children: [
-                ColoredBox(
-                  color: OsmiumMacTheme.cardFill(context),
-                  child: const Center(
-                    child: MacosIcon(CupertinoIcons.desktopcomputer, size: 64),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 2,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      if (d.controllerDeviceId?.isNotEmpty == true)
+                        Text(
+                          DeviceIdentity.formatDeviceId(d.controllerDeviceId!),
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: OsmiumMacTheme.secondaryText(context),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                if (wallpaper != null)
-                  Image.file(
-                    File(wallpaper),
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                  ),
-                if (d.isBeingControlled)
-                  const ColoredBox(
-                    color: Color(0x55000000),
-                    child: Center(
-                      child: Text(
-                        '正在被远程控制',
-                        style: TextStyle(
-                          color: Color(0xFFFFFFFF),
-                          fontSize: 21,
-                        ),
-                      ),
-                    ),
+                OsmiumButton(
+                  secondary: true,
+                  onPressed: disconnect,
+                  child: const Text('立即断开'),
+                ),
+                if (!selfController)
+                  OsmiumButton(
+                    secondary: true,
+                    onPressed: blacklist,
+                    child: const Text('拉黑控制方'),
                   ),
               ],
             ),
           ),
+        DeviceHero(
+          wallpaper: app.wallpaperPathFor(deviceId),
+          overlayTitle: title,
+          overlaySince: d.sessionStartedAt > 0
+              ? DateTime.fromMillisecondsSinceEpoch(d.sessionStartedAt)
+              : null,
+          actions: [
+            DockAction(
+              CupertinoIcons.desktopcomputer,
+              '远程控制',
+              canConnect ? () => connect(false) : null,
+            ),
+            DockAction(
+              CupertinoIcons.eye,
+              '仅观看',
+              canConnect ? () => connect(true) : null,
+            ),
+            if (supportsPower && !d.isOnline)
+              DockAction(
+                CupertinoIcons.power,
+                '远程开机',
+                canPower && d.wolMacs.isNotEmpty
+                    ? () => _power(context, app, d, 'wake', '远程开机')
+                    : null,
+              ),
+            if (supportsPower && d.isOnline) ...[
+              DockAction(
+                CupertinoIcons.arrow_clockwise,
+                '远程重启',
+                canPower
+                    ? () => _power(context, app, d, 'restart', '远程重启')
+                    : null,
+              ),
+              DockAction(
+                CupertinoIcons.power,
+                '远程关机',
+                canPower
+                    ? () => _power(context, app, d, 'shutdown', '远程关机')
+                    : null,
+                danger: true,
+              ),
+            ],
+            DockAction(
+              CupertinoIcons.xmark_circle,
+              '立即断开',
+              controlled ? disconnect : null,
+            ),
+            if (!(controlled && selfController))
+              DockAction(
+                CupertinoIcons.nosign,
+                '拉黑控制方',
+                controlled ? blacklist : null,
+              ),
+          ],
+          more: [
+            MacosPulldownMenuItem(
+              title: const Text('重命名设备'),
+              enabled: !hostStreaming,
+              onTap: rename,
+            ),
+            MacosPulldownMenuItem(title: const Text('复制识别码'), onTap: copyId),
+            MacosPulldownMenuItem(
+              title: const Text('刷新'),
+              onTap: app.refreshAccountDevices,
+            ),
+            const MacosPulldownMenuDivider(),
+            MacosPulldownMenuItem(
+              title: const Text('已登录设备'),
+              onTap: () =>
+                  ShellScope.of(context).navigate(ShellDestination.account),
+            ),
+          ],
         ),
         OsmiumCard(
-          child: Wrap(
-            spacing: 10,
-            runSpacing: 8,
+          child: Row(
             children: [
-              PushButton(
-                controlSize: ControlSize.large,
-                onPressed: canConnect ? () => connect(false) : null,
-                child: const Text('连接'),
-              ),
-              PushButton(
-                controlSize: ControlSize.large,
-                secondary: true,
-                onPressed: canConnect ? () => connect(true) : null,
-                child: const Text('仅查看'),
-              ),
-              if (!d.isOnline && d.wolReady)
-                PushButton(
-                  controlSize: ControlSize.large,
-                  secondary: true,
-                  onPressed: () => _power(context, app, d, 'wake', '唤醒'),
-                  child: const Text('唤醒'),
-                ),
-              if (d.isOnline && d.allowRemotePower) ...[
-                PushButton(
-                  controlSize: ControlSize.large,
-                  secondary: true,
-                  onPressed: () => _power(context, app, d, 'restart', '重启'),
-                  child: const Text('重启'),
-                ),
-                PushButton(
-                  controlSize: ControlSize.large,
-                  secondary: true,
-                  onPressed: () => _power(context, app, d, 'shutdown', '关机'),
-                  child: const Text('关机'),
-                ),
-              ],
-              if (d.isBeingControlled)
-                PushButton(
-                  controlSize: ControlSize.large,
-                  secondary: true,
-                  onPressed: () async {
-                    if (await showOsmiumConfirm(
-                      context,
-                      title: '断开当前远程会话？',
-                      confirmLabel: '断开',
-                    )) {
-                      app.forceDisconnectDevice(deviceId);
-                    }
-                  },
-                  child: const Text('断开远控'),
-                ),
+              _Meta('操作系统', d.osVersion.isEmpty ? '-' : d.osVersion),
+              _Meta('最近登录IP', d.lastIp.isEmpty ? '-' : d.lastIp),
+              _Meta('最近活跃时间', _formatTime(d.lastActiveAt)),
             ],
           ),
         ),
-        SettingsGroup(
-          children: [
-            SettingsRow(
-              title: '系统',
-              trailing: Text(d.osVersion.isEmpty ? '—' : d.osVersion),
-            ),
-            SettingsRow(
-              title: 'IP',
-              trailing: Text(d.lastIp.isEmpty ? '—' : d.lastIp),
-            ),
-          ],
-        ),
       ],
+    );
+  }
+}
+
+String _formatTime(int raw) {
+  if (raw <= 0) return '-';
+  // The server sends milliseconds; ISO strings are parsed to seconds.
+  final t = DateTime.fromMillisecondsSinceEpoch(
+    raw < 100000000000 ? raw * 1000 : raw,
+  );
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${t.year}-${two(t.month)}-${two(t.day)} '
+      '${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+}
+
+class _Meta extends StatelessWidget {
+  const _Meta(this.label, this.value);
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 4,
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              color: OsmiumMacTheme.secondaryText(context),
+            ),
+          ),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+          ),
+        ],
+      ),
     );
   }
 }

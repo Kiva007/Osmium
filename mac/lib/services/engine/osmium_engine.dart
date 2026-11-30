@@ -100,6 +100,7 @@ class OsmiumEngine {
     required Uint8List sessionToken16,
     required Uint8List challengeNonce,
     required String accessCode,
+    bool localIsHost = false,
   }) {
     final b = _bindings;
     if (b == null || keyHandle == nullptr) return null;
@@ -107,7 +108,10 @@ class OsmiumEngine {
     final peerPtr = calloc<Uint8>(peerPubSpkiDer.length);
     final tokenPtr = calloc<Uint8>(16);
     final noncePtr = calloc<Uint8>(challengeNonce.length);
-    final codePtr = accessCode.toNativeUtf8();
+    final code = utf8.encode(accessCode);
+    final codePtr = calloc<Uint8>(code.length + 1);
+    codePtr.asTypedList(code.length).setAll(0, code);
+    code.fillRange(0, code.length, 0);
     final aesOut = calloc<Uint8>(32);
     final tagOut = calloc<Uint8>(32);
 
@@ -116,14 +120,17 @@ class OsmiumEngine {
       tokenPtr.asTypedList(16).setAll(0, sessionToken16.take(16));
       noncePtr.asTypedList(challengeNonce.length).setAll(0, challengeNonce);
 
-      final ok = b.deriveSessionMaterial(
+      final derive = localIsHost
+          ? b.deriveHostMaterial
+          : b.deriveSessionMaterial;
+      final ok = derive(
         keyHandle,
         peerPtr,
         peerPubSpkiDer.length,
         tokenPtr,
         noncePtr,
         challengeNonce.length,
-        codePtr,
+        codePtr.cast<Utf8>(),
         aesOut,
         tagOut,
       );
@@ -136,6 +143,9 @@ class OsmiumEngine {
       calloc.free(peerPtr);
       calloc.free(tokenPtr);
       calloc.free(noncePtr);
+      codePtr.asTypedList(code.length).fillRange(0, code.length, 0);
+      aesOut.asTypedList(32).fillRange(0, 32, 0);
+      tagOut.asTypedList(32).fillRange(0, 32, 0);
       calloc.free(codePtr);
       calloc.free(aesOut);
       calloc.free(tagOut);
@@ -302,6 +312,7 @@ class OsmiumEngine {
       b.setTransportKey(transport, keyPtr);
       b.setTransportEncryption(transport, enabled ? 1 : 0);
     } finally {
+      keyPtr.asTypedList(32).fillRange(0, 32, 0);
       calloc.free(keyPtr);
     }
   }
@@ -345,6 +356,91 @@ class OsmiumEngine {
       calloc.free(tagPtr);
       calloc.free(cfgPtr);
       calloc.free(errBuf);
+    }
+  }
+
+  void setHostRole(Pointer<Void> transport) =>
+      _bindings?.setHostRole(transport);
+
+  (int, int) startHost(
+    Pointer<Void> transport,
+    Uint8List tag,
+    bool viewOnly,
+    int timeoutMs, {
+    bool showCursor = true,
+    bool captureAudio = true,
+  }) {
+    final b = _bindings;
+    if (b == null || tag.length != 32) return (0, 0);
+    final expected = calloc<Uint8>(32);
+    final handle = calloc<Pointer<Void>>();
+    try {
+      expected.asTypedList(32).setAll(0, tag);
+      final result = b.startHost(
+        transport,
+        expected,
+        (viewOnly ? 1 : 0) | (showCursor ? 0 : 2) | (captureAudio ? 0 : 4),
+        timeoutMs,
+        handle,
+      );
+      return (result, handle.value.address);
+    } finally {
+      expected.asTypedList(32).fillRange(0, 32, 0);
+      calloc.free(expected);
+      calloc.free(handle);
+    }
+  }
+
+  int hostStatus(Pointer<Void> host) => _bindings?.hostStatus(host) ?? -1;
+  void cancelHostTransport(Pointer<Void> transport) =>
+      _bindings?.cancelHostTransport(transport);
+  void stopHost(Pointer<Void> host) => _bindings?.stopHost(host);
+  void attachHostAudio(Pointer<Void> host, Pointer<Void> transport) =>
+      _bindings?.attachHostAudio(host, transport);
+
+  bool sendHostAux(Pointer<Void> host, Uint8List data) {
+    final bindings = _bindings;
+    if (bindings == null || data.isEmpty || data.length > 2048) return false;
+    final buffer = calloc<Uint8>(data.length);
+    try {
+      buffer.asTypedList(data.length).setAll(0, data);
+      return bindings.sendHostAux(host, buffer, data.length) != 0;
+    } finally {
+      calloc.free(buffer);
+    }
+  }
+
+  void pollHostAux(Pointer<Void> host, void Function(Uint8List) onPacket) {
+    final bindings = _bindings;
+    if (bindings == null) return;
+    const capacity = 2048;
+    final buffer = calloc<Uint8>(capacity);
+    try {
+      for (var i = 0; i < 64; i++) {
+        final size = bindings.pollHostAux(host, buffer, capacity);
+        if (size <= 0 || size > capacity) break;
+        onPacket(buffer.asTypedList(size));
+      }
+    } finally {
+      calloc.free(buffer);
+    }
+  }
+
+  List<Uint8List> pollHostGamepads(Pointer<Void> host) {
+    final bindings = _bindings;
+    if (bindings == null) return const [];
+    const capacity = 14;
+    final buffer = calloc<Uint8>(capacity);
+    try {
+      final reports = <Uint8List>[];
+      for (var i = 0; i < 4; i++) {
+        final size = bindings.pollHostGamepad(host, buffer, capacity);
+        if (size != 1 && size != capacity) break;
+        reports.add(Uint8List.fromList(buffer.asTypedList(size)));
+      }
+      return reports;
+    } finally {
+      calloc.free(buffer);
     }
   }
 

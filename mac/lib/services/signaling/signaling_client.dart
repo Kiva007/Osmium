@@ -2,9 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show listEquals;
+
 import '../../core/constants/osmium_constants.dart';
 import '../../core/models/account_models.dart';
 import '../../core/models/device_identity.dart';
+import 'local_proxy_policy.dart';
 
 enum SignalingConnectionState { disconnected, connecting, connected }
 
@@ -132,6 +135,35 @@ class QuickLaunchStartResponseEvent {
   final int pid;
 }
 
+class IncomingConnectEvent {
+  IncomingConnectEvent(Map<String, dynamic> json)
+    : sessionId = (json['sessionId'] as String? ?? '').toUpperCase(),
+      clientId = DeviceIdentity.normalizeDeviceId(
+        json['clientDeviceId'] as String? ?? '',
+      ),
+      clientName = json['clientName'] as String? ?? '远程设备',
+      controllerUserId = json['controllerUserId'] as String?,
+      controllerUserName = json['controllerUserName'] as String?,
+      controllerDeviceName = json['controllerDeviceName'] as String?,
+      hostDisplayName = json['hostDisplayName'] as String?,
+      observedClientIp = json['observedClientIp'] as String? ?? '',
+      sameAccountVerified = json['sameAccountVerified'] == true,
+      clientPublicKey = json['clientPublicKey'] as String? ?? '',
+      encrypted = json['enableEncryption'] != false,
+      sameAccountSecret = json['sameAccountVerified'] == true
+          ? json['sameAccountAuthSecret'] as String?
+          : null,
+      viewOnly = json['viewOnlyRequested'] == true,
+      webRtc = json['webrtcRequested'] == true;
+
+  final String sessionId, clientId, clientName, clientPublicKey;
+  final String? controllerUserId, controllerUserName, controllerDeviceName;
+  final String? hostDisplayName;
+  final String observedClientIp;
+  final bool encrypted, viewOnly, webRtc, sameAccountVerified;
+  final String? sameAccountSecret;
+}
+
 class SignalingClient {
   /// session_end reason when the server tore the session down only because the
   /// peer's signaling socket dropped; a direct media path may still be alive.
@@ -140,6 +172,11 @@ class SignalingClient {
   /// Consecutive failures before the server counts as unreachable; Windows
   /// `SignalingClient.OfflineFailureThreshold`.
   static const int offlineFailureThreshold = 3;
+
+  final proxy = LocalProxyPolicy();
+  late final HttpClient _webSocketClient = proxy.createClient();
+  Future<WebSocket> connectSocket(Uri uri) =>
+      WebSocket.connect(uri.toString(), customClient: _webSocketClient);
 
   WebSocket? _ws;
   Timer? _heartbeatTimer;
@@ -166,6 +203,7 @@ class SignalingClient {
     24,
   );
   String _deviceName = 'Mac';
+  bool _allowRemote = false;
   String _ltoken = '';
   String _registeredLtoken = '';
 
@@ -178,6 +216,11 @@ class SignalingClient {
 
   final _stateCtrl = StreamController<SignalingConnectionState>.broadcast();
   final _devicesCtrl = StreamController<List<AccountDeviceDto>>.broadcast();
+  final _incomingCtrl = StreamController<IncomingConnectEvent>.broadcast();
+  final _hostAuthCtrl = StreamController<(String, String, String)>.broadcast();
+  Stream<IncomingConnectEvent> get incomingConnectStream =>
+      _incomingCtrl.stream;
+  Stream<(String, String, String)> get hostAuthStream => _hostAuthCtrl.stream;
   final _challengeCtrl = StreamController<ConnectChallengeEvent>.broadcast();
   final _authVerifiedCtrl = StreamController<String>.broadcast();
   final _versionResultCtrl =
@@ -196,6 +239,19 @@ class SignalingClient {
       StreamController<(String, String?)>.broadcast();
   final _accountAuthCtrl = StreamController<bool>.broadcast();
   final _activityCtrl = StreamController<DateTime>.broadcast();
+  final _hostCommandCtrl = StreamController<Map<String, dynamic>>.broadcast();
+  Stream<Map<String, dynamic>> get hostCommandStream => _hostCommandCtrl.stream;
+  bool _allowQuickLaunch = false;
+  bool _allowRemotePower = false;
+  List<String> _wolMacs = const [];
+  List<String> _wolBroadcasts = const [];
+
+  Map<String, Object> get _powerProfile => {
+    'allowRemotePower': _allowRemotePower,
+    'wolReady': _allowRemotePower && _wolMacs.isNotEmpty,
+    'wolMacs': _allowRemotePower ? _wolMacs : const <String>[],
+    'wolBroadcasts': _allowRemotePower ? _wolBroadcasts : const <String>[],
+  };
 
   Stream<SignalingConnectionState> get stateStream => _stateCtrl.stream;
   Stream<List<AccountDeviceDto>> get accountDevicesStream =>
@@ -282,7 +338,9 @@ class SignalingClient {
         'instanceId': _instanceId,
         'supportsDeviceIdReassign': true,
         'deviceName': _deviceName,
-        'allowRemote': false,
+        'allowRemote': _allowRemote,
+        'allowQuickLaunch': _allowQuickLaunch,
+        'powerProfile': _powerProfile,
         'clientVersion': OsmiumConstants.protocolVersion,
         'osVersion': OsmiumConstants.osVersion,
         'ltoken': _ltoken,
@@ -445,10 +503,40 @@ class SignalingClient {
 
   void updateDeviceName(String deviceName) {
     _deviceName = deviceName;
+    _publishHostStatus();
+  }
+
+  void setAllowRemote(bool enabled) {
+    _allowRemote = enabled;
+    _publishHostStatus();
+  }
+
+  void setHostAccountActions({
+    required bool quickLaunch,
+    required bool remotePower,
+    List<String> wolMacs = const [],
+    List<String> wolBroadcasts = const [],
+  }) {
+    if (_allowQuickLaunch == quickLaunch &&
+        _allowRemotePower == remotePower &&
+        listEquals(_wolMacs, wolMacs) &&
+        listEquals(_wolBroadcasts, wolBroadcasts)) {
+      return;
+    }
+    _allowQuickLaunch = quickLaunch;
+    _allowRemotePower = remotePower;
+    _wolMacs = wolMacs;
+    _wolBroadcasts = wolBroadcasts;
+    _publishHostStatus();
+  }
+
+  void _publishHostStatus() {
     if (_registered) {
       sendJson({
         'type': 'update_status',
-        'allowRemote': false,
+        'allowRemote': _allowRemote,
+        'allowQuickLaunch': _allowQuickLaunch,
+        'powerProfile': _powerProfile,
         'deviceName': _deviceName,
       });
     }
@@ -476,7 +564,7 @@ class SignalingClient {
     _setState(SignalingConnectionState.connecting);
 
     try {
-      final ws = await WebSocket.connect(_serverUrl)
+      final ws = await connectSocket(Uri.parse(_serverUrl))
           .timeout(const Duration(seconds: 5));
       if (!_running || epoch != _socketEpoch) {
         try {
@@ -500,7 +588,9 @@ class SignalingClient {
         'instanceId': _instanceId,
         'supportsDeviceIdReassign': true,
         'deviceName': _deviceName,
-        'allowRemote': false,
+        'allowRemote': _allowRemote,
+        'allowQuickLaunch': _allowQuickLaunch,
+        'powerProfile': _powerProfile,
         'clientVersion': OsmiumConstants.protocolVersion,
         'osVersion': OsmiumConstants.osVersion,
         'ltoken': _ltoken,
@@ -652,6 +742,7 @@ class SignalingClient {
           _registeredLtoken = _ltoken;
           sendJson({'type': 'auth_update', 'ltoken': _ltoken});
         }
+        _publishHostStatus();
         _setState(SignalingConnectionState.connected);
         _accountAuthCtrl.add(_accountAuthenticated);
         break;
@@ -672,6 +763,26 @@ class SignalingClient {
               .map(AccountDeviceDto.fromJson)
               .toList();
           _devicesCtrl.add(list);
+        }
+        break;
+
+      case 'incoming_connect':
+        try {
+          _incomingCtrl.add(IncomingConnectEvent(root));
+        } on TypeError {
+          // Ignore malformed messages.
+        }
+        break;
+
+      case 'connect_auth':
+        if (root['sessionId'] is String &&
+            root['clientDeviceId'] is String &&
+            root['authTag'] is String) {
+          _hostAuthCtrl.add((
+            (root['sessionId'] as String).toUpperCase(),
+            DeviceIdentity.normalizeDeviceId(root['clientDeviceId'] as String),
+            root['authTag'] as String,
+          ));
         }
         break;
 
@@ -817,6 +928,15 @@ class SignalingClient {
         _sessionEstablishedCtrl.add((root['sessionId'] ?? '').toString());
         break;
 
+      case 'power_command':
+      case 'power_wol_relay':
+      case 'quick_launch_browse_req':
+      case 'quick_launch_validate_req':
+      case 'quick_launch_start_req':
+      case 'quick_launch_cancel':
+        if (isAccountAuthenticated) _hostCommandCtrl.add(root);
+        break;
+
       case 'quick_launch_apps_sync':
         _quickLaunchSyncCtrl.add(null);
         break;
@@ -895,6 +1015,7 @@ class SignalingClient {
     required String sessionId,
     required String candidatesJson,
     String audioCandidatesJson = '[]',
+    bool independentAudio = true,
   }) {
     dynamic parsed = const <dynamic>[];
     try {
@@ -909,7 +1030,7 @@ class SignalingClient {
       'sessionId': sessionId,
       'candidates': parsed,
       'audioCandidates': parsedAudio,
-      'transportCaps': const ['kcp-v1', 'audio-sep-v2'],
+      'transportCaps': ['kcp-v1', if (independentAudio) 'audio-sep-v2'],
     });
   }
 
@@ -934,13 +1055,14 @@ class SignalingClient {
     required String targetDeviceId,
     required String reason,
     bool failed = false,
+    String role = 'client',
   }) {
     sendJson({
       'type': 'session_end',
       'sessionId': sessionId,
       'targetDeviceId': DeviceIdentity.normalizeDeviceId(targetDeviceId),
       'reason': reason,
-      'role': 'client',
+      'role': role,
       'failed': failed,
     });
   }
@@ -1031,8 +1153,11 @@ class SignalingClient {
 
   void dispose() {
     stop();
+    _webSocketClient.close(force: true);
     _stateCtrl.close();
     _devicesCtrl.close();
+    _incomingCtrl.close();
+    _hostAuthCtrl.close();
     _challengeCtrl.close();
     _authVerifiedCtrl.close();
     _versionResultCtrl.close();
@@ -1050,5 +1175,6 @@ class SignalingClient {
     _deviceIdReassignedCtrl.close();
     _accountAuthCtrl.close();
     _activityCtrl.close();
+    _hostCommandCtrl.close();
   }
 }

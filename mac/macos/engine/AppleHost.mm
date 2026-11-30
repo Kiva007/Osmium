@@ -1,0 +1,968 @@
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <ApplicationServices/ApplicationServices.h>
+#include <AudioToolbox/AudioToolbox.h>
+#include <Carbon/Carbon.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <VideoToolbox/VideoToolbox.h>
+#include <mbedtls/platform_util.h>
+#include "AndroidAudioEngine.h"
+#include "MobileTransport.h"
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+
+using namespace osmium::mobile;
+namespace proto = osmium::proto;
+namespace {
+using Type = proto::AppPacketType;
+
+bool SameTag(const uint8_t* a, const uint8_t* b) {
+    unsigned diff = 0;
+    for (size_t i = 0; i < 32; ++i) diff |= a[i] ^ b[i];
+    return diff == 0;
+}
+
+void ReplyAuth(MobileTransport& t, bool accept) {
+    proto::AuthResponsePayload response{};
+    response.hdr.flags = accept ? proto::kPeerCapInputStateSync : 0;
+    response.accepted = accept;
+    response.errorCode = accept ? 0 : 403;
+    std::strcpy(response.message, accept ? "Authenticated" : "Invalid remote access code");
+    t.SendEncrypted(Type::AuthResponse, &response, sizeof(response));
+    if (accept && t.GetRoute() != static_cast<int>(TransportRoute::CloudRelay))
+        t.SendEncrypted(Type::AuthResponse, &response, sizeof(response));
+}
+
+// Translate Windows virtual keys on the shared wire protocol to Mac hardware codes.
+int MacKey(uint16_t vk, bool extended) {
+    constexpr int letters[] = {0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6};
+    constexpr int digits[] = {29, 18, 19, 20, 21, 23, 22, 26, 28, 25};
+    constexpr int keypad[] = {82, 83, 84, 85, 86, 87, 88, 89, 91, 92};
+    constexpr int functions[] = {122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111};
+    if (vk >= 'A' && vk <= 'Z') return letters[vk - 'A'];
+    if (vk >= '0' && vk <= '9') return digits[vk - '0'];
+    if (vk >= 0x60 && vk <= 0x69) return keypad[vk - 0x60];
+    if (vk >= 0x70 && vk <= 0x7b) return functions[vk - 0x70];
+    switch (vk) {
+    case 0x08: return kVK_Delete;
+    case 0x09: return kVK_Tab;
+    case 0x0d: return extended ? kVK_ANSI_KeypadEnter : kVK_Return;
+    case 0x10: case 0xa0: return kVK_Shift;
+    case 0xa1: return kVK_RightShift;
+    case 0x11: return extended ? kVK_RightControl : kVK_Control;
+    case 0xa2: return kVK_Control;
+    case 0xa3: return kVK_RightControl;
+    case 0x12: return extended ? kVK_RightOption : kVK_Option;
+    case 0xa4: return kVK_Option;
+    case 0xa5: return kVK_RightOption;
+    case 0x14: return kVK_CapsLock;
+    case 0x1b: return kVK_Escape;
+    case 0x20: return kVK_Space;
+    case 0x21: return kVK_PageUp;
+    case 0x22: return kVK_PageDown;
+    case 0x23: return kVK_End;
+    case 0x24: return kVK_Home;
+    case 0x25: return kVK_LeftArrow;
+    case 0x26: return kVK_UpArrow;
+    case 0x27: return kVK_RightArrow;
+    case 0x28: return kVK_DownArrow;
+    case 0x2e: return kVK_ForwardDelete;
+    case 0x5b: return kVK_Command;
+    case 0x5c: return kVK_RightCommand;
+    case 0x6a: return kVK_ANSI_KeypadMultiply;
+    case 0x6b: return kVK_ANSI_KeypadPlus;
+    case 0x6d: return kVK_ANSI_KeypadMinus;
+    case 0x6e: return kVK_ANSI_KeypadDecimal;
+    case 0x6f: return kVK_ANSI_KeypadDivide;
+    case 0xba: return kVK_ANSI_Semicolon;
+    case 0xbb: return kVK_ANSI_Equal;
+    case 0xbc: return kVK_ANSI_Comma;
+    case 0xbd: return kVK_ANSI_Minus;
+    case 0xbe: return kVK_ANSI_Period;
+    case 0xbf: return kVK_ANSI_Slash;
+    case 0xc0: return kVK_ANSI_Grave;
+    case 0xdb: return kVK_ANSI_LeftBracket;
+    case 0xdc: return kVK_ANSI_Backslash;
+    case 0xdd: return kVK_ANSI_RightBracket;
+    case 0xde: return kVK_ANSI_Quote;
+    default: return -1;
+    }
+}
+
+struct MouseTypes { CGEventType down, up, drag; CGMouseButton button; };
+constexpr MouseTypes mouse[] = {
+    {kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventLeftMouseDragged, kCGMouseButtonLeft},
+    {kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGEventOtherMouseDragged, kCGMouseButtonCenter},
+    {kCGEventRightMouseDown, kCGEventRightMouseUp, kCGEventRightMouseDragged, kCGMouseButtonRight},
+    {kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGEventOtherMouseDragged, static_cast<CGMouseButton>(3)},
+    {kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGEventOtherMouseDragged, static_cast<CGMouseButton>(4)},
+};
+
+struct Host {
+    MobileTransport& transport;
+    const bool viewOnly;
+    const bool relay;
+    std::vector<CGDirectDisplayID> displays;
+    int activeDisplay = 0;
+    CGDirectDisplayID display = CGMainDisplayID();
+    CGRect bounds = CGDisplayBounds(display);
+    bool reconfigure = false;
+    bool trackTextFocus = false;
+    uint64_t lastFocusCheck = 0;
+    uint16_t focusSerial = 0;
+    AXUIElementRef focusedText = nullptr;
+    const bool allowCursor;
+    const bool captureAudio;
+    bool showCursor;
+    proto::AuthRequestPayload profile;
+    std::array<int, 256> keys;
+    std::mutex gamepadMutex;
+    std::array<std::vector<uint8_t>, 4> gamepadReports;
+    std::array<bool, std::size(mouse)> buttons{};
+    std::array<int, std::size(mouse)> clickCount{};
+    std::array<uint64_t, std::size(mouse)> lastClick{};
+    std::array<CGPoint, std::size(mouse)> clickAt{};
+    uint16_t lastAction = 0;
+    uint64_t lastKeyRequest = 0;
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    std::thread worker;
+    std::atomic<bool> stop{false};
+    std::atomic<int32_t> status{0}; // starting, streaming, ended (-1), capture error (-2)
+    std::atomic<bool> forceKey{true};
+    dispatch_queue_t samples = dispatch_queue_create("osmium.host.capture", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t audioSamples = dispatch_queue_create("osmium.host.audio", DISPATCH_QUEUE_SERIAL);
+    std::atomic<MobileTransport*> audioTransport{nullptr};
+    std::atomic<int> audioBitrate{128};
+    std::atomic<bool> audioMuted{false};
+    AndroidAudioEngine micPlayback;
+    OpusEncoder* audioEncoder = nullptr;
+    static constexpr int audioFrameSize = 960;
+    std::array<float, audioFrameSize * 2> audioFrame{};
+    int audioUsed = 0;
+    uint32_t audioSequence = 0;
+    int lastAudioBitrate = 0;
+    VTCompressionSessionRef encoder = nullptr;
+    CVPixelBufferRef lastImage = nullptr; // sample queue only
+    CMTime lastPts = kCMTimeInvalid;
+    std::mutex frameMutex;
+    std::mutex auxMutex;
+    std::deque<std::vector<uint8_t>> auxPackets;
+    uint32_t frame = 0;
+    int width = 0, height = 0, fps = 0, bitrate = 0;
+    CMVideoCodecType codec = kCMVideoCodecType_H264;
+    static constexpr size_t auxCapacity = 2048;
+
+    Host(MobileTransport& t, bool view, bool cursor, bool audio, const proto::AuthRequestPayload& p)
+        : transport(t), viewOnly(view), relay(t.GetRoute() == static_cast<int>(TransportRoute::CloudRelay)),
+          allowCursor(cursor), captureAudio(audio), showCursor(cursor), profile(p) {
+        keys.fill(-1);
+    }
+    ~Host() {
+        stop.store(true);
+        if (worker.joinable()) worker.join();
+        if (audioEncoder) opus_encoder_destroy(audioEncoder);
+        mbedtls_platform_zeroize(profile.authTag, sizeof(profile.authTag));
+        if (source) CFRelease(source);
+        if (focusedText) CFRelease(focusedText);
+    }
+
+    bool Stopping() const { return stop.load() || transport.IsHostCancelled(); }
+    void Run();
+    void RunCapture();
+    void ResetEncoder();
+    bool SetupEncoder();
+    void OnSample(CMSampleBufferRef sample);
+    void OnAudioSample(CMSampleBufferRef sample);
+    void ProcessAudio(MobileTransport& channel, const std::vector<uint8_t>& packet);
+    void Encode(CVPixelBufferRef image, CMTime pts);
+    void SendFrame(CMSampleBufferRef sample);
+    void Process(const std::vector<uint8_t>& packet);
+    void SendStatus();
+    void SendTextFocus();
+    void Gamepad(const proto::InputGamepadPayload& input);
+    void Key(uint16_t vk, bool down, bool extended = false);
+    void Button(size_t i, bool down, CGPoint pos);
+
+    void Post(CGEventRef event, bool modifiers = true) const {
+        if (!event) return;
+        CGEventFlags flags = 0;
+        if (modifiers) for (int key : keys) {
+            switch (key) {
+            case kVK_Shift: case kVK_RightShift: flags |= kCGEventFlagMaskShift; break;
+            case kVK_Command: case kVK_RightCommand: flags |= kCGEventFlagMaskCommand; break;
+            case kVK_Option: case kVK_RightOption: flags |= kCGEventFlagMaskAlternate; break;
+            case kVK_Control: case kVK_RightControl: flags |= kCGEventFlagMaskControl; break;
+            default: break;
+            }
+        }
+        CGEventSetFlags(event, flags);
+        CGEventPost(kCGSessionEventTap, event);
+        CFRelease(event);
+    }
+    CGPoint Cursor() const {
+        auto event = CGEventCreate(source);
+        if (!event) return bounds.origin;
+        auto point = CGEventGetLocation(event);
+        CFRelease(event);
+        return point;
+    }
+};
+}
+
+API_AVAILABLE(macos(12.3))
+@interface OsmiumCaptureOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(atomic, assign) Host* host;
+@end
+
+@implementation OsmiumCaptureOutput
+- (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
+    if (auto* host = self.host) {
+        if (type == SCStreamOutputTypeScreen) host->OnSample(sample);
+        if (@available(macOS 13.0, *)) {
+            if (type == SCStreamOutputTypeAudio) host->OnAudioSample(sample);
+        }
+    }
+}
+- (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
+    @synchronized (self) {
+        if (auto* host = self.host) {
+            if (!host->stop.exchange(true)) host->status.store(-2);
+        }
+    }
+}
+@end
+
+namespace {
+void Host::Run() {
+    if (@available(macOS 12.3, *)) {
+        do {
+            @autoreleasepool {
+                reconfigure = false;
+                RunCapture();
+            }
+        } while (reconfigure && !Stopping());
+    }
+    stop.store(true);
+    for (uint16_t vk = 0; vk < keys.size(); ++vk) Key(vk, false);
+    for (size_t i = 0; i < buttons.size(); ++i) if (buttons[i]) Button(i, false, Cursor());
+    if (status.load() != -2) status.store(status.load() == 0 ? -2 : -1);
+}
+
+void Host::RunCapture() {
+    if (@available(macOS 12.3, *)) {
+        auto wait = [this](dispatch_semaphore_t signal) {
+            for (int i = 0; i < 50 && !Stopping(); ++i)
+                if (dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0)
+                    return true;
+            return false;
+        };
+        auto ready = dispatch_semaphore_create(0);
+        __block SCShareableContent* content = nil;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+            completionHandler:^(SCShareableContent* result, NSError*) {
+                content = result;
+                dispatch_semaphore_signal(ready);
+            }];
+        if (!wait(ready) || !content.displays.count) {
+            if (!Stopping()) status.store(-2);
+            return;
+        }
+        displays.clear();
+        const auto primary = CGMainDisplayID();
+        SCDisplay* selected = nil;
+        for (SCDisplay* screen in content.displays) {
+            if (screen.displayID == display) selected = screen;
+            if (screen.displayID == primary) displays.insert(displays.begin(), primary);
+            else displays.push_back(screen.displayID);
+        }
+        if (!selected) {
+            display = displays.front();
+            for (SCDisplay* screen in content.displays)
+                if (screen.displayID == display) { selected = screen; break; }
+        }
+        activeDisplay = static_cast<int>(std::find(displays.begin(), displays.end(), display) - displays.begin());
+        bounds = CGDisplayBounds(display);
+        if (!selected || !SetupEncoder()) {
+            ResetEncoder();
+            status.store(-2);
+            return;
+        }
+        auto* config = [SCStreamConfiguration new];
+        config.width = width;
+        config.height = height;
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        config.minimumFrameInterval = CMTimeMake(1, fps);
+        config.queueDepth = 3;
+        config.showsCursor = showCursor;
+        auto* filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
+        auto* output = [OsmiumCaptureOutput new];
+        output.host = this;
+        if (@available(macOS 13.0, *)) {
+            config.capturesAudio = captureAudio;
+            if (captureAudio) {
+                config.sampleRate = 48000;
+                config.channelCount = 2;
+                config.excludesCurrentProcessAudio = YES;
+            }
+        }
+        auto* stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:output];
+        auto started = dispatch_semaphore_create(0);
+        __block BOOL captureOK = NO;
+        if ([stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:samples error:nullptr]) {
+            if (@available(macOS 13.0, *)) {
+                if (captureAudio) {
+                    [stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:audioSamples error:nullptr];
+                }
+            }
+            [stream startCaptureWithCompletionHandler:^(NSError* error) {
+                captureOK = error == nil;
+                dispatch_semaphore_signal(started);
+            }];
+        } else {
+            dispatch_semaphore_signal(started);
+        }
+        if (wait(started) && captureOK && !Stopping()) {
+            auto lastRx = MobileTransport::NowMillis();
+            auto nextStatus = lastRx;
+            std::vector<uint8_t> packet;
+            while (!Stopping() && !reconfigure) {
+                @autoreleasepool {
+                    const int received = transport.ReceiveEncrypted(packet, 25);
+                    const auto now = MobileTransport::NowMillis();
+                    if (Stopping() || received < 0 || now - lastRx >= 15000) break;
+                    if (received > 0) {
+                        lastRx = now;
+                        Process(packet);
+                    }
+                    if (auto* audio = audioTransport.load()) {
+                        for (int i = 0; i < 8; ++i) {
+                            if (audio->ReceiveEncrypted(packet, 0) != 1) break;
+                            ProcessAudio(*audio, packet);
+                        }
+                    }
+                    if (trackTextFocus && now - lastFocusCheck >= 300) {
+                        lastFocusCheck = now;
+                        SendTextFocus();
+                    }
+                    if (!reconfigure && now >= nextStatus) {
+                        if (!CGPreflightScreenCaptureAccess() || (!viewOnly && !CGPreflightPostEventAccess())) {
+                            status.store(-2);
+                            break;
+                        }
+                        SendStatus();
+                        nextStatus = now + 2000;
+                    }
+                }
+            }
+        } else if (!Stopping()) {
+            status.store(-2);
+        }
+        @synchronized (output) { output.host = nullptr; }
+        [stream stopCaptureWithCompletionHandler:nil];
+        dispatch_sync(audioSamples, ^{ audioUsed = 0; });
+        ResetEncoder();
+    }
+}
+
+void Host::ResetEncoder() {
+    dispatch_sync(samples, ^{
+        if (encoder) {
+            VTCompressionSessionCompleteFrames(encoder, kCMTimeInvalid);
+            VTCompressionSessionInvalidate(encoder);
+            CFRelease(encoder);
+            encoder = nullptr;
+        }
+        if (lastImage) {
+            CVPixelBufferRelease(lastImage);
+            lastImage = nullptr;
+        }
+        lastPts = kCMTimeInvalid;
+        forceKey.store(true);
+    });
+}
+
+bool Host::SetupEncoder() {
+    const int nativeW = static_cast<int>(CGDisplayPixelsWide(display));
+    const int nativeH = static_cast<int>(CGDisplayPixelsHigh(display));
+    if (nativeW <= 1 || nativeH <= 1) return false;
+    const auto fit = [](int requested, int maximum) { return requested > 0 ? std::clamp(requested, 320, maximum) : maximum; };
+    const double scale = std::min({1.0, static_cast<double>(fit(profile.desiredWidth, relay ? 1920 : 3840)) / nativeW,
+        static_cast<double>(fit(profile.desiredHeight, relay ? 1080 : 2160)) / nativeH});
+    width = std::max(2, static_cast<int>(nativeW * scale) & ~1);
+    height = std::max(2, static_cast<int>(nativeH * scale) & ~1);
+    fps = std::clamp(profile.desiredFps > 0 ? profile.desiredFps : 60, 10, relay ? 60 : 120);
+    bitrate = std::clamp(profile.desiredBitrateKbps > 0 ? profile.desiredBitrateKbps : 6000, 1000, relay ? 8000 : 60000);
+    const auto create = [this] {
+        return VTCompressionSessionCreate(nullptr, width, height, codec, nullptr, nullptr, nullptr,
+            [](void* ctx, void*, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
+                if (result == noErr && sample) static_cast<Host*>(ctx)->SendFrame(sample);
+            }, this, &encoder) == noErr;
+    };
+    if (profile.codecPreference == static_cast<int>(proto::VideoCodecId::HEVC)) codec = kCMVideoCodecType_HEVC;
+    if (!create()) {
+        if (codec == kCMVideoCodecType_H264) return false;
+        codec = kCMVideoCodecType_H264;
+        if (!create()) return false;
+    }
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bitrate * 1000));
+    VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@2);
+    return VTCompressionSessionPrepareToEncodeFrames(encoder) == noErr;
+}
+
+void Host::OnSample(CMSampleBufferRef sample) {
+    if (Stopping() || !CMSampleBufferIsValid(sample)) return;
+    auto image = CMSampleBufferGetImageBuffer(sample);
+    if (!image) return;
+    auto attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    if (attachments && CFArrayGetCount(attachments)) {
+        auto* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attachments, 0);
+        auto* status = (NSNumber*)info[SCStreamFrameInfoStatus];
+        if (status && status.integerValue != SCFrameStatusComplete) return;
+    }
+    CVPixelBufferRetain(image);
+    if (lastImage) CVPixelBufferRelease(lastImage);
+    lastImage = image;
+    Encode(image, CMSampleBufferGetPresentationTimeStamp(sample));
+}
+
+void Host::OnAudioSample(CMSampleBufferRef sample) {
+    auto* channel = audioTransport.load();
+    if (!channel || Stopping() || audioMuted.load() || !CMSampleBufferIsValid(sample)) {
+        audioUsed = 0;
+        return;
+    }
+    const auto format = CMSampleBufferGetFormatDescription(sample);
+    const auto* pcm = format ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : nullptr;
+    if (!pcm || pcm->mFormatID != kAudioFormatLinearPCM || pcm->mSampleRate != 48000 ||
+        pcm->mChannelsPerFrame != 2 || pcm->mBitsPerChannel != 32 ||
+        !(pcm->mFormatFlags & kAudioFormatFlagIsFloat)) return;
+    if (!audioEncoder) {
+        audioEncoder = opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, nullptr);
+        if (!audioEncoder) return;
+        opus_encoder_ctl(audioEncoder, OPUS_SET_COMPLEXITY(5));
+    }
+    const int target = audioBitrate.load();
+    if (target != lastAudioBitrate) {
+        opus_encoder_ctl(audioEncoder, OPUS_SET_BITRATE(target * 1000));
+        lastAudioBitrate = target;
+    }
+    alignas(AudioBufferList) std::array<uint8_t, sizeof(AudioBufferList) + sizeof(AudioBuffer)> storage{};
+    auto* list = reinterpret_cast<AudioBufferList*>(storage.data());
+    CMBlockBufferRef block = nullptr;
+    const auto error = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample, nullptr, list, storage.size(), nullptr, nullptr,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block);
+    if (error == noErr && list->mNumberBuffers > 0 && list->mNumberBuffers <= 2) {
+        // Use the AudioBufferList tail, which CoreAudio allocates according to the channel count.
+        const auto* buffers = reinterpret_cast<const AudioBuffer*>(storage.data() + offsetof(AudioBufferList, mBuffers));
+        const bool planar = list->mNumberBuffers == 2;
+        const auto* left = static_cast<const float*>(buffers[0].mData);
+        const auto* right = planar ? static_cast<const float*>(buffers[1].mData) : left;
+        auto count = std::min<CMItemCount>(CMSampleBufferGetNumSamples(sample),
+            buffers[0].mDataByteSize / (sizeof(float) * (planar ? 1 : 2)));
+        if (planar) count = std::min<CMItemCount>(count, buffers[1].mDataByteSize / sizeof(float));
+        for (CMItemCount i = 0; left && right && i < count && !Stopping(); ++i) {
+            audioFrame[2 * audioUsed] = left[planar ? i : 2 * i];
+            audioFrame[2 * audioUsed + 1] = right[planar ? i : 2 * i + 1];
+            if (++audioUsed != audioFrameSize) continue;
+            audioUsed = 0;
+            std::array<uint8_t, sizeof(proto::AudioFrameHeader) + 1100> packet{};
+            auto* header = reinterpret_cast<proto::AudioFrameHeader*>(packet.data());
+            const int bytes = opus_encode_float(audioEncoder, audioFrame.data(), audioFrameSize,
+                packet.data() + sizeof(*header), packet.size() - sizeof(*header));
+            if (bytes <= 0) continue;
+            header->hdr.flags = audioSequence == 0 ? proto::kAudioFlagStreamStart : 0;
+            header->sequence = ++audioSequence;
+            header->captureTimeUs = MobileTransport::NowMicros();
+            header->sampleRate = 48000;
+            header->channels = 2;
+            header->codecFlags = proto::kAudioCodecFlagOpusAudioMode;
+            header->sampleCount = audioFrameSize;
+            header->payloadBytes = static_cast<uint16_t>(bytes);
+            channel->SendEncrypted(Type::AudioFrame, packet.data(), sizeof(*header) + bytes);
+        }
+    }
+    if (block) CFRelease(block);
+}
+
+void Host::ProcessAudio(MobileTransport& channel, const std::vector<uint8_t>& packet) {
+    if (packet.size() < sizeof(proto::AppPacketHeader)) return;
+    const auto type = static_cast<Type>(packet[0]);
+    if (type == Type::AudioPing && packet.size() == sizeof(proto::AudioPingPongPayload)) {
+        auto pong = *reinterpret_cast<const proto::AudioPingPongPayload*>(packet.data());
+        pong.hostTimeUs = MobileTransport::NowMicros();
+        channel.SendEncrypted(Type::AudioPong, &pong, sizeof(pong));
+    } else if (type == Type::AudioControl && packet.size() == sizeof(proto::AudioControlPayload)) {
+        const auto* control = reinterpret_cast<const proto::AudioControlPayload*>(packet.data());
+        audioMuted.store(control->muted != 0);
+        if (control->targetBitrateKbps) audioBitrate.store(std::clamp<int>(control->targetBitrateKbps, 32, 320));
+    } else if (!viewOnly && type == Type::ClientMicAudioFrame && packet.size() >= sizeof(proto::AudioFrameHeader)) {
+        const auto* header = reinterpret_cast<const proto::AudioFrameHeader*>(packet.data());
+        if (header->sampleRate != 48000 || header->channels < 1 || header->channels > 2 ||
+            !header->payloadBytes || header->payloadBytes > packet.size() - sizeof(*header) ||
+            !header->sampleCount || header->sampleCount > 5760) return;
+        micPlayback.PushOpusFrame(packet.data() + sizeof(*header), header->payloadBytes,
+            header->sampleRate, header->channels, header->sampleCount, header->sequence,
+            0, header->hdr.flags);
+    }
+}
+
+void Host::Encode(CVPixelBufferRef image, CMTime pts) {
+    if (Stopping()) return;
+    if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(lastPts) && CMTimeCompare(pts, lastPts) <= 0))
+        pts = CMTIME_IS_VALID(lastPts) ? CMTimeAdd(lastPts, CMTimeMake(1, fps)) : CMTimeMake(0, fps);
+    lastPts = pts;
+    NSDictionary* options = forceKey.exchange(false) ? @{(__bridge NSString*)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
+    if (VTCompressionSessionEncodeFrame(encoder, image, pts, CMTimeMake(1, fps),
+            (__bridge CFDictionaryRef)options, nullptr, nullptr) != noErr) {
+        status.store(-2);
+        stop.store(true);
+    }
+}
+
+void Host::SendFrame(CMSampleBufferRef sample) {
+    std::lock_guard lock(frameMutex);
+    if (Stopping()) return;
+    auto buffer = CMSampleBufferGetDataBuffer(sample);
+    auto format = CMSampleBufferGetFormatDescription(sample);
+    if (!buffer || !format) return;
+    const size_t bytes = CMBlockBufferGetDataLength(buffer);
+    if (!bytes || bytes > 4 * 1024 * 1024) return;
+    auto attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    const bool keyframe = !attachments || CFArrayGetCount(attachments) == 0 ||
+        !CFDictionaryContainsKey(static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0)),
+            kCMSampleAttachmentKey_NotSync);
+    const bool hevc = codec == kCMVideoCodecType_HEVC;
+    const auto parameterSet = hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+                                   : CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
+    int nalLength = 0;
+    size_t setCount = 0;
+    if (parameterSet(format, 0, nullptr, nullptr, &setCount, &nalLength) != noErr ||
+        nalLength < 1 || nalLength > 4) return;
+    std::vector<uint8_t> avcc(bytes), annexB;
+    if (CMBlockBufferCopyDataBytes(buffer, 0, bytes, avcc.data()) != noErr) return;
+    annexB.reserve(bytes + 256);
+    const auto appendNal = [&annexB](const uint8_t* begin, size_t size) {
+        annexB.insert(annexB.end(), {0, 0, 0, 1});
+        annexB.insert(annexB.end(), begin, begin + size);
+    };
+    if (keyframe) for (size_t i = 0; i < setCount; ++i) {
+        const uint8_t* data = nullptr;
+        size_t size = 0;
+        if (parameterSet(format, i, &data, &size, nullptr, nullptr) != noErr || !data) return;
+        appendNal(data, size);
+    }
+    for (size_t offset = 0; offset < bytes;) {
+        if (bytes - offset < static_cast<size_t>(nalLength)) return;
+        size_t size = 0;
+        for (int i = 0; i < nalLength; ++i) size = (size << 8) | avcc[offset++];
+        if (!size || size > bytes - offset) return;
+        appendNal(avcc.data() + offset, size);
+        offset += size;
+    }
+    const size_t chunkSize = relay ? proto::kMaxRelayVideoChunkPayload : proto::kMaxWanVideoChunkPayload;
+    const size_t chunks = (annexB.size() + chunkSize - 1) / chunkSize;
+    // One relay frame must fit in the send queue without evicting itself.
+    if (chunks > (relay ? 96 : 8192)) { forceKey.store(true); return; }
+    std::vector<uint8_t> packet(sizeof(proto::VideoChunkHeader) + chunkSize);
+    auto* hdr = reinterpret_cast<proto::VideoChunkHeader*>(packet.data());
+    hdr->frameId = ++frame;
+    hdr->totalChunks = static_cast<uint16_t>(chunks);
+    hdr->codecId = static_cast<uint8_t>(hevc ? proto::VideoCodecId::HEVC : proto::VideoCodecId::H264);
+    hdr->isKeyFrame = keyframe;
+    hdr->width = static_cast<uint16_t>(width);
+    hdr->height = static_cast<uint16_t>(height);
+    hdr->captureTimeUs = MobileTransport::NowMicros();
+    for (size_t i = 0; i < chunks && !Stopping(); ++i) {
+        hdr->chunkIndex = static_cast<uint16_t>(i);
+        const size_t offset = i * chunkSize;
+        const size_t len = std::min(chunkSize, annexB.size() - offset);
+        std::memcpy(packet.data() + sizeof(*hdr), annexB.data() + offset, len);
+        if (!transport.SendEncrypted(Type::VideoChunk, packet.data(), sizeof(*hdr) + len) && keyframe)
+            forceKey.store(true);
+        if (!relay && i % 8 == 7 && i + 1 < chunks)
+            std::this_thread::sleep_for(std::chrono::microseconds(350));
+    }
+    int32_t starting = 0;
+    status.compare_exchange_strong(starting, 1);
+}
+
+void Host::SendStatus() {
+    const auto nativeW = CGDisplayPixelsWide(display);
+    const auto nativeH = CGDisplayPixelsHigh(display);
+    auto* screens = [NSMutableArray arrayWithCapacity:displays.size()];
+    const auto primary = CGMainDisplayID();
+    for (size_t i = 0; i < displays.size(); ++i) {
+        const auto id = displays[i];
+        auto mode = CGDisplayCopyDisplayMode(id);
+        const auto hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
+        if (mode) CGDisplayModeRelease(mode);
+        [screens addObject:@{@"index": @(i), @"width": @(CGDisplayPixelsWide(id)),
+            @"height": @(CGDisplayPixelsHigh(id)), @"refreshRate": @(hz > 0 ? std::lround(hz) : 60),
+            @"isPrimary": @(id == primary)}];
+    }
+    auto* json = [NSJSONSerialization dataWithJSONObject:@{
+        @"platform": @"macos", @"inputAllowed": @(!viewOnly), @"activeDisplayIndex": @(activeDisplay), @"nativeWidth": @(nativeW), @"nativeHeight": @(nativeH),
+        @"streamWidth": @(width), @"streamHeight": @(height), @"fps": @(fps),
+        @"bitrateKbps": @(bitrate), @"displays": screens,
+        @"micPlayback": @(!viewOnly && audioTransport.load() != nullptr),
+    } options:0 error:nullptr];
+    if (!json.length) return;
+    std::vector<uint8_t> packet(sizeof(proto::AppPacketHeader) + json.length);
+    std::memcpy(packet.data() + sizeof(proto::AppPacketHeader), json.bytes, json.length);
+    transport.SendEncrypted(Type::HostStatusJson, packet.data(), packet.size());
+}
+
+void Host::SendTextFocus() {
+    auto read = [](AXUIElementRef element, CFStringRef attribute) -> CFTypeRef {
+        CFTypeRef value = nullptr;
+        if (element) AXUIElementCopyAttributeValue(element, attribute, &value);
+        return value;
+    };
+    AXUIElementRef text = nullptr;
+    if (trackTextFocus && AXIsProcessTrusted()) {
+        auto system = AXUIElementCreateSystemWide();
+        auto focused = read(system, kAXFocusedUIElementAttribute);
+        if (system) CFRelease(system);
+        if (focused && CFGetTypeID(focused) == AXUIElementGetTypeID()) {
+            auto element = static_cast<AXUIElementRef>(focused);
+            auto role = read(element, kAXRoleAttribute);
+            Boolean editable = false;
+            AXUIElementIsAttributeSettable(element, kAXValueAttribute, &editable);
+            if (role && (CFEqual(role, kAXTextFieldRole) || CFEqual(role, kAXTextAreaRole) ||
+                CFEqual(role, kAXComboBoxRole) || editable)) {
+                text = static_cast<AXUIElementRef>(CFRetain(element));
+            }
+            if (role) CFRelease(role);
+        }
+        if (focused) CFRelease(focused);
+    }
+    if ((text == nullptr) != (focusedText == nullptr) || (text && focusedText && !CFEqual(text, focusedText))) ++focusSerial;
+    if (focusedText) CFRelease(focusedText);
+    focusedText = text;
+    proto::HostTextFocusPayload packet{};
+    packet.active = text != nullptr;
+    packet.serial = focusSerial;
+    if (text && !CGRectIsEmpty(bounds)) {
+        auto position = read(text, kAXPositionAttribute);
+        auto size = read(text, kAXSizeAttribute);
+        CGRect rect{};
+        if (position && size && CFGetTypeID(position) == AXValueGetTypeID() &&
+            CFGetTypeID(size) == AXValueGetTypeID() &&
+            AXValueGetValue(static_cast<AXValueRef>(position), kAXValueCGPointType, &rect.origin) &&
+            AXValueGetValue(static_cast<AXValueRef>(size), kAXValueCGSizeType, &rect.size)) {
+            const auto screen = CGRectIntersection(rect, bounds);
+            if (!CGRectIsEmpty(screen)) {
+                packet.hasRect = 1;
+                packet.x = (screen.origin.x - bounds.origin.x) / bounds.size.width;
+                packet.y = (screen.origin.y - bounds.origin.y) / bounds.size.height;
+                packet.w = screen.size.width / bounds.size.width;
+                packet.h = screen.size.height / bounds.size.height;
+            }
+        }
+        if (position) CFRelease(position);
+        if (size) CFRelease(size);
+    }
+    transport.SendEncrypted(Type::HostTextFocus, &packet, sizeof(packet));
+}
+
+void Host::Key(uint16_t vk, bool down, bool extended) {
+    if (vk >= keys.size()) return;
+    auto& held = keys[vk];
+    if (down) {
+        const bool repeat = held >= 0;
+        if (!repeat) held = MacKey(vk, extended);
+        if (held < 0) return;
+        auto event = CGEventCreateKeyboardEvent(source, held, true);
+        if (event && repeat) CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, 1);
+        Post(event);
+    } else if (held >= 0) {
+        const int key = held;
+        held = -1;
+        Post(CGEventCreateKeyboardEvent(source, key, false));
+    }
+}
+
+void Host::Button(size_t i, bool down, CGPoint pos) {
+    if (i >= buttons.size() || buttons[i] == down) return;
+    buttons[i] = down;
+    const auto& m = mouse[i];
+    if (down) {
+        const auto now = MobileTransport::NowMillis();
+        clickCount[i] = (now - lastClick[i] <= 450 && std::hypot(pos.x - clickAt[i].x, pos.y - clickAt[i].y) <= 4)
+            ? std::min(clickCount[i] + 1, 3) : 1;
+        lastClick[i] = now;
+        clickAt[i] = pos;
+    }
+    auto event = CGEventCreateMouseEvent(source, down ? m.down : m.up, pos, m.button);
+    if (event) CGEventSetIntegerValueField(event, kCGMouseEventClickState, clickCount[i]);
+    Post(event);
+}
+
+void Host::Process(const std::vector<uint8_t>& packet) {
+    if (packet.size() < sizeof(proto::AppPacketHeader)) return;
+    const auto* data = packet.data();
+    const auto* hdr = reinterpret_cast<const proto::AppPacketHeader*>(data);
+    const auto type = static_cast<Type>(hdr->type);
+    const size_t len = packet.size();
+    if (type == Type::AuthRequest && len == sizeof(proto::AuthRequestPayload)) {
+        auto* retry = reinterpret_cast<const proto::AuthRequestPayload*>(data);
+        if (SameTag(retry->authTag, profile.authTag)) ReplyAuth(transport, true);
+    } else if (type == Type::Disconnect) {
+        stop.store(true);
+    } else if (type == Type::Ping && len == sizeof(proto::PingPongPayload)) {
+        auto pong = *reinterpret_cast<const proto::PingPongPayload*>(data);
+        pong.hostTimeUs = MobileTransport::NowMicros();
+        transport.SendEncrypted(Type::Pong, &pong, sizeof(pong));
+    } else if (type == Type::ControlSwitchDisplay && len == sizeof(proto::ControlSwitchDisplayPayload)) {
+        const int index = reinterpret_cast<const proto::ControlSwitchDisplayPayload*>(data)->displayIndex;
+        if (index >= 0 && static_cast<size_t>(index) < displays.size() && index != activeDisplay) {
+            for (size_t i = 0; i < buttons.size(); ++i) if (buttons[i]) Button(i, false, Cursor());
+            display = displays[index];
+            reconfigure = true;
+        }
+    } else if (type == Type::ControlVideoParams && len == sizeof(proto::ControlVideoParamsPayload)) {
+        const auto* params = reinterpret_cast<const proto::ControlVideoParamsPayload*>(data);
+        const auto w = params->targetWidth >= 0 ? params->targetWidth : profile.desiredWidth;
+        const auto h = params->targetHeight >= 0 ? params->targetHeight : profile.desiredHeight;
+        const auto f = params->fps > 0 ? params->fps : profile.desiredFps;
+        const auto b = params->bitrateKbps > 0 ? params->bitrateKbps : profile.desiredBitrateKbps;
+        reconfigure = w != profile.desiredWidth || h != profile.desiredHeight ||
+            f != profile.desiredFps || b != profile.desiredBitrateKbps;
+        profile.desiredWidth = w;
+        profile.desiredHeight = h;
+        profile.desiredFps = f;
+        profile.desiredBitrateKbps = b;
+    } else if (type == Type::ControlTextFocus && !viewOnly && len == sizeof(proto::ControlTextFocusPayload)) {
+        trackTextFocus = reinterpret_cast<const proto::ControlTextFocusPayload*>(data)->enabled != 0;
+        lastFocusCheck = 0;
+        if (!trackTextFocus) SendTextFocus();
+    } else if (type == Type::ControlMouseMode && !viewOnly && len == sizeof(proto::ControlMouseModePayload)) {
+        const bool visible = allowCursor && !reinterpret_cast<const proto::ControlMouseModePayload*>(data)->hideHostCursor;
+        reconfigure = visible != showCursor;
+        showCursor = visible;
+    } else if (type == Type::AuxData && !viewOnly && len > sizeof(*hdr) && len <= sizeof(*hdr) + auxCapacity) {
+        std::lock_guard lock(auxMutex);
+        if (auxPackets.size() < 256) auxPackets.emplace_back(packet.begin() + sizeof(*hdr), packet.end());
+    } else if (type == Type::VideoIdrRequest || type == Type::VideoKeyChunkNack) {
+        const uint64_t now = MobileTransport::NowMillis();
+        if (now - lastKeyRequest < 300) return;
+        lastKeyRequest = now;
+        dispatch_async(samples, ^{
+            // Recover a lost first frame even if the desktop has not changed.
+            forceKey.store(true);
+            if (lastImage) Encode(lastImage, kCMTimeInvalid);
+        });
+    }
+    if (viewOnly || Stopping()) return;
+    if (type == Type::ControlSystemAction && len == sizeof(proto::ControlSystemActionPayload)) {
+        const auto action = reinterpret_cast<const proto::ControlSystemActionPayload*>(data)->action;
+        if (action == static_cast<int32_t>(proto::SystemActionId::OpenTaskManager)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
+                NSURL* app = [workspace URLForApplicationWithBundleIdentifier:@"com.apple.ActivityMonitor"];
+                if (app) [workspace openApplicationAtURL:app configuration:[NSWorkspaceOpenConfiguration configuration]
+                    completionHandler:nil];
+            });
+        } else if (action == 3) { // macOS lock-screen action; not a power request.
+            for (bool down : {true, false}) {
+                if (auto event = CGEventCreateKeyboardEvent(source, kVK_ANSI_Q, down)) {
+                    CGEventSetFlags(event, kCGEventFlagMaskControl | kCGEventFlagMaskCommand);
+                    CGEventPost(kCGSessionEventTap, event);
+                    CFRelease(event);
+                }
+            }
+        }
+        return;
+    }
+    if (type == Type::InputStateSync && len == sizeof(proto::InputStateSyncPayload)) {
+        auto* sync = reinterpret_cast<const proto::InputStateSyncPayload*>(data);
+        if (lastAction != 0 && static_cast<int16_t>(sync->lastActionSeq - lastAction) < 0) return;
+        for (uint16_t vk = 0; vk < keys.size(); ++vk)
+            if (!(sync->heldKeys[vk >> 3] & (1u << (vk & 7)))) Key(vk, false);
+        for (size_t i = 0; i < buttons.size(); ++i)
+            if (buttons[i] && !(sync->mouseButtons & (1u << i))) Button(i, false, Cursor());
+        return;
+    }
+    if (type == Type::InputKey || type == Type::InputMouseButton || type == Type::InputMouseWheel ||
+        type == Type::InputUnicodeText) {
+        if (hdr->flags & proto::kAppFlagHasActionSeq) {
+            if (lastAction != 0 && static_cast<int16_t>(hdr->reserved - lastAction) <= 0) return;
+            lastAction = hdr->reserved;
+        }
+    }
+    if (type == Type::InputKey && len == sizeof(proto::InputKeyPayload)) {
+        auto* key = reinterpret_cast<const proto::InputKeyPayload*>(data);
+        Key(key->vkCode, key->isDown != 0, key->isExtended != 0);
+    } else if (type == Type::InputGamepad && len == sizeof(proto::InputGamepadPayload)) {
+        Gamepad(*reinterpret_cast<const proto::InputGamepadPayload*>(data));
+    } else if (type == Type::InputMouseMove && len == sizeof(proto::InputMouseMovePayload)) {
+        auto* move = reinterpret_cast<const proto::InputMouseMovePayload*>(data);
+        if (!std::isfinite(move->xOrDeltaX) || !std::isfinite(move->yOrDeltaY) || CGRectIsEmpty(bounds)) return;
+        auto pos = Cursor();
+        pos.x = move->isAbsolute ? bounds.origin.x + move->xOrDeltaX * bounds.size.width : pos.x + move->xOrDeltaX;
+        pos.y = move->isAbsolute ? bounds.origin.y + move->yOrDeltaY * bounds.size.height : pos.y + move->yOrDeltaY;
+        pos.x = std::clamp(pos.x, CGRectGetMinX(bounds), CGRectGetMaxX(bounds) - 1);
+        pos.y = std::clamp(pos.y, CGRectGetMinY(bounds), CGRectGetMaxY(bounds) - 1);
+        for (size_t i = 0; i < buttons.size(); ++i) {
+            if (!buttons[i]) continue;
+            Post(CGEventCreateMouseEvent(source, mouse[i].drag, pos, mouse[i].button));
+            return;
+        }
+        Post(CGEventCreateMouseEvent(source, kCGEventMouseMoved, pos, kCGMouseButtonLeft));
+    } else if (type == Type::InputMouseButton && len == sizeof(proto::InputMouseButtonPayload)) {
+        auto* btn = reinterpret_cast<const proto::InputMouseButtonPayload*>(data);
+        Button(static_cast<size_t>(btn->button) - 1, btn->isDown != 0, Cursor());
+    } else if (type == Type::InputMouseWheel && len == sizeof(proto::InputMouseWheelPayload)) {
+        auto* wheel = reinterpret_cast<const proto::InputMouseWheelPayload*>(data);
+        Post(CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitPixel, 2,
+              static_cast<int>(wheel->deltaY) / 3, -static_cast<int>(wheel->deltaX) / 3));
+    } else if (type == Type::InputUnicodeText && len <= sizeof(*hdr) + 4096) {
+        NSString* text = [[NSString alloc] initWithBytes:data + sizeof(*hdr) length:len - sizeof(*hdr)
+            encoding:NSUTF8StringEncoding];
+        NSUInteger offset = 0;
+        while (offset < text.length && !Stopping()) {
+            UniChar units[20];
+            NSUInteger count = std::min<NSUInteger>(std::size(units), text.length - offset);
+            if (CFStringIsSurrogateHighCharacter([text characterAtIndex:offset + count - 1])) --count;
+            if (!count) break;
+            [text getCharacters:units range:NSMakeRange(offset, count)];
+            if (auto event = CGEventCreateKeyboardEvent(source, 0, true)) {
+                CGEventKeyboardSetUnicodeString(event, count, units);
+                Post(event, false);
+                Post(CGEventCreateKeyboardEvent(source, 0, false), false);
+            }
+            offset += count;
+        }
+    }
+}
+void Host::Gamepad(const proto::InputGamepadPayload& input) {
+    const auto index = input.controllerIndex;
+    if (index >= gamepadReports.size()) return;
+    std::lock_guard lock(gamepadMutex);
+    auto& pending = gamepadReports[index];
+    if (!input.connected) {
+        pending = {index};
+        return;
+    }
+    constexpr uint16_t buttons[] = {0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10, 0x400, 0x40, 0x80};
+    uint16_t mapped = 0;
+    for (size_t i = 0; i < std::size(buttons); ++i)
+        if (input.buttonsMask & buttons[i]) mapped |= 1u << i;
+    const int x = !!(input.buttonsMask & 8) - !!(input.buttonsMask & 4);
+    const int y = !!(input.buttonsMask & 2) - !!(input.buttonsMask & 1);
+    constexpr uint8_t hats[3][3] = {{7, 0, 1}, {6, 8, 2}, {5, 4, 3}};
+    std::array<uint8_t, 13> report{static_cast<uint8_t>(mapped), static_cast<uint8_t>(mapped >> 8), hats[y + 1][x + 1]};
+    const int16_t axes[] = {input.leftThumbX, input.leftThumbY, input.rightThumbX, input.rightThumbY};
+    for (size_t i = 0; i < std::size(axes); ++i) {
+        const auto value = static_cast<uint16_t>(axes[i]);
+        report[3 + i * 2] = static_cast<uint8_t>(value);
+        report[4 + i * 2] = static_cast<uint8_t>(value >> 8);
+    }
+    report[11] = input.leftTrigger;
+    report[12] = input.rightTrigger;
+    pending = {index};
+    pending.insert(pending.end(), report.begin(), report.end());
+}
+} // namespace
+
+#define EXPORT extern "C" __attribute__((visibility("default")))
+
+EXPORT int32_t OsmiumMac_DeriveHostMaterial(void* key, const uint8_t* peer, int32_t peerLen,
+    const uint8_t* token, const uint8_t* nonce, int32_t nonceLen, const char* code,
+    uint8_t* aes, uint8_t* tag) {
+    return key && peerLen > 0 && nonceLen == 16 && DeriveSessionMaterial(
+        *static_cast<EcdhKeyPair*>(key), peer, peerLen, token, nonce, nonceLen, code, aes, tag, true);
+}
+
+EXPORT void OsmiumMac_SetHostRole(void* transport) {
+    static_cast<MobileTransport*>(transport)->SetHostRole();
+}
+
+EXPORT int32_t OsmiumMac_StartHost(void* handle, const uint8_t* tag, int32_t flags,
+    int32_t timeout, void** outHost) {
+    if (!handle || !tag || !outHost) return -2;
+    *outHost = nullptr;
+    const bool viewOnly = (flags & 1) != 0;
+    const bool showCursor = (flags & 2) == 0;
+    const bool captureAudio = (flags & 4) == 0;
+    auto& transport = *static_cast<MobileTransport*>(handle);
+    const auto deadline = MobileTransport::NowMillis() + std::clamp(timeout, 500, 12000);
+    std::vector<uint8_t> packet;
+    while (!transport.IsHostCancelled() && MobileTransport::NowMillis() < deadline) {
+        const int result = transport.ReceiveEncrypted(packet, 25);
+        if (result < 0) return 0;
+        if (result == 0 || packet.size() != sizeof(proto::AuthRequestPayload) ||
+            packet[0] != static_cast<uint8_t>(Type::AuthRequest)) continue;
+        auto* req = reinterpret_cast<proto::AuthRequestPayload*>(packet.data());
+        const bool matched = SameTag(tag, req->authTag);
+        if (!matched) { ReplyAuth(transport, false); return -1; }
+        if (transport.IsHostCancelled()) return 0;
+        if (!CGPreflightScreenCaptureAccess() || (!viewOnly && !CGPreflightPostEventAccess())) return -2;
+        try {
+            auto host = std::make_unique<Host>(transport, viewOnly, showCursor, captureAudio, *req);
+            mbedtls_platform_zeroize(req->authTag, sizeof(req->authTag));
+            ReplyAuth(transport, true);
+            auto* ptr = host.get();
+            ptr->worker = std::thread([ptr] { ptr->Run(); });
+            *outHost = host.release();
+            return 1;
+        } catch (...) { return -2; }
+    }
+    return 0;
+}
+
+EXPORT int32_t OsmiumMac_HostStatus(void* host) { return static_cast<Host*>(host)->status.load(); }
+
+EXPORT int32_t OsmiumMac_SendHostAux(void* handle, const uint8_t* data, int32_t len) {
+    auto* host = static_cast<Host*>(handle);
+    if (!host || !data || len <= 0 || static_cast<size_t>(len) > Host::auxCapacity ||
+        host->viewOnly || host->Stopping()) return 0;
+    std::array<uint8_t, sizeof(proto::AppPacketHeader) + Host::auxCapacity> packet{};
+    std::memcpy(packet.data() + sizeof(proto::AppPacketHeader), data, len);
+    return host->transport.SendEncrypted(Type::AuxData, packet.data(), sizeof(proto::AppPacketHeader) + len);
+}
+
+EXPORT int32_t OsmiumMac_PollHostAux(void* handle, uint8_t* data, int32_t capacity) {
+    auto* host = static_cast<Host*>(handle);
+    if (!host || !data || capacity <= 0) return 0;
+    std::lock_guard lock(host->auxMutex);
+    if (host->auxPackets.empty()) return 0;
+    const auto& packet = host->auxPackets.front();
+    const auto size = static_cast<int32_t>(packet.size());
+    if (capacity < size) return 0;
+    std::memcpy(data, packet.data(), size);
+    host->auxPackets.pop_front();
+    return size;
+}
+
+EXPORT int32_t OsmiumMac_PollHostGamepad(void* handle, uint8_t* data, int32_t capacity) {
+    auto* host = static_cast<Host*>(handle);
+    if (!host || !data || capacity < 14) return 0;
+    std::lock_guard lock(host->gamepadMutex);
+    for (auto& report : host->gamepadReports) {
+        if (report.empty()) continue;
+        const auto size = static_cast<int32_t>(report.size());
+        std::memcpy(data, report.data(), size);
+        report.clear();
+        return size;
+    }
+    return 0;
+}
+
+EXPORT void OsmiumMac_AttachHostAudio(void* handle, void* audio) {
+    static_cast<Host*>(handle)->audioTransport.store(static_cast<MobileTransport*>(audio));
+}
+
+EXPORT void OsmiumMac_CancelHostTransport(void* transport) { static_cast<MobileTransport*>(transport)->CancelHost(); }
+EXPORT void OsmiumMac_StopHost(void* host) { delete static_cast<Host*>(host); }

@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io' show FileSystemException;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:macos_glass/macos_glass.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import '../../core/models/account_models.dart';
@@ -20,6 +23,7 @@ import '../session/remote_session_page.dart';
 import '../settings/settings_page.dart';
 import '../theme/osmium_mac_theme.dart';
 import '../widgets/osmium_dialogs.dart';
+import '../widgets/osmium_card.dart';
 import 'shell_scope.dart';
 
 /// Main window: Windows-client navigation (same-account devices, remote
@@ -38,6 +42,7 @@ class _MacShellState extends ConsumerState<MacShell>
   bool _sessionOpen = false;
   StreamSubscription<void>? _unreachableSub;
   bool _unreachableShown = false;
+  late final _host = ref.read(appControllerProvider).host;
 
   @override
   void initState() {
@@ -45,6 +50,7 @@ class _MacShellState extends ConsumerState<MacShell>
     WidgetsBinding.instance.addObserver(this);
     final app = ref.read(appControllerProvider);
     _unreachableSub = app.serverUnreachable.listen((_) => _showUnreachable());
+    _host.confirmIncoming = _confirmIncoming;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       await app.initialize();
@@ -56,6 +62,7 @@ class _MacShellState extends ConsumerState<MacShell>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _unreachableSub?.cancel();
+    if (_host.confirmIncoming == _confirmIncoming) _host.confirmIncoming = null;
     super.dispose();
   }
 
@@ -79,7 +86,6 @@ class _MacShellState extends ConsumerState<MacShell>
           .configureGamepad(
             swapFaceButtons: s.swapFaceButtons,
             background: s.backgroundGamepad,
-            multiController: s.multiController,
           ),
     );
   }
@@ -96,6 +102,25 @@ class _MacShellState extends ConsumerState<MacShell>
     if (retry && mounted) ref.read(appControllerProvider).retrySignaling();
   }
 
+  /// Windows `ConfirmIncomingConnectionOnUiAsync`.
+  Future<bool> _confirmIncoming(IncomingConnectEvent request) async {
+    await ref.read(platformBridgeProvider).showMainWindow();
+    if (!mounted) return false;
+    final ip = request.observedClientIp.isEmpty
+        ? '未知'
+        : request.observedClientIp;
+    return showOsmiumConfirm(
+      context,
+      title: '收到远程控制请求',
+      message:
+          '设备 "${request.clientName}" - '
+          '${DeviceIdentity.formatDeviceId(request.clientId)}请求远程控制本机。\n'
+          '来源IP: $ip\n\n是否允许建立连接？',
+      confirmLabel: '允许接入',
+      cancelLabel: '拒绝',
+    );
+  }
+
   void _navigate(ShellDestination d) {
     if (d == _destination) return;
     setState(() => _destination = d);
@@ -103,6 +128,11 @@ class _MacShellState extends ConsumerState<MacShell>
 
   Future<void> _openSession(SessionConnectRequest request) async {
     if (_sessionOpen) return;
+    final host = ref.read(appControllerProvider).host;
+    if (!host.beginControllerSession()) {
+      OsmiumToast.show(context, '请先断开当前的受控连接');
+      return;
+    }
     setState(() => _sessionOpen = true);
     try {
       await Navigator.of(context).push<void>(
@@ -116,6 +146,7 @@ class _MacShellState extends ConsumerState<MacShell>
         ),
       );
     } finally {
+      host.endControllerSession();
       if (mounted) setState(() => _sessionOpen = false);
     }
   }
@@ -139,6 +170,7 @@ class _MacShellState extends ConsumerState<MacShell>
       _destination = ShellDestination.localDevice;
     }
 
+    final host = ref.watch(appControllerProvider.select((app) => app.host));
     return ShellScope(
       navigate: _navigate,
       openSession: _openSession,
@@ -160,7 +192,90 @@ class _MacShellState extends ConsumerState<MacShell>
             onSelect: _navigate,
           ),
         ),
-        child: _buildPage(),
+        child: Column(
+          children: [
+            Expanded(child: _buildPage()),
+            ListenableBuilder(
+              listenable: host,
+              builder: (context, _) {
+                final peer = host.controllerName;
+                if (peer == null) return const SizedBox.shrink();
+                final transfer = host.transfer;
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+                  child: OsmiumCard(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      spacing: 10,
+                      children: [
+                        const MacosIcon(CupertinoIcons.desktopcomputer),
+                        Expanded(
+                          child: Text(
+                            host.streaming ? '正在共享屏幕 · $peer' : '正在连接 · $peer',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (transfer != null)
+                          Text(
+                            transfer.failed
+                                ? '传输失败'
+                                : transfer.completed
+                                ? (transfer.isOutgoing ? '已发送' : '已接收')
+                                : '${(transfer.progress * 100).round()}%',
+                          ),
+                        if (host.canSendClipboard)
+                          MacosTooltip(
+                            message: '发送剪贴板',
+                            child: MacosIconButton(
+                              icon: const MacosIcon(
+                                CupertinoIcons.doc_on_clipboard,
+                              ),
+                              onPressed: host.sendClipboard,
+                            ),
+                          ),
+                        if (host.canSendFile)
+                          MacosTooltip(
+                            message: '发送文件',
+                            child: MacosIconButton(
+                              icon: const MacosIcon(CupertinoIcons.paperclip),
+                              onPressed: () async {
+                                final session = host.sessionId;
+                                final result = await FilePicker.platform
+                                    .pickFiles(allowMultiple: true);
+                                final paths = result?.paths.nonNulls.toList();
+                                if (paths == null ||
+                                    paths.isEmpty ||
+                                    host.sessionId != session) {
+                                  return;
+                                }
+                                try {
+                                  await host.sendFiles(paths);
+                                } on FileSystemException catch (error) {
+                                  if (context.mounted) {
+                                    OsmiumToast.show(context, error.message);
+                                  }
+                                }
+                              },
+                            ),
+                          ),
+                        OsmiumButton(
+                          controlSize: ControlSize.regular,
+                          secondary: true,
+                          onPressed: host.disconnect,
+                          child: const Text('断开'),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -176,7 +291,10 @@ class _MacShellState extends ConsumerState<MacShell>
       ShellSection.quickLaunch => const QuickLaunchPage(),
       ShellSection.gamepad => const GamepadPage(),
       ShellSection.account => const AccountPage(),
-      ShellSection.settings => const SettingsPage(),
+      ShellSection.settings => SettingsPage(
+        key: ValueKey('settings-${_destination.tab}'),
+        initialTab: _destination.tab,
+      ),
     };
   }
 }
@@ -324,7 +442,7 @@ class _SidebarFooter extends ConsumerWidget {
         SidebarTile(
           icon: CupertinoIcons.gear,
           label: '设置',
-          selected: destination == ShellDestination.settings,
+          selected: destination.section == ShellSection.settings,
           onTap: () => onSelect(ShellDestination.settings),
         ),
       ],
@@ -392,7 +510,7 @@ class _SidebarTileState extends State<SidebarTile> {
     final hoverFill = isDark
         ? const Color(0x0FFFFFFF)
         : const Color(0x0A000000);
-    final fg = MacosColors.labelColor.resolveFrom(context);
+    final fg = theme.typography.body.color;
 
     Widget tile = MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
@@ -409,18 +527,18 @@ class _SidebarTileState extends State<SidebarTile> {
             color: widget.selected
                 ? selectedFill
                 : ((_hover || _focused) ? hoverFill : const Color(0x00000000)),
-            borderRadius: BorderRadius.circular(6),
+            borderRadius: BorderRadius.circular(9),
           ),
           child: Opacity(
             opacity: widget.dimmed ? 0.55 : 1,
             child: Row(
               children: [
-                MacosIcon(
-                  widget.icon,
-                  size: 17,
+                GlassIconTile(
+                  icon: widget.icon,
                   color: widget.selected
-                      ? OsmiumMacTheme.brand(context)
-                      : OsmiumMacTheme.secondaryText(context),
+                      ? GlassTheme.of(context).accent
+                      : const Color(0xFF727D8A),
+                  size: 22,
                 ),
                 const SizedBox(width: 9),
                 Expanded(

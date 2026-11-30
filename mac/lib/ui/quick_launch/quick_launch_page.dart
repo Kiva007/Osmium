@@ -106,7 +106,7 @@ class _QuickLaunchPageState extends ConsumerState<QuickLaunchPage> {
           EmptyState(
             icon: CupertinoIcons.square_grid_2x2,
             title: '登录后使用快速启动',
-            action: PushButton(
+            action: OsmiumButton(
               controlSize: ControlSize.large,
               child: const Text('登录'),
               onPressed: () =>
@@ -126,7 +126,7 @@ class _QuickLaunchPageState extends ConsumerState<QuickLaunchPage> {
                 onChanged: (v) => setState(() => _deviceId = v ?? ''),
               ),
               const SizedBox(width: 8),
-              PushButton(
+              OsmiumButton(
                 controlSize: ControlSize.regular,
                 secondary: true,
                 onPressed: app.refreshingQuickLaunch
@@ -135,7 +135,7 @@ class _QuickLaunchPageState extends ConsumerState<QuickLaunchPage> {
                 child: const Text('刷新'),
               ),
               const SizedBox(width: 8),
-              PushButton(
+              OsmiumButton(
                 controlSize: ControlSize.regular,
                 onPressed: _launching != null ? null : () => _add(app),
                 child: const Text('添加程序'),
@@ -145,7 +145,7 @@ class _QuickLaunchPageState extends ConsumerState<QuickLaunchPage> {
           if (_launching != null)
             SettingsRow(
               title: _launching!,
-              trailing: PushButton(
+              trailing: OsmiumButton(
                 controlSize: ControlSize.regular,
                 secondary: true,
                 onPressed: () => _cancel?.value = true,
@@ -395,7 +395,7 @@ class _AddAppSheetState extends State<_AddAppSheet> {
   });
 
   Widget _button(String name, VoidCallback? action, {bool secondary = false}) =>
-      PushButton(
+      OsmiumButton(
         controlSize: ControlSize.regular,
         secondary: secondary,
         onPressed: _busy ? null : action,

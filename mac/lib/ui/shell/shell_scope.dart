@@ -12,10 +12,11 @@ enum ShellSection {
   settings,
 }
 
-/// A sidebar destination. [deviceId] is set only for [ShellSection.peerDevice].
+/// A sidebar destination. [deviceId] is set only for [ShellSection.peerDevice],
+/// [tab] only for [ShellSection.settings].
 @immutable
 class ShellDestination {
-  const ShellDestination(this.section, {this.deviceId});
+  const ShellDestination(this.section, {this.deviceId, this.tab = 0});
 
   static const localDevice = ShellDestination(ShellSection.localDevice);
   static const connect = ShellDestination(ShellSection.connect);
@@ -23,21 +24,24 @@ class ShellDestination {
   static const gamepad = ShellDestination(ShellSection.gamepad);
   static const account = ShellDestination(ShellSection.account);
   static const settings = ShellDestination(ShellSection.settings);
+  static const hostSettings = ShellDestination(ShellSection.settings, tab: 1);
 
   const ShellDestination.peer(String id)
     : this(ShellSection.peerDevice, deviceId: id);
 
   final ShellSection section;
   final String? deviceId;
+  final int tab;
 
   @override
   bool operator ==(Object other) =>
       other is ShellDestination &&
       other.section == section &&
-      other.deviceId == deviceId;
+      other.deviceId == deviceId &&
+      other.tab == tab;
 
   @override
-  int get hashCode => Object.hash(section, deviceId);
+  int get hashCode => Object.hash(section, deviceId, tab);
 }
 
 /// What pages can ask of the main window: switch sidebar destination or open

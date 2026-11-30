@@ -4,6 +4,11 @@ import 'dart:typed_data';
 class WakeOnLanService {
   WakeOnLanService._();
 
+  static bool wakeForNetworkAccessEnabled(String pmsetOutput) => RegExp(
+    r'^\s*womp[ \t]+1[ \t\r]*$',
+    multiLine: true,
+  ).hasMatch(pmsetOutput);
+
   static Uint8List? tryParseMacAddress(String? raw) {
     if (raw == null) return null;
     final clean = raw.trim().replaceAll(RegExp(r'[:.\-\s]'), '').toUpperCase();

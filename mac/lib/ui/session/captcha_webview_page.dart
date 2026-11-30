@@ -162,7 +162,7 @@ class _CaptchaWebViewPageState extends State<CaptchaWebViewPage> {
       automaticallyImplyLeading: false,
       actions: [
         CustomToolbarItem(
-          inToolbarBuilder: (_) => PushButton(
+          inToolbarBuilder: (_) => OsmiumButton(
             controlSize: ControlSize.regular,
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('取消'),

@@ -1,10 +1,12 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 
 import '../../core/constants/osmium_constants.dart';
 import '../../core/models/account_models.dart';
 import '../../core/models/device_identity.dart';
+import '../signaling/local_proxy_policy.dart';
 import '../storage/secure_storage_service.dart';
 
 class AccountService {
@@ -28,6 +30,13 @@ class AccountService {
             validateStatus: (_) => true,
           ),
         );
+  }
+
+  void useProxyPolicy(LocalProxyPolicy policy) {
+    final adapter = _dio.httpClientAdapter;
+    if (adapter is IOHttpClientAdapter) {
+      adapter.createHttpClient = policy.createClient;
+    }
   }
 
   static const _oauthPlatform = 'macos';

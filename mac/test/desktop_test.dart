@@ -67,6 +67,8 @@ void main() {
       swapMouseButtons: true,
       relayOnly: true,
       hiddenSidebarDeviceIds: ['123456789'],
+      requireApprovalDialog: true,
+      useFixedAccessCode: true,
     );
     final restored = OsmiumSettings.fromJson(original.toJson());
     expect(restored.toJson(), original.toJson());
@@ -75,7 +77,7 @@ void main() {
   testWidgets('desktop sidebar opens the connect and settings pages', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(900, 580));
+    await tester.binding.setSurfaceSize(const Size(760, 520));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final service = AccountService(SecureStorageService());
     final signaling = SignalingClient();
@@ -89,10 +91,19 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('设备码'), findsOneWidget);
+    expect(find.text('开始远程协助'), findsOneWidget);
     await tester.tap(find.text('开始协助').first);
     await tester.pumpAndSettle();
     expect(find.text('最近连接'), findsOneWidget);
+    expect(find.text('允许远程控制'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('设备码')).dy,
+      lessThan(tester.getTopLeft(find.text('伙伴设备')).dy),
+    );
+    expect(
+      tester.getTopLeft(find.text('伙伴设备')).dy,
+      lessThan(tester.getTopLeft(find.text('最近连接')).dy),
+    );
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
     expect(find.text('串流时防止睡眠'), findsOneWidget);

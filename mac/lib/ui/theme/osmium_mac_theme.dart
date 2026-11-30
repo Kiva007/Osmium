@@ -43,11 +43,14 @@ class OsmiumMacTheme {
   static Color divider(BuildContext context) =>
       isDark(context) ? const Color(0x14FFFFFF) : const Color(0x0F000000);
 
-  static Color secondaryText(BuildContext context) =>
-      MacosColors.secondaryLabelColor.resolveFrom(context);
+  // Follow the in-app appearance, not the system one.
+  static Color secondaryText(BuildContext context) => isDark(context)
+      ? MacosColors.secondaryLabelColor.darkColor
+      : MacosColors.secondaryLabelColor.color;
 
-  static Color tertiaryText(BuildContext context) =>
-      MacosColors.tertiaryLabelColor.resolveFrom(context);
+  static Color tertiaryText(BuildContext context) => isDark(context)
+      ? MacosColors.tertiaryLabelColor.darkColor
+      : MacosColors.tertiaryLabelColor.color;
 
   /// Live numbers (RTT, FPS, bitrate, device IDs) must not jitter in width.
   static const tabular = [FontFeature.tabularFigures()];

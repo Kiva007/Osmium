@@ -53,7 +53,7 @@ class _AccountPageState extends ConsumerState<AccountPage> {
     super.dispose();
   }
 
-  Widget _button(String label, VoidCallback? action) => PushButton(
+  Widget _button(String label, VoidCallback? action) => OsmiumButton(
     controlSize: ControlSize.regular,
     secondary: true,
     onPressed: _busy ? null : action,
@@ -156,7 +156,7 @@ class _AccountPageState extends ConsumerState<AccountPage> {
             title: '设置两步验证',
             width: 400,
             actions: [
-              PushButton(
+              OsmiumButton(
                 controlSize: ControlSize.large,
                 onPressed: () => Navigator.of(ctx).pop(),
                 child: const Text('继续'),
@@ -169,7 +169,7 @@ class _AccountPageState extends ConsumerState<AccountPage> {
                   color: const Color(0xFFFFFFFF),
                   child: QrImageView(data: uri, size: 200),
                 ),
-                PushButton(
+                OsmiumButton(
                   controlSize: ControlSize.regular,
                   secondary: true,
                   child: const Text('复制设定密钥'),
@@ -333,7 +333,7 @@ class _AccountPageState extends ConsumerState<AccountPage> {
         builder: (ctx) => OsmiumSheet(
           title: '黑名单',
           actions: [
-            PushButton(
+            OsmiumButton(
               controlSize: ControlSize.regular,
               onPressed: () => Navigator.of(ctx).pop(),
               child: const Text('关闭'),
@@ -346,7 +346,7 @@ class _AccountPageState extends ConsumerState<AccountPage> {
                 SettingsRow(
                   title:
                       '${item['blocked_username'] ?? item['blocked_user_id'] ?? '—'}',
-                  trailing: PushButton(
+                  trailing: OsmiumButton(
                     controlSize: ControlSize.regular,
                     secondary: true,
                     onPressed: item['blocked_user_id'] is String
@@ -476,13 +476,13 @@ class _AccountPageState extends ConsumerState<AccountPage> {
         builder: (ctx) => OsmiumSheet(
           title: '登录密钥',
           actions: [
-            PushButton(
+            OsmiumButton(
               controlSize: ControlSize.regular,
               secondary: true,
               onPressed: () => Navigator.of(ctx).pop(),
               child: const Text('关闭'),
             ),
-            PushButton(
+            OsmiumButton(
               controlSize: ControlSize.regular,
               onPressed: account.hasEmail
                   ? () => Navigator.of(ctx).pop('')
@@ -497,7 +497,7 @@ class _AccountPageState extends ConsumerState<AccountPage> {
                 SettingsRow(
                   title: key.name,
                   caption: key.keyPrefix,
-                  trailing: PushButton(
+                  trailing: OsmiumButton(
                     controlSize: ControlSize.regular,
                     secondary: true,
                     onPressed: () => Navigator.of(ctx).pop(key.id),
@@ -543,7 +543,7 @@ class _AccountPageState extends ConsumerState<AccountPage> {
         builder: (ctx) => OsmiumSheet(
           title: '保存登录密钥',
           actions: [
-            PushButton(
+            OsmiumButton(
               controlSize: ControlSize.regular,
               onPressed: () async {
                 await Clipboard.setData(

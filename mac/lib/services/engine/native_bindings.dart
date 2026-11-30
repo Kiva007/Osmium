@@ -416,6 +416,90 @@ class NativeBindings {
   }
 
   final DynamicLibrary _lib;
+
+  late final deriveHostMaterial = _lib
+      .lookupFunction<
+        Int32 Function(
+          Pointer<Void>,
+          Pointer<Uint8>,
+          Int32,
+          Pointer<Uint8>,
+          Pointer<Uint8>,
+          Int32,
+          Pointer<Utf8>,
+          Pointer<Uint8>,
+          Pointer<Uint8>,
+        ),
+        int Function(
+          Pointer<Void>,
+          Pointer<Uint8>,
+          int,
+          Pointer<Uint8>,
+          Pointer<Uint8>,
+          int,
+          Pointer<Utf8>,
+          Pointer<Uint8>,
+          Pointer<Uint8>,
+        )
+      >('OsmiumMac_DeriveHostMaterial');
+  late final setHostRole = _lib
+      .lookupFunction<
+        Void Function(Pointer<Void>),
+        void Function(Pointer<Void>)
+      >('OsmiumMac_SetHostRole');
+  late final startHost = _lib
+      .lookupFunction<
+        Int32 Function(
+          Pointer<Void>,
+          Pointer<Uint8>,
+          Int32,
+          Int32,
+          Pointer<Pointer<Void>>,
+        ),
+        int Function(
+          Pointer<Void>,
+          Pointer<Uint8>,
+          int,
+          int,
+          Pointer<Pointer<Void>>,
+        )
+      >('OsmiumMac_StartHost');
+  late final hostStatus = _lib
+      .lookupFunction<
+        Int32 Function(Pointer<Void>),
+        int Function(Pointer<Void>)
+      >('OsmiumMac_HostStatus');
+  late final cancelHostTransport = _lib
+      .lookupFunction<
+        Void Function(Pointer<Void>),
+        void Function(Pointer<Void>)
+      >('OsmiumMac_CancelHostTransport');
+  late final stopHost = _lib
+      .lookupFunction<
+        Void Function(Pointer<Void>),
+        void Function(Pointer<Void>)
+      >('OsmiumMac_StopHost');
+  late final sendHostAux = _lib
+      .lookupFunction<
+        Int32 Function(Pointer<Void>, Pointer<Uint8>, Int32),
+        int Function(Pointer<Void>, Pointer<Uint8>, int)
+      >('OsmiumMac_SendHostAux');
+  late final pollHostAux = _lib
+      .lookupFunction<
+        Int32 Function(Pointer<Void>, Pointer<Uint8>, Int32),
+        int Function(Pointer<Void>, Pointer<Uint8>, int)
+      >('OsmiumMac_PollHostAux');
+  late final pollHostGamepad = _lib
+      .lookupFunction<
+        Int32 Function(Pointer<Void>, Pointer<Uint8>, Int32),
+        int Function(Pointer<Void>, Pointer<Uint8>, int)
+      >('OsmiumMac_PollHostGamepad');
+  late final attachHostAudio = _lib
+      .lookupFunction<
+        Void Function(Pointer<Void>, Pointer<Void>),
+        void Function(Pointer<Void>, Pointer<Void>)
+      >('OsmiumMac_AttachHostAudio');
+
   late final int Function(int) isHardwareDecodeSupported;
 
   static NativeBindings? _instance;

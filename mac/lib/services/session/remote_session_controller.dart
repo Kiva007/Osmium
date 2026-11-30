@@ -4,21 +4,22 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 
 import '../../core/constants/osmium_constants.dart';
 import '../../core/input/hid_key_map.dart';
 import '../../core/models/account_models.dart';
 import '../../core/models/device_identity.dart';
+import '../../core/models/gamepad_mapping.dart';
 import '../../core/models/host_status.dart';
 import '../../core/models/osmium_settings.dart';
 import '../engine/osmium_engine.dart';
 import '../engine/platform_bridge.dart';
 import '../signaling/signaling_client.dart';
 import 'aux_channel.dart';
+import 'relay_packets.dart';
+import 'session_clipboard.dart';
 
 enum SessionPhase {
   idle,
@@ -172,6 +173,7 @@ class RemoteSessionController extends ChangeNotifier {
     this.solveCaptcha,
     this.refreshAuthToken,
     this.onDesktopWallpaperReceived,
+    this.isSessionFocused,
     OsmiumEngine Function()? isolateEngineFactory,
     TransportOpRunner? transportOpRunner,
     EngineOpRunner? engineOpRunner,
@@ -186,6 +188,7 @@ class RemoteSessionController extends ChangeNotifier {
 
   final ConnectCaptchaSolver? solveCaptcha;
   final Future<String?> Function()? refreshAuthToken;
+  final bool Function()? isSessionFocused;
   final void Function(String deviceId, Uint8List wallpaperBytes)?
   onDesktopWallpaperReceived;
   final OsmiumEngine Function() _isolateEngineFactory;
@@ -239,6 +242,13 @@ class RemoteSessionController extends ChangeNotifier {
 
   bool _micEnabled = false;
   bool get micEnabled => _micEnabled;
+  bool get canUseMic =>
+      !_viewOnly &&
+      !viewOnlyLocked &&
+      !_cancelling &&
+      _sessionHandle != null &&
+      (_hostStatus.platform != 'macos' || _hostStatus.micPlayback);
+  bool get canSendFiles => !_viewOnly && _auxChannel?.canSendFile == true;
 
   bool _pointerCaptureActive = false;
   bool get pointerCaptureActive => _pointerCaptureActive;
@@ -247,7 +257,8 @@ class RemoteSessionController extends ChangeNotifier {
   bool get viewOnly => _viewOnly;
 
   /// The host granted this session view-only, so input can't be turned back on.
-  bool get viewOnlyLocked => _request?.viewOnly ?? false;
+  bool get viewOnlyLocked =>
+      _request?.viewOnly == true || !_hostStatus.inputAllowed;
 
   AuxTransferProgressEvent? _lastTransferProgress;
   AuxTransferProgressEvent? get lastTransferProgress => _lastTransferProgress;
@@ -276,7 +287,9 @@ class RemoteSessionController extends ChangeNotifier {
   final _gamepads = <int, NativeGamepadEvent>{};
   StreamSubscription<(String, String)>? _sessionEndSub;
   StreamSubscription<String>? _sessionEstablishedSub;
+  SessionClipboard? _clipboard;
   StreamSubscription<String>? _auxClipSub;
+  StreamSubscription<Uint8List>? _auxImageSub;
   StreamSubscription<List<String>>? _auxFilesSub;
   StreamSubscription<Uint8List>? _auxWallpaperSub;
   StreamSubscription<AuxTransferProgressEvent>? _auxProgressSub;
@@ -370,6 +383,7 @@ class RemoteSessionController extends ChangeNotifier {
     _request = req;
     _hostName = req.targetDeviceName;
     _viewOnly = req.viewOnly;
+    _hostStatus = const HostSessionStatusDto();
     _errorMessage = null;
     _pendingCaptcha = null;
     _hasReceivedFirstFrame = false;
@@ -1035,39 +1049,7 @@ class RemoteSessionController extends ChangeNotifier {
     required String relayPath,
     required String sessionId,
     required String relayToken,
-  }) {
-    final trimmed = relayPath.trim();
-    final query = {
-      'sessionId': sessionId,
-      'role': 'client',
-      'token': relayToken,
-      'flow': '1',
-    };
-    if (trimmed.startsWith('wss://') ||
-        trimmed.startsWith('ws://') ||
-        trimmed.startsWith('https://') ||
-        trimmed.startsWith('http://')) {
-      final parsed = Uri.parse(trimmed);
-      final wsScheme = (parsed.scheme == 'http' || parsed.scheme == 'ws')
-          ? 'ws'
-          : 'wss';
-      final normalizedPath = parsed.path.isEmpty || parsed.path == '/'
-          ? '/relay'
-          : parsed.path;
-      return parsed.replace(
-        scheme: wsScheme,
-        path: normalizedPath,
-        queryParameters: query,
-      );
-    }
-    final baseUri = Uri.parse(
-      SignalingClient.normalizeServerUrl(signaling.serverUrl),
-    );
-    final normalizedPath = trimmed.isEmpty
-        ? '/relay'
-        : (trimmed.startsWith('/') ? trimmed : '/$trimmed');
-    return baseUri.replace(path: normalizedPath, queryParameters: query);
-  }
+  }) => buildRelayUri(signaling.serverUrl, relayPath, sessionId, relayToken);
 
   Future<bool> _connectCloudRelay({
     required String sessionId,
@@ -1083,7 +1065,8 @@ class RemoteSessionController extends ChangeNotifier {
         relayToken: relayToken,
       );
 
-      final ws = await WebSocket.connect(relayUri.toString())
+      final ws = await signaling
+          .connectSocket(relayUri)
           .timeout(const Duration(seconds: 8));
       if (aborted() || _transportHandle == null) {
         await ws.close();
@@ -1177,21 +1160,10 @@ class RemoteSessionController extends ChangeNotifier {
 
   void _flushRelayOutgoing(WebSocket ws, Pointer<Void> transport) {
     if (ws.readyState != WebSocket.open) return;
-
-    final batch = BytesBuilder(copy: false);
-    var count = 0;
-    while (count < 48) {
-      final pkt = engine.pollRelayOutgoing(transport);
-      if (pkt == null || pkt.isEmpty) break;
-      final hdr = ByteData(2)..setUint16(0, pkt.length, Endian.little);
-      batch.add(hdr.buffer.asUint8List());
-      batch.add(pkt);
-      count++;
-      if (batch.length >= 32 * 1024) break;
-    }
-    if (batch.length > 0) {
+    final batch = pollRelayBatch(engine, transport);
+    if (batch != null) {
       try {
-        ws.add(batch.takeBytes());
+        ws.add(batch);
       } catch (_) {}
     }
   }
@@ -1312,7 +1284,8 @@ class RemoteSessionController extends ChangeNotifier {
         relayToken: relayToken,
       );
 
-      final ws = await WebSocket.connect(relayUri.toString())
+      final ws = await signaling
+          .connectSocket(relayUri)
           .timeout(const Duration(seconds: 8));
       final audioAddr = audioTransport.address;
       if (aborted() || _audioTransportHandle?.address != audioAddr) {
@@ -1387,25 +1360,50 @@ class RemoteSessionController extends ChangeNotifier {
     }
   }
 
+  void _publishAuxSettings() {
+    _auxChannel?.sendFeatureConfig(
+      sharedClipboard: !_viewOnly && _settings.sharedClipboardEnabled,
+      fileTransfer: !_viewOnly && _settings.fileTransferEnabled,
+      direction: _settings.fileTransferDirection,
+    );
+  }
+
   void _setupRuntimePipelines() {
+    _clipboard?.dispose();
     _auxChannel?.dispose();
-    _auxChannel = AuxTransferChannel(
+    final aux = _auxChannel = AuxTransferChannel(
       sendRaw: (bytes) => engine.sendAuxData(_sessionHandle, bytes),
       reliableUnderlyingTransport: _reliableAuxTransport,
     );
-    _auxChannel!.sendFeatureConfig(
-      sharedClipboard: _settings.sharedClipboardEnabled,
-      fileTransfer: _settings.fileTransferEnabled,
+    _publishAuxSettings();
+    _clipboard = SessionClipboard(
+      platform: platformBridge,
+      channel: aux,
+      canShare: () => _hasReceivedFirstFrame && !_viewOnly && !_cancelling,
+      canWatch: () => isSessionFocused?.call() == true,
     );
 
-    _auxClipSub = _auxChannel!.clipboardTextStream.listen((text) {
-      if (_settings.sharedClipboardEnabled && text.isNotEmpty) {
-        Clipboard.setData(ClipboardData(text: text));
+    Future<void> receiveClipboard(Object value) async {
+      if (!_viewOnly &&
+          !_cancelling &&
+          _settings.sharedClipboardEnabled &&
+          await platformBridge.writeSessionClipboard(value) &&
+          identical(_auxChannel, aux)) {
         _emitToast('已同步远端剪贴板');
       }
-    });
+    }
 
-    _auxFilesSub = _auxChannel!.filesReceivedStream.listen((paths) {
+    _auxClipSub = aux.clipboardTextStream.listen(receiveClipboard);
+    _auxImageSub = aux.clipboardImageStream.listen(receiveClipboard);
+    _auxFilesSub = aux.filesReceivedStream.listen((paths) {
+      if (_viewOnly ||
+          _cancelling ||
+          !_settings.fileTransferEnabled ||
+          _settings.fileTransferDirection ==
+              FileTransferDirection.controllerToHost) {
+        return;
+      }
+      unawaited(platformBridge.writeSessionClipboard(paths));
       lastReceivedFile = paths.firstOrNull;
       _emitToast('已接收${paths.length}个文件');
     });
@@ -1424,6 +1422,9 @@ class RemoteSessionController extends ChangeNotifier {
 
     _nativeInputSub?.cancel();
     _nativeInputSub = platformBridge.events.listen(_handleNativeInput);
+    if (_settings.captureSystemKeys && !_viewOnly) {
+      unawaited(platformBridge.setSystemKeyCapture(true));
+    }
 
     _sessionEndSub?.cancel();
     _sessionEndSub = signaling.sessionEndedStream.listen((evt) {
@@ -1472,6 +1473,19 @@ class RemoteSessionController extends ChangeNotifier {
                   next.streamWidth != _hostStatus.streamWidth ||
                   next.streamHeight != _hostStatus.streamHeight;
               _hostStatus = next;
+              if (!canUseMic && _micEnabled) _setMic(false);
+              if (!next.inputAllowed && !_viewOnly) {
+                releaseHeldInput();
+                _viewOnly = true;
+                _publishAuxSettings();
+                if (_pointerCaptureActive) unawaited(togglePointerCapture());
+                if (_settings.captureSystemKeys) {
+                  unawaited(platformBridge.setSystemKeyCapture(false));
+                }
+                for (final pad in _gamepads.keys) {
+                  _sendGamepad(pad, null);
+                }
+              }
               _virtualSpeaker = next.virtualSpeakerActive;
               if (sizeChanged &&
                   next.streamWidth > 0 &&
@@ -1485,7 +1499,9 @@ class RemoteSessionController extends ChangeNotifier {
             } catch (_) {}
             break;
           case 3: // AuxData
+            final previousFilePolicy = canSendFiles;
             _auxChannel?.handleIncomingPacket(ev.payload);
+            if (previousFilePolicy != canSendFiles) notifyListeners();
             break;
           case 6: // HostTextFocus
             final next = HostTextFocus.fromBytes(ev.payload);
@@ -1595,18 +1611,37 @@ class RemoteSessionController extends ChangeNotifier {
   }
 
   void _sendGamepad(int index, NativeGamepadEvent? state) {
+    if (state != null && index != 0 && !_settings.multiController) return;
+    final (
+      mask,
+      lx,
+      ly,
+      rx,
+      ry,
+      lt,
+      rt,
+    ) = GamepadMapping(_settings.bindingsForGamepad(state?.profile ?? ''))
+        .apply(
+          mask: state?.buttonsMask ?? 0,
+          lx: state?.leftThumbX ?? 0,
+          ly: state?.leftThumbY ?? 0,
+          rx: state?.rightThumbX ?? 0,
+          ry: state?.rightThumbY ?? 0,
+          lt: state?.leftTrigger ?? 0,
+          rt: state?.rightTrigger ?? 0,
+        );
     // Windows sends SDL stick coordinates, where positive Y points down.
     engine.sendGamepad(
       _sessionHandle,
       controllerIndex: index,
       connected: state != null,
-      buttonsMask: state?.buttonsMask ?? 0,
-      leftTrigger: state?.leftTrigger ?? 0,
-      rightTrigger: state?.rightTrigger ?? 0,
-      leftThumbX: state?.leftThumbX ?? 0,
-      leftThumbY: -(state?.leftThumbY ?? 0),
-      rightThumbX: state?.rightThumbX ?? 0,
-      rightThumbY: -(state?.rightThumbY ?? 0),
+      buttonsMask: mask,
+      leftTrigger: lt,
+      rightTrigger: rt,
+      leftThumbX: lx,
+      leftThumbY: -ly,
+      rightThumbX: rx,
+      rightThumbY: -ry,
     );
   }
 
@@ -1770,7 +1805,27 @@ class RemoteSessionController extends ChangeNotifier {
   }
 
   void applySettings(OsmiumSettings next, {bool updateVideo = false}) {
+    if (_settings.captureSystemKeys != next.captureSystemKeys &&
+        _sessionHandle != null) {
+      unawaited(
+        platformBridge.setSystemKeyCapture(
+          next.captureSystemKeys && !_viewOnly,
+        ),
+      );
+    }
+    final auxChanged =
+        _settings.sharedClipboardEnabled != next.sharedClipboardEnabled ||
+        _settings.fileTransferEnabled != next.fileTransferEnabled ||
+        _settings.fileTransferDirection != next.fileTransferDirection;
+    final multiControllerChanged =
+        _settings.multiController != next.multiController;
     _settings = next;
+    if (auxChanged) _publishAuxSettings();
+    if (multiControllerChanged && !_viewOnly) {
+      for (final pad in _gamepads.entries.where((entry) => entry.key != 0)) {
+        _sendGamepad(pad.key, next.multiController ? pad.value : null);
+      }
+    }
     if (updateVideo && _sessionHandle != null) {
       engine.updateVideoParams(
         _sessionHandle,
@@ -1810,21 +1865,31 @@ class RemoteSessionController extends ChangeNotifier {
   }
 
   Future<void> toggleMicPassthrough() async {
-    if (!_micEnabled) {
+    if (!canUseMic) return;
+    final enabled = !_micEnabled;
+    if (enabled) {
+      final session = _sessionHandle;
       final granted = await platformBridge.requestMicrophonePermission();
+      if (!canUseMic || _sessionHandle != session || _disposed) return;
       if (!granted) {
         _emitToast('请授予麦克风权限');
         return;
       }
     }
-    _micEnabled = !_micEnabled;
-    engine.setVirtualAudio(
-      _sessionHandle,
-      virtualSpeaker: _virtualSpeaker,
-      virtualMic: _micEnabled,
-    );
-    engine.setMicCaptureEnabled(_sessionHandle, _micEnabled);
+    _setMic(enabled);
     notifyListeners();
+  }
+
+  void _setMic(bool enabled) {
+    _micEnabled = enabled;
+    if (_hostStatus.platform != 'macos') {
+      engine.setVirtualAudio(
+        _sessionHandle,
+        virtualSpeaker: _virtualSpeaker,
+        virtualMic: enabled,
+      );
+    }
+    engine.setMicCaptureEnabled(_sessionHandle, enabled);
   }
 
   Future<void> togglePointerCapture() async {
@@ -1843,7 +1908,14 @@ class RemoteSessionController extends ChangeNotifier {
   void toggleViewOnly() {
     if (viewOnlyLocked) return;
     _viewOnly = !_viewOnly;
-    if (_viewOnly) releaseHeldInput();
+    _publishAuxSettings();
+    if (_viewOnly) {
+      releaseHeldInput();
+      if (_micEnabled) _setMic(false);
+    }
+    if (_settings.captureSystemKeys) {
+      unawaited(platformBridge.setSystemKeyCapture(!_viewOnly));
+    }
     for (final pad in _gamepads.entries) {
       _sendGamepad(pad.key, _viewOnly ? null : pad.value);
     }
@@ -1871,19 +1943,16 @@ class RemoteSessionController extends ChangeNotifier {
   }
 
   Future<void> pushLocalClipboard() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = data?.text ?? '';
-    if (text.isEmpty) {
-      _emitToast('剪贴板为空');
-      return;
+    if (_auxChannel?.canSendClipboard != true || _viewOnly) return;
+    final clipboard = _clipboard;
+    final sent = await clipboard?.push();
+    if (identical(_clipboard, clipboard) && !_viewOnly) {
+      _emitToast(sent == true ? '已发送到远端剪贴板' : '无可发送的剪贴板内容');
     }
-    _auxChannel?.sendClipboardText(text);
-    _emitToast('已发送到远端剪贴板');
   }
 
-  Future<void> sendFile(File file) async {
-    if (_auxChannel == null) return;
-    await _auxChannel!.sendFile(file);
+  Future<void> sendFiles(List<String> paths) async {
+    if (canSendFiles && !_cancelling) await _auxChannel?.sendFiles(paths);
   }
 
   Future<void> disconnect({
@@ -1901,6 +1970,9 @@ class RemoteSessionController extends ChangeNotifier {
   }
 
   Future<void> _cleanupNative({required bool notifySignaling}) async {
+    _clipboard?.dispose();
+    _clipboard = null;
+    if (_micEnabled) _setMic(false);
     _eventPollTimer?.cancel();
     _eventPollTimer = null;
     _textFocusTimer?.cancel();
@@ -1918,6 +1990,9 @@ class RemoteSessionController extends ChangeNotifier {
     _audioTransportConnected = false;
     _audioTransportAttached = false;
 
+    if (_nativeInputSub != null) {
+      await platformBridge.setSystemKeyCapture(false);
+    }
     await _nativeInputSub?.cancel();
     _nativeInputSub = null;
     _gamepads.clear();
@@ -1927,6 +2002,8 @@ class RemoteSessionController extends ChangeNotifier {
     _sessionEstablishedSub = null;
     await _auxClipSub?.cancel();
     _auxClipSub = null;
+    await _auxImageSub?.cancel();
+    _auxImageSub = null;
     await _auxFilesSub?.cancel();
     _auxFilesSub = null;
     await _auxWallpaperSub?.cancel();

@@ -5,6 +5,9 @@ import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/models/osmium_settings.dart' show FileTransferDirection;
+import 'clipboard_image.dart';
+
 enum AuxTransferType {
   clipboardText(1),
   clipboardImage(2),
@@ -107,7 +110,10 @@ class AuxTransferChannel {
   AuxTransferChannel({
     required bool Function(Uint8List data) sendRaw,
     bool reliableUnderlyingTransport = false,
-  }) : _startRetransmitMs = reliableUnderlyingTransport ? 600 : 200,
+    bool isHost = false,
+  }) : _isHost = isHost,
+       _nextId = isHost ? 2 : 1,
+       _startRetransmitMs = reliableUnderlyingTransport ? 600 : 200,
        _chunkRetransmitMs = reliableUnderlyingTransport ? 600 : 140,
        _maxBurst = reliableUnderlyingTransport ? 20 : 10 {
     _sendRaw = sendRaw;
@@ -135,8 +141,37 @@ class AuxTransferChannel {
   final int _chunkRetransmitMs;
   final int _maxBurst;
   Timer? _pumpTimer;
-  int _nextId = 1;
+  final bool _isHost;
+  int _nextId;
   int _configSeq = 0;
+  int _lastPeerConfigSeq = -1;
+  Uint8List? _featureConfig;
+  int _nextConfigSendMs = 0;
+  bool? _hostAllowsFiles;
+  bool _peerClipboard = false;
+  bool _peerFiles = false;
+  FileTransferDirection _fileDirection = FileTransferDirection.bidirectional;
+  int _peerMaxFileBytes = 0;
+  int _peerMaxClipBytes = 0;
+
+  bool get canSendClipboard =>
+      _clipboardEnabled && (!_isHost || _peerClipboard);
+  bool get canSendFile =>
+      !_disposed &&
+      _fileEnabled &&
+      (_isHost
+          ? _peerFiles &&
+                _fileDirection != FileTransferDirection.controllerToHost
+          : _hostAllowsFiles != false &&
+                _fileDirection != FileTransferDirection.hostToController);
+  bool get canAutomaticallySendFile =>
+      canSendFile && (_isHost || _hostAllowsFiles == true);
+  bool get _canReceiveFile =>
+      _fileEnabled &&
+      (_isHost
+          ? _peerFiles &&
+                _fileDirection != FileTransferDirection.hostToController
+          : _fileDirection != FileTransferDirection.controllerToHost);
   bool _clipboardEnabled = false;
   bool _fileEnabled = false;
   int _maxFileBytes = 512 * 1024 * 1024;
@@ -145,7 +180,10 @@ class AuxTransferChannel {
 
   final Map<int, _OutgoingTransfer> _outgoing = {};
   final Map<int, _IncomingTransfer> _incoming = {};
+  final Map<int, (int, int)> _finished = {};
 
+  final _clipboardImageCtrl = StreamController<Uint8List>.broadcast();
+  Stream<Uint8List> get clipboardImageStream => _clipboardImageCtrl.stream;
   final _clipboardTextCtrl = StreamController<String>.broadcast();
   final _filesReceivedCtrl = StreamController<List<String>>.broadcast();
   final _desktopWallpaperCtrl = StreamController<Uint8List>.broadcast();
@@ -159,60 +197,160 @@ class AuxTransferChannel {
   void sendFeatureConfig({
     required bool sharedClipboard,
     required bool fileTransfer,
+    FileTransferDirection direction = FileTransferDirection.bidirectional,
     int maxFileMb = 512,
     int maxClipMb = 16,
   }) {
     if (_disposed) return;
     _clipboardEnabled = sharedClipboard;
     _fileEnabled = fileTransfer;
+    if (!_isHost) _fileDirection = direction;
     _maxFileBytes = maxFileMb.clamp(1, 8192) * 1024 * 1024;
     _maxClipBytes = maxClipMb.clamp(1, 64) * 1024 * 1024;
+    _pruneTransfers();
+    if (_isHost) return;
     _configSeq++;
     final bd = ByteData(12);
     bd.setUint8(0, _kindFeatureConfig);
     bd.setUint32(1, _configSeq, Endian.little);
     bd.setUint8(5, sharedClipboard ? 1 : 0);
     bd.setUint8(6, fileTransfer ? 1 : 0);
-    bd.setUint8(7, 2); // Bidirectional
+    bd.setUint8(7, direction.index);
     bd.setUint16(8, maxFileMb.clamp(1, 8192), Endian.little);
     bd.setUint16(10, maxClipMb.clamp(1, 64), Endian.little);
-    _sendRaw(bd.buffer.asUint8List());
+    _featureConfig = bd.buffer.asUint8List();
+    _sendFeatureConfig(DateTime.now().millisecondsSinceEpoch, 500);
   }
 
-  void sendClipboardText(String text) {
-    if (_disposed || !_clipboardEnabled || text.isEmpty) return;
+  void _pruneTransfers() {
+    bool allowed(AuxTransferType type, bool filesAllowed) => switch (type) {
+      AuxTransferType.clipboardText ||
+      AuxTransferType.clipboardImage => canSendClipboard,
+      AuxTransferType.fileBatch => filesAllowed,
+      AuxTransferType.desktopWallpaper => true,
+    };
+    _incoming.removeWhere(
+      (_, transfer) => !allowed(transfer.type, _canReceiveFile),
+    );
+    _outgoing.removeWhere(
+      (_, transfer) => !allowed(transfer.type, canSendFile),
+    );
+  }
+
+  void _sendFeatureConfig(int now, int interval) {
+    _nextConfigSendMs = now + interval;
+    _sendRaw(_featureConfig!);
+  }
+
+  bool sendClipboardText(String text) {
+    if (_disposed || !canSendClipboard || text.isEmpty) return false;
     final bytes = Uint8List.fromList(utf8.encode(text));
-    if (bytes.length <= _maxClipBytes) {
-      _startOutgoing(AuxTransferType.clipboardText, bytes, 1, 'clipboard.txt');
+    if (bytes.length > _maxClipBytes ||
+        (_isHost && bytes.length > _peerMaxClipBytes)) {
+      return false;
     }
+    _startOutgoing(AuxTransferType.clipboardText, bytes, 1, 'clipboard.txt');
+    return true;
   }
 
-  Future<void> sendFile(File file) async {
-    if (_disposed || !_fileEnabled || !await file.exists()) return;
-    if (await file.length() > _maxFileBytes) {
+  bool sendClipboardBmp(Uint8List bmp) {
+    if (_disposed || !canSendClipboard) return false;
+    final bytes = encodeClipboardBmp(bmp);
+    if (bytes == null ||
+        bytes.length > _maxClipBytes ||
+        (_isHost && bytes.length > _peerMaxClipBytes)) {
+      return false;
+    }
+    _startOutgoing(AuxTransferType.clipboardImage, bytes, 1, 'Image');
+    return true;
+  }
+
+  Future<void> sendFile(File file) => sendFiles([file.path]);
+
+  Future<void> sendFiles(List<String> paths) async {
+    if (_disposed || !canSendFile || paths.isEmpty) return;
+    int limit() => _isHost && _peerMaxFileBytes < _maxFileBytes
+        ? _peerMaxFileBytes
+        : _maxFileBytes;
+    final roots = <String>[];
+    final names = <String>{};
+    final entries = <Map<String, Object>>[];
+    final files = <(File, int)>[];
+    var total = 0;
+
+    Future<void> add(String path, String relative, int depth) async {
+      if (_disposed || !canSendFile) return;
+      if (entries.length >= 10000 || depth > 32) {
+        throw const FileSystemException('文件夹包含的项目过多');
+      }
+      final type = await FileSystemEntity.type(path, followLinks: false);
+      if (type != FileSystemEntityType.directory &&
+          type != FileSystemEntityType.file) {
+        return;
+      }
+      if (!names.add(relative.toLowerCase())) {
+        throw const FileSystemException('文件名重复');
+      }
+      final isDir = type == FileSystemEntityType.directory;
+      final size = isDir ? 0 : await File(path).length();
+      total += size;
+      if (total > limit()) throw const FileSystemException('文件过大');
+      entries.add({'rel': relative, 'size': size, 'dir': isDir});
+      if (isDir) {
+        await for (final file in Directory(path).list(followLinks: false)) {
+          await add(file.path, '$relative/${_baseName(file.path)}', depth + 1);
+          if (_disposed || !canSendFile) break;
+        }
+      } else {
+        files.add((File(path), size));
+      }
+    }
+
+    for (final path in paths) {
+      final name = _baseName(path);
+      final before = entries.length;
+      await add(path, name, 0);
+      if (entries.length > before) roots.add(name);
+    }
+    if (_disposed || !canSendFile || roots.isEmpty) return;
+    final manifest = utf8.encode(
+      jsonEncode({'roots': roots, 'items': entries}),
+    );
+    final header = ByteData(4)..setUint32(0, manifest.length, Endian.little);
+    if (4 + manifest.length + total > limit()) {
       throw const FileSystemException('文件过大');
     }
-    final raw = await file.readAsBytes();
-    final name = file.uri.pathSegments.isNotEmpty
-        ? file.uri.pathSegments.last
-        : 'file.bin';
-    // Pack Osmium single-file manifest format:
-    // [4B manifestLen][UTF-8 JSON manifest][file bytes]
-    final manifestJson = jsonEncode({
-      'entries': [
-        {'relativePath': name, 'size': raw.length, 'isDirectory': false},
-      ],
-    });
-    final manifestBytes = utf8.encode(manifestJson);
-    final builder = BytesBuilder(copy: false);
-    final hdr = ByteData(4)..setUint32(0, manifestBytes.length, Endian.little);
-    builder.add(hdr.buffer.asUint8List());
-    builder.add(manifestBytes);
-    builder.add(raw);
-    if (_disposed) return;
-    if (builder.length > _maxFileBytes) throw const FileSystemException('文件过大');
-    _startOutgoing(AuxTransferType.fileBatch, builder.takeBytes(), 1, name);
+    final builder = BytesBuilder(copy: false)
+      ..add(header.buffer.asUint8List())
+      ..add(manifest);
+    for (final (file, length) in files) {
+      if (_disposed || !canSendFile) return;
+      if (await FileSystemEntity.type(file.path, followLinks: false) !=
+              FileSystemEntityType.file ||
+          await file.length() != length) {
+        throw const FileSystemException('文件在传输前发生变化');
+      }
+      final bytes = await file
+          .openRead(0, length)
+          .fold(BytesBuilder(copy: false), (b, chunk) => b..add(chunk));
+      if (bytes.length != length) throw const FileSystemException('文件在传输前发生变化');
+      builder.add(bytes.takeBytes());
+    }
+    if (_disposed || !canSendFile || builder.length > limit()) return;
+    _startOutgoing(
+      AuxTransferType.fileBatch,
+      builder.takeBytes(),
+      roots.length,
+      roots.length == 1 ? roots.single : '${roots.length} 个项目',
+    );
   }
+
+  static String _baseName(String path) => _safeRelativePath(
+    path
+        .replaceAll('\\', '/')
+        .split('/')
+        .lastWhere((part) => part.isNotEmpty, orElse: () => ''),
+  );
 
   void _startOutgoing(
     AuxTransferType type,
@@ -257,15 +395,42 @@ class AuxTransferChannel {
     switch (kind) {
       case _kindFeatureConfig:
         if (data.length >= 12) {
-          final seq = ByteData.sublistView(data).getUint32(1, Endian.little);
+          final config = ByteData.sublistView(data);
+          final seq = config.getUint32(1, Endian.little);
+          if (_isHost && seq > _lastPeerConfigSeq) {
+            _lastPeerConfigSeq = seq;
+            _peerClipboard = data[5] != 0;
+            final direction = FileTransferDirection.values.elementAtOrNull(
+              data[7],
+            );
+            _peerFiles = data[6] != 0 && direction != null;
+            _fileDirection = direction ?? FileTransferDirection.bidirectional;
+            _peerMaxFileBytes =
+                config.getUint16(8, Endian.little) * 1024 * 1024;
+            _peerMaxClipBytes =
+                config.getUint16(10, Endian.little) * 1024 * 1024;
+            _pruneTransfers();
+          }
           final ack = ByteData(6)
             ..setUint8(0, _kindFeatureConfigAck)
             ..setUint32(1, seq, Endian.little)
-            ..setUint8(5, 1);
+            ..setUint8(5, !_isHost || _fileEnabled ? 1 : 0);
           _sendRaw(ack.buffer.asUint8List());
         }
         break;
       case _kindFeatureConfigAck:
+        if (!_isHost &&
+            data.length >= 6 &&
+            ByteData.sublistView(data).getUint32(1, Endian.little) ==
+                _configSeq) {
+          _hostAllowsFiles = data[5] != 0;
+          _nextConfigSendMs = DateTime.now().millisecondsSinceEpoch + 5000;
+          if (!canSendFile) {
+            _outgoing.removeWhere(
+              (_, tr) => tr.type == AuxTransferType.fileBatch,
+            );
+          }
+        }
         break;
       case _kindTransferStart:
         _handleTransferStart(data);
@@ -282,8 +447,22 @@ class AuxTransferChannel {
       case _kindTransferCancel:
         if (data.length >= 6) {
           final id = ByteData.sublistView(data).getUint32(1, Endian.little);
-          _outgoing.remove(id);
+          final outgoing = _outgoing.remove(id);
           _incoming.remove(id);
+          if (outgoing != null && outgoing.type == AuxTransferType.fileBatch) {
+            _progressCtrl.add(
+              AuxTransferProgressEvent(
+                isOutgoing: true,
+                type: outgoing.type,
+                summaryName: outgoing.summaryName,
+                transferredBytes: 0,
+                totalBytes: outgoing.payload.length,
+                completed: false,
+                failed: true,
+                message: '接收端未能保存文件',
+              ),
+            );
+          }
         }
         break;
     }
@@ -302,10 +481,16 @@ class AuxTransferChannel {
       _sendStartAck(id, false, 4);
       return;
     }
+    if (_finished.containsKey(id)) {
+      _sendStartAck(id, true, 0);
+      _sendTransferAck(id, _finished[id]!.$1, 0, complete: true);
+      return;
+    }
     final limit = switch (type) {
-      AuxTransferType.desktopWallpaper => 4 * 1024 * 1024,
-      AuxTransferType.clipboardText => _clipboardEnabled ? _maxClipBytes : 0,
-      AuxTransferType.fileBatch => _fileEnabled ? _maxFileBytes : 0,
+      AuxTransferType.desktopWallpaper when !_isHost => 4 * 1024 * 1024,
+      AuxTransferType.clipboardText ||
+      AuxTransferType.clipboardImage => canSendClipboard ? _maxClipBytes : 0,
+      AuxTransferType.fileBatch => _canReceiveFile ? _maxFileBytes : 0,
       _ => 0,
     };
     if (limit == 0) {
@@ -374,8 +559,14 @@ class AuxTransferChannel {
     final payload = Uint8List.sublistView(data, 13);
     if (_crc32(payload) != expectedCrc) return;
 
+    final finished = _finished[id];
+    if (finished != null) {
+      _sendTransferAck(id, finished.$1, 0, complete: true);
+      return;
+    }
     final inc = _incoming[id];
     if (inc == null ||
+        inc.baseSeq == inc.totalChunks ||
         chunkIndex >= inc.totalChunks ||
         payload.length !=
             (inc.totalBytes - chunkIndex * _chunkSize).clamp(0, _chunkSize)) {
@@ -398,9 +589,8 @@ class AuxTransferChannel {
     inc.chunksSinceAck++;
 
     if (inc.baseSeq >= inc.totalChunks) {
-      _sendTransferAck(id, inc.totalChunks, 0, complete: true);
-      _incoming.remove(id);
-      _finalizeIncoming(inc);
+      inc.ackDirty = false;
+      unawaited(_completeIncoming(inc));
     } else if (inc.chunksSinceAck >= 6 || now - inc.lastAckSentMs >= 25) {
       _sendTransferAck(id, inc.baseSeq, _buildSackMask(inc), complete: false);
       inc.ackDirty = false;
@@ -468,16 +658,47 @@ class AuxTransferChannel {
     }
   }
 
-  Future<void> _finalizeIncoming(_IncomingTransfer inc) async {
+  Future<void> _completeIncoming(_IncomingTransfer inc) async {
+    final saved = await _finalizeIncoming(inc);
+    if (!_stillReceiving(inc)) return;
+    _incoming.remove(inc.id);
+    if (!saved) {
+      final cancel = ByteData(6)
+        ..setUint8(0, _kindTransferCancel)
+        ..setUint32(1, inc.id, Endian.little)
+        ..setUint8(5, 4); // IoError
+      _sendRaw(cancel.buffer.asUint8List());
+      return;
+    }
+    if (_finished.length >= 256) _finished.remove(_finished.keys.first);
+    _finished[inc.id] = (
+      inc.totalChunks,
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    _sendTransferAck(inc.id, inc.totalChunks, 0, complete: true);
+  }
+
+  bool _stillReceiving(_IncomingTransfer inc) =>
+      !_disposed && identical(_incoming[inc.id], inc);
+
+  Future<bool> _finalizeIncoming(_IncomingTransfer inc) async {
     final bytes = inc.assembled.takeBytes();
     if (inc.type == AuxTransferType.clipboardText) {
       final text = utf8.decode(bytes, allowMalformed: true);
-      if (text.isNotEmpty) {
+      if (!_disposed && canSendClipboard && text.isNotEmpty) {
         _clipboardTextCtrl.add(text);
+        return true;
+      }
+    } else if (inc.type == AuxTransferType.clipboardImage) {
+      final bmp = decodeClipboardBmp(bytes);
+      if (!_disposed && canSendClipboard && bmp != null) {
+        _clipboardImageCtrl.add(bmp);
+        return true;
       }
     } else if (inc.type == AuxTransferType.desktopWallpaper) {
       if (bytes.isNotEmpty && bytes.length == inc.totalBytes) {
         _desktopWallpaperCtrl.add(bytes);
+        return true;
       }
     } else if (inc.type == AuxTransferType.fileBatch && bytes.length >= 4) {
       try {
@@ -487,60 +708,102 @@ class AuxTransferChannel {
           final manifest = jsonDecode(
             utf8.decode(bytes.sublist(4, 4 + manifestLen)),
           ) as Map<String, dynamic>;
-          final entries = (manifest['entries'] as List<dynamic>? ?? const []);
+          final entries = (manifest['items'] ?? manifest['entries']) as List;
+          final files = <(String, int, int, bool)>[];
+          final names = <String>{};
+          var offset = 4 + manifestLen;
+          for (final item in entries.cast<Map<String, dynamic>>()) {
+            final path = _safeRelativePath(
+              (item['rel'] ?? item['relativePath']) as String,
+            );
+            final size = item['size'] as int;
+            final isDir = (item['dir'] ?? item['isDirectory']) == true;
+            if (size < 0 ||
+                size > bytes.length - offset ||
+                (isDir && size != 0) ||
+                !names.add(path)) {
+              throw const FormatException('Invalid file batch');
+            }
+            files.add((path, offset, offset + size, isDir));
+            offset += size;
+          }
+          if (offset != bytes.length ||
+              files.isEmpty ||
+              !_stillReceiving(inc)) {
+            return false;
+          }
           final dir = await getApplicationDocumentsDirectory();
+          if (!_stillReceiving(inc)) return false;
           final outDir = Directory('${dir.path}/OsmiumReceived');
           await outDir.create(recursive: true);
           final batchDir = await outDir.createTemp('Transfer-');
-
-          var offset = 4 + manifestLen;
-          final savedPaths = <String>[];
-          for (final item in entries.whereType<Map<String, dynamic>>()) {
-            final rel = (item['relativePath'] ?? 'file.bin')
-                .toString()
-                .replaceAll('\\', '/');
-            final safeName = rel.split('/').last;
-            final size = (item['size'] as num?)?.toInt() ?? 0;
-            final isDir = item['isDirectory'] == true;
-            if (isDir) continue;
-            if (size < 0 || size > bytes.length - offset) break;
-            final start = offset;
-            offset += size;
-            if (safeName.isEmpty ||
-                safeName == '.' ||
-                safeName == '..' ||
-                safeName.contains('\u0000')) {
-              continue;
+          final savedPaths = <String>{};
+          try {
+            for (final (path, start, end, isDir) in files) {
+              if (!_stillReceiving(inc)) break;
+              final output = '${batchDir.path}/$path';
+              if (isDir) {
+                await Directory(output).create(recursive: true);
+              } else {
+                final file = File(output);
+                await file.parent.create(recursive: true);
+                await file.create(exclusive: true);
+                await file.writeAsBytes(
+                  Uint8List.sublistView(bytes, start, end),
+                );
+              }
+              savedPaths.add('${batchDir.path}/${path.split('/').first}');
             }
-            final outFile = File('${batchDir.path}/$safeName');
-            if (await outFile.exists()) continue;
-            await outFile.create(exclusive: true);
-            await outFile.writeAsBytes(
-              Uint8List.sublistView(bytes, start, offset),
-            );
-            savedPaths.add(outFile.path);
+          } catch (_) {
+            await batchDir.delete(recursive: true);
+            rethrow;
           }
-          if (savedPaths.isNotEmpty && !_disposed) {
-            _filesReceivedCtrl.add(savedPaths);
-            _progressCtrl.add(
-              AuxTransferProgressEvent(
-                isOutgoing: false,
-                type: AuxTransferType.fileBatch,
-                summaryName: inc.summaryName,
-                transferredBytes: inc.totalBytes,
-                totalBytes: inc.totalBytes,
-                completed: true,
-              ),
-            );
+          if (!_stillReceiving(inc)) {
+            await batchDir.delete(recursive: true);
+            return false;
           }
+          _filesReceivedCtrl.add(savedPaths.toList());
+          _progressCtrl.add(
+            AuxTransferProgressEvent(
+              isOutgoing: false,
+              type: AuxTransferType.fileBatch,
+              summaryName: inc.summaryName,
+              transferredBytes: inc.totalBytes,
+              totalBytes: inc.totalBytes,
+              completed: true,
+            ),
+          );
+          return true;
         }
-      } catch (_) {}
+      } on Exception {
+        return false;
+      } on TypeError {
+        return false;
+      }
     }
+    return false;
+  }
+
+  static String _safeRelativePath(String value) {
+    final path = value.replaceAll('\\', '/');
+    if (path.contains(':') ||
+        path.contains('\u0000') ||
+        path
+            .split('/')
+            .any((part) => part.isEmpty || part == '.' || part == '..')) {
+      throw const FormatException('Invalid transfer path');
+    }
+    return path;
   }
 
   void _pump() {
     if (_disposed) return;
     final now = DateTime.now().millisecondsSinceEpoch;
+    if (_featureConfig != null && now >= _nextConfigSendMs) {
+      _sendFeatureConfig(now, _hostAllowsFiles == null ? 500 : 5000);
+    }
+    _finished.removeWhere((_, completion) => now - completion.$2 >= 20000);
+    _incoming.removeWhere((_, tr) => now - tr.lastActivityMs >= 20000);
 
     final expiredOut = <int>[];
     for (final tr in _outgoing.values) {
@@ -584,7 +847,20 @@ class AuxTransferChannel {
       }
     }
     for (final id in expiredOut) {
-      _outgoing.remove(id);
+      final tr = _outgoing.remove(id);
+      if (tr?.type != AuxTransferType.fileBatch) continue;
+      _progressCtrl.add(
+        AuxTransferProgressEvent(
+          isOutgoing: true,
+          type: tr!.type,
+          summaryName: tr.summaryName,
+          transferredBytes: 0,
+          totalBytes: tr.payload.length,
+          completed: false,
+          failed: true,
+          message: '传输超时',
+        ),
+      );
     }
 
     for (final inc in _incoming.values) {
@@ -694,6 +970,7 @@ class AuxTransferChannel {
     _outgoing.clear();
     _incoming.clear();
     _clipboardTextCtrl.close();
+    _clipboardImageCtrl.close();
     _filesReceivedCtrl.close();
     _desktopWallpaperCtrl.close();
     _progressCtrl.close();

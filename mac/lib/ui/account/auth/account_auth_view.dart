@@ -408,7 +408,7 @@ class _AccountAuthState extends ConsumerState<AccountAuthView> {
     String label,
     VoidCallback? action, {
     bool secondary = false,
-  }) => PushButton(
+  }) => OsmiumButton(
     controlSize: ControlSize.large,
     onPressed: _busy ? null : action,
     secondary: secondary,
@@ -501,7 +501,7 @@ class _AccountAuthState extends ConsumerState<AccountAuthView> {
                   if (_oauth != null)
                     SettingsRow(
                       title: '等待浏览器授权',
-                      trailing: PushButton(
+                      trailing: OsmiumButton(
                         controlSize: ControlSize.regular,
                         onPressed: () => setState(_stopOAuth),
                         child: const Text('取消'),

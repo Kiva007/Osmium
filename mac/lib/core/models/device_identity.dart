@@ -19,6 +19,15 @@ class DeviceIdentity {
     return '$first$rest';
   }
 
+  static String generateAccessCode() {
+    const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    final random = Random.secure();
+    return List.generate(
+      6,
+      (_) => alphabet[random.nextInt(alphabet.length)],
+    ).join();
+  }
+
   static String generateDeviceSecret() {
     final rng = Random.secure();
     final bytes = List<int>.generate(32, (_) => rng.nextInt(256));

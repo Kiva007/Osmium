@@ -12,6 +12,7 @@ import '../../core/models/osmium_settings.dart';
 import '../../services/session/remote_session_controller.dart';
 import '../../state/app_controller.dart';
 import '../theme/osmium_mac_theme.dart';
+import '../widgets/osmium_card.dart';
 import '../widgets/osmium_dialogs.dart';
 import 'captcha_webview_page.dart';
 
@@ -49,6 +50,11 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
       initialSettings: app.settings,
       refreshAuthToken: app.refreshLtokenForRemoteConnect,
       onDesktopWallpaperReceived: app.saveDeviceWallpaper,
+      isSessionFocused: () =>
+          mounted &&
+          !_closing &&
+          _focus.hasFocus &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
       solveCaptcha: (challenge) async {
         if (!mounted || _closing) return false;
         final result = await Navigator.of(context).push<Map<String, dynamic>>(
@@ -264,14 +270,19 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
     unawaited(ref.read(appControllerProvider).updateSettings(settings));
   }
 
-  Future<void> _sendFile() async {
-    final selected = await FilePicker.platform.pickFiles();
-    final path = selected?.files.single.path;
-    if (_closing || !mounted || path == null) return;
+  Future<void> _sendFiles({bool directory = false}) async {
     try {
-      await _session.sendFile(File(path));
-    } catch (_) {
-      if (mounted) OsmiumToast.show(context, '发送文件失败');
+      final paths = directory
+          ? [?await FilePicker.platform.getDirectoryPath()]
+          : (await FilePicker.platform.pickFiles(allowMultiple: true))
+                    ?.paths
+                    .nonNulls
+                    .toList() ??
+                <String>[];
+      if (!mounted || _closing || paths.isEmpty) return;
+      await _session.sendFiles(paths);
+    } on FileSystemException catch (error) {
+      if (mounted) OsmiumToast.show(context, error.message);
     }
   }
 
@@ -280,6 +291,15 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
         _session.phase == SessionPhase.streaming &&
         _session.hasReceivedFirstFrame;
     final s = _session.settings;
+    final app = ref.watch(appControllerProvider);
+    final peer = app.findAccountDevice(widget.request.targetDeviceId);
+    final macHost =
+        _session.hostStatus.platform == 'macos' ||
+        (peer?.osVersion.toLowerCase().startsWith('macos') ?? false);
+    final canPower =
+        widget.request.sameAccount &&
+        peer?.allowRemotePower == true &&
+        !_session.viewOnly;
     final stats = _session.stats;
     return ColoredBox(
       color: MacosTheme.of(context).canvasColor,
@@ -376,37 +396,56 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
                           }
                         },
                 ),
+                if (!macHost)
+                  _item(
+                    'Ctrl+Alt+Del',
+                    _session.viewOnly
+                        ? null
+                        : () => _session.sendSystemAction(1),
+                  ),
                 _item(
-                  'Ctrl+Alt+Del',
-                  _session.viewOnly ? null : () => _session.sendSystemAction(1),
-                ),
-                _item(
-                  '任务管理器',
+                  macHost ? '活动监视器' : '任务管理器',
                   _session.viewOnly ? null : () => _session.sendSystemAction(2),
                 ),
               ]),
               const SizedBox(width: 6),
               _menu('系统', [
-                _item(
-                  '锁屏',
-                  _session.viewOnly ? null : () => _session.sendSystemAction(3),
-                ),
-                for (final (code, action) in [(4, '重启'), (5, '关机')])
+                if (macHost)
                   _item(
-                    action,
+                    '锁屏',
                     _session.viewOnly
                         ? null
+                        : () => _session.sendSystemAction(3),
+                  ),
+                for (final (command, label) in [
+                  ('restart', '重启'),
+                  ('shutdown', '关机'),
+                ])
+                  _item(
+                    label,
+                    !canPower || peer == null
+                        ? null
                         : () async {
-                            if (await showOsmiumConfirm(
+                            if (!await showOsmiumConfirm(
                                   context,
                                   title:
-                                      '$action「${widget.request.targetDeviceName}」？',
-                                  confirmLabel: action,
+                                      '$label「${widget.request.targetDeviceName}」？',
+                                  confirmLabel: label,
                                   destructive: true,
-                                ) &&
-                                mounted &&
-                                !_closing) {
-                              _session.sendSystemAction(code);
+                                ) ||
+                                !mounted ||
+                                _closing) {
+                              return;
+                            }
+                            final response = await app.executeRemotePowerAction(
+                              peer,
+                              command,
+                            );
+                            if (mounted && !_closing) {
+                              OsmiumToast.show(
+                                context,
+                                response.ok ? '已发送$label指令' : response.message,
+                              );
                             }
                           },
                   ),
@@ -414,22 +453,38 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
               const SizedBox(width: 6),
               _menu('音频', [
                 _item(_session.audioMuted ? '取消静音' : '静音', _session.toggleMute),
+                if (!macHost)
+                  _item(
+                    _session.virtualSpeaker ? '关闭虚拟扬声器' : '启用虚拟扬声器',
+                    _session.toggleVirtualSpeaker,
+                  ),
                 _item(
-                  _session.virtualSpeaker ? '关闭虚拟扬声器' : '启用虚拟扬声器',
-                  _session.toggleVirtualSpeaker,
-                ),
-                _item(
-                  _session.micEnabled ? '关闭麦克风' : '麦克风直通',
-                  _session.toggleMicPassthrough,
+                  _session.micEnabled
+                      ? '关闭麦克风'
+                      : macHost
+                      ? '在主机播放麦克风'
+                      : '麦克风直通',
+                  _session.canUseMic &&
+                          (!macHost || _session.hostStatus.micPlayback)
+                      ? _session.toggleMicPassthrough
+                      : null,
                 ),
               ]),
               const SizedBox(width: 6),
               _menu('传输', [
                 _item(
                   '发送剪贴板',
-                  s.sharedClipboardEnabled ? _session.pushLocalClipboard : null,
+                  s.sharedClipboardEnabled && !_session.viewOnly
+                      ? _session.pushLocalClipboard
+                      : null,
                 ),
-                _item('发送文件…', s.fileTransferEnabled ? _sendFile : null),
+                _item('发送文件…', _session.canSendFiles ? _sendFiles : null),
+                _item(
+                  '发送文件夹…',
+                  _session.canSendFiles
+                      ? () => _sendFiles(directory: true)
+                      : null,
+                ),
                 if (_session.lastReceivedFile case final path?)
                   _item(
                     '在访达中显示接收的文件',
@@ -447,7 +502,7 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
               onPressed: () => _setFullScreen(!_fullScreen),
             ),
             const SizedBox(width: 8),
-            PushButton(
+            OsmiumButton(
               controlSize: ControlSize.regular,
               secondary: true,
               onPressed: _close,
@@ -478,7 +533,7 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
           ),
           if (failed) ...[
             const SizedBox(height: 16),
-            PushButton(
+            OsmiumButton(
               controlSize: ControlSize.large,
               onPressed: _connect,
               child: const Text('重试'),

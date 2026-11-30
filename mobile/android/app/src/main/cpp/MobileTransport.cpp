@@ -609,7 +609,6 @@ namespace osmium::mobile
         if (m_Sock4 < 0 || !sessionToken) return false;
         const int32_t attempt = ++m_PunchAttemptCount;
         std::memcpy(m_SessionToken, sessionToken, 16);
-        m_LocalRole = proto::PeerRole::Client;
         outTransportRoute = 0;
 
         auto setNonBlock = [](int s)
@@ -708,7 +707,7 @@ namespace osmium::mobile
         socklen_t bestPeerLen = 0;
         int bestSock = -1;
 
-        while (!m_Closed.load(std::memory_order_acquire))
+        while (!m_Closed.load(std::memory_order_acquire) && !IsHostCancelled())
         {
             uint64_t now = NowMillis();
             if (now >= deadline) break;
@@ -772,7 +771,7 @@ namespace osmium::mobile
                             auto type = static_cast<proto::WireMsgType>(buf[5]);
                             if ((type == proto::WireMsgType::Punch || type == proto::WireMsgType::PunchAck) &&
                                 std::memcmp(buf + 8, m_SessionToken, 16) == 0 &&
-                                buf[6] != static_cast<uint8_t>(m_LocalRole))
+                                buf[6] == static_cast<uint8_t>(RemoteRole()))
                             {
                                 int tier = ClassifySockAddrTier(from);
                                 for (const auto& c : peerCandidates)
@@ -874,7 +873,6 @@ namespace osmium::mobile
         if (!sessionToken || m_Closed.load(std::memory_order_acquire)) return false;
         StopKcp();
         std::memcpy(m_SessionToken, sessionToken, 16);
-        m_LocalRole = proto::PeerRole::Client;
 
         int s4 = m_Sock4;
         int s6 = m_Sock6;
@@ -983,8 +981,8 @@ namespace osmium::mobile
             return false;
         }
 
-        // Mobile is always Client: encrypt with c2h, decrypt with h2c
-        bool ok = m_EncCtx.SetKey(c2hKey) && m_DecCtx.SetKey(h2cKey);
+        const bool host = m_LocalRole == proto::PeerRole::Host;
+        bool ok = m_EncCtx.SetKey(host ? h2cKey : c2hKey) && m_DecCtx.SetKey(host ? c2hKey : h2cKey);
         std::memset(c2hKey, 0, sizeof(c2hKey));
         std::memset(h2cKey, 0, sizeof(h2cKey));
         return ok;
@@ -1157,7 +1155,7 @@ namespace osmium::mobile
         {
             return false;
         }
-        if (hdr->nonce[4] != static_cast<uint8_t>(proto::PeerRole::Host)) return false;
+        if (hdr->nonce[4] != static_cast<uint8_t>(RemoteRole())) return false;
 
         const uint64_t seq = (static_cast<uint64_t>(hdr->flags) << 32) | static_cast<uint64_t>(hdr->sequence);
         if (seq == 0) return false;
@@ -1195,7 +1193,7 @@ namespace osmium::mobile
         {
             return false;
         }
-        if (hdr->nonce[4] != static_cast<uint8_t>(proto::PeerRole::Host)) return false;
+        if (hdr->nonce[4] != static_cast<uint8_t>(RemoteRole())) return false;
 
         const uint64_t seq = (static_cast<uint64_t>(hdr->flags) << 32) | static_cast<uint64_t>(hdr->sequence);
         if (seq == 0) return false;
@@ -1706,7 +1704,7 @@ namespace osmium::mobile
                 auto wireType = static_cast<proto::WireMsgType>(wireBuf[5]);
                 if (wireType == proto::WireMsgType::Punch &&
                     std::memcmp(wireBuf + 8, m_SessionToken, 16) == 0 &&
-                    wireBuf[6] != static_cast<uint8_t>(m_LocalRole))
+                    wireBuf[6] == static_cast<uint8_t>(RemoteRole()))
                 {
                     uint8_t ack[24]{};
                     std::memcpy(ack, proto::kMagic, 4);

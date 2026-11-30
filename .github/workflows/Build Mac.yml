@@ -58,6 +58,13 @@ jobs:
           flutter analyze --no-pub
           flutter test --no-pub
 
+      - name: Test host protocol
+        run: |
+          build="$RUNNER_TEMP/osmium-host-test"
+          cmake -S macos/engine -B "$build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$build" --target osmium_host_protocol_test --parallel
+          "$build/osmium_host_protocol_test"
+
       - name: Build Release app
         run: flutter build macos --release --no-pub
 

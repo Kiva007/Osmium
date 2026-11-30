@@ -64,9 +64,11 @@ class NativeGamepadEvent extends NativeInputEvent {
     required this.leftThumbY,
     required this.rightThumbX,
     required this.rightThumbY,
+    this.profile = '',
   });
 
   final int controllerIndex;
+  final String profile;
   final bool connected;
   final int buttonsMask;
   final int leftTrigger;
@@ -82,11 +84,13 @@ class GamepadInfo {
     required this.index,
     required this.name,
     required this.vendor,
+    this.profile = '',
   });
 
   final int index;
   final String name;
   final String vendor;
+  final String profile;
 }
 
 /// Native side lives in `macos/Runner/OsmiumNativePlugin.swift`.
@@ -127,6 +131,64 @@ class PlatformBridge {
   Future<void> revealInFinder(String path) =>
       _invoke<void>('revealInFinder', {'path': path});
 
+  Future<String?> getComputerName() => _invoke<String>('getComputerName');
+
+  Future<void> showMainWindow() => _invoke<void>('showMainWindow');
+
+  Future<String?> desktopWallpaperPath() =>
+      _invoke<String>('desktopWallpaperPath');
+
+  Future<String?> hostPermissions({bool request = false}) =>
+      _invoke<String>('hostPermissions', {'request': request});
+
+  Future<String?> systemProxyForUrl(String url) =>
+      _invoke<String>('systemProxyForUrl', {'url': url});
+
+  Future<void> setHostGamepadReports(List<Uint8List> reports) =>
+      _invoke<void>('hostGamepadReports', {'reports': reports});
+
+  Future<bool> supportsHostAudio() async =>
+      await _invoke<bool>('supportsHostAudio') ?? false;
+
+  Future<Map<Object?, Object?>?> readSessionClipboard({
+    int? previousRevision,
+    bool manual = false,
+    bool includeTextAndImage = true,
+    bool includeFiles = false,
+  }) => _invoke<Map<Object?, Object?>>('readSessionClipboard', {
+    'previousRevision': previousRevision,
+    'manual': manual,
+    'includeTextAndImage': includeTextAndImage,
+    'includeFiles': includeFiles,
+  });
+
+  Future<bool> writeSessionClipboard(Object value) async =>
+      await _invoke<bool>('writeSessionClipboard', {'value': value}) ?? false;
+
+  Future<int?> launchApplication(String path) =>
+      _invoke<int>('launchApplication', {'path': path});
+
+  Future<Map<Object?, Object?>?> desktopOptions() =>
+      _invoke<Map<Object?, Object?>>('desktopOptions');
+
+  Future<bool> setMenuBarEnabled(bool enabled) async =>
+      await _invoke<bool>('setMenuBarEnabled', {'enabled': enabled}) ?? false;
+
+  Future<bool> setLaunchAtLogin(bool enabled) async =>
+      await _invoke<bool>('setLaunchAtLogin', {'enabled': enabled}) ?? false;
+
+  Future<void> openLoginItemsSettings() =>
+      _invoke<void>('openLoginItemsSettings');
+
+  Future<Map<Object?, Object?>?> ethernetWakeAddresses() =>
+      _invoke<Map<Object?, Object?>>('ethernetWakeAddresses');
+
+  Future<bool> requestPowerAuthorization() async =>
+      await _invoke<bool>('requestPowerAuthorization') ?? false;
+
+  Future<void> performPowerAction(String action) =>
+      _invoke<void>('performPowerAction', {'action': action});
+
   Future<String?> getAppVersion() => _invoke<String>('getAppVersion');
 
   Stream<NativeInputEvent> get events {
@@ -161,6 +223,7 @@ class PlatformBridge {
       case 'gamepad':
         return NativeGamepadEvent(
           controllerIndex: i('controllerIndex'),
+          profile: raw['profile']?.toString() ?? '',
           connected: i('connected') != 0,
           buttonsMask: i('buttonsMask'),
           leftTrigger: i('leftTrigger'),
@@ -232,22 +295,20 @@ class PlatformBridge {
         index: (m['index'] as num?)?.toInt() ?? 0,
         name: m['name']?.toString() ?? '',
         vendor: m['vendor']?.toString() ?? '',
+        profile: m['profile']?.toString() ?? '',
       );
     }).toList();
   }
 
   /// Gamepad state is sent on [events] whenever someone listens.
-  /// [swapFaceButtons] swaps A/B and X/Y (Nintendo layout);
-  /// [background] keeps reading controllers while the app is not active;
-  /// [multiController] reports every controller instead of only the first.
+  /// [swapFaceButtons] swaps A/B and X/Y (Nintendo layout).
+  /// [background] keeps reading controllers while the app is inactive.
   Future<void> configureGamepad({
     required bool swapFaceButtons,
     required bool background,
-    required bool multiController,
   }) => _invoke<void>('configureGamepad', {
     'swapFaceButtons': swapFaceButtons,
     'background': background,
-    'multiController': multiController,
   });
 
   /// Center-crops and compresses raw image bytes into a 128x128 JPEG data URI

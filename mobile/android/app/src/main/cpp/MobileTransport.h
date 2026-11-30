@@ -72,6 +72,9 @@ namespace osmium::mobile
         bool SetSessionKey(const uint8_t aesKey[32]);
         void SetEncryptionEnabled(bool enabled) { m_EncryptionEnabled.store(enabled, std::memory_order_release); }
         bool IsEncryptionEnabled() const { return m_EncryptionEnabled.load(std::memory_order_acquire); }
+        void SetHostRole() { m_LocalRole = proto::PeerRole::Host; }
+        void CancelHost() { m_HostCancelled.store(true); }
+        bool IsHostCancelled() const { return m_HostCancelled.load(); }
         void SetKcpEnabled(bool enabled);
         bool IsKcpActive() const { return m_KcpActive.load(std::memory_order_acquire); }
 
@@ -109,6 +112,10 @@ namespace osmium::mobile
         static uint64_t NowMicros();
 
     private:
+        proto::PeerRole RemoteRole() const
+        {
+            return m_LocalRole == proto::PeerRole::Host ? proto::PeerRole::Client : proto::PeerRole::Host;
+        }
         bool ResolveIPv4(const char* host, uint16_t port, sockaddr_in& outAddr);
         bool RawSendTo(int sock, const sockaddr_storage& target, socklen_t addrLen, const void* data, size_t len);
         // Path migration: after a silent spell the socket is disassociated so a Wi-Fi <-> cellular
@@ -150,6 +157,7 @@ namespace osmium::mobile
         proto::PeerRole m_LocalRole = proto::PeerRole::Client;
 
         std::atomic<bool> m_Closed{false};
+        std::atomic<bool> m_HostCancelled{false};
         std::atomic<bool> m_Connected{false};
         std::atomic<bool> m_RelayMode{false};
         std::atomic<bool> m_EncryptionEnabled{true};

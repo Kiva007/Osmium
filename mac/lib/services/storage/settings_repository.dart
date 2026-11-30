@@ -9,6 +9,7 @@ class SettingsRepository {
   static const _kDeviceId = 'osmium_device_id';
   static const _kDeviceSecret = 'osmium_device_secret';
   static const _kDeviceName = 'osmium_device_name';
+  static const _kCustomDeviceName = 'osmium_device_name_custom';
   static const _kSettings = 'osmium_settings_v1';
   static const _kHistory = 'osmium_conn_history_v1';
   static const _kLastAnnouncedUpdate = 'osmium_last_announced_update';
@@ -29,7 +30,9 @@ class SettingsRepository {
     await prefs.setInt(_kLastAnnouncedUpdate, versionCode);
   }
 
-  Future<DeviceIdentity> loadOrCreateIdentity() async {
+  Future<DeviceIdentity> loadOrCreateIdentity({
+    required String systemName,
+  }) async {
     final prefs = await _ensurePrefs();
     var id = prefs.getString(_kDeviceId) ?? '';
     if (DeviceIdentity.normalizeDeviceId(id).length != 9) {
@@ -41,11 +44,16 @@ class SettingsRepository {
       secret = DeviceIdentity.generateDeviceSecret();
       await prefs.setString(_kDeviceSecret, secret);
     }
-    var name = prefs.getString(_kDeviceName) ?? '';
-    if (name.trim().isEmpty) {
-      name = 'Mac';
-      await prefs.setString(_kDeviceName, name);
-    }
+    final savedName = prefs.getString(_kDeviceName)?.trim();
+    // "Mac" was stored as a default in the controller-only build, not a system name.
+    final explicitName = prefs.getBool(_kCustomDeviceName) == true;
+    final name =
+        savedName != null &&
+            savedName.isNotEmpty &&
+            (savedName != 'Mac' || explicitName)
+        ? savedName
+        : systemName;
+    if (savedName == 'Mac' && !explicitName) await prefs.remove(_kDeviceName);
     return DeviceIdentity(deviceId: id, deviceName: name, deviceSecret: secret);
   }
 
@@ -65,6 +73,7 @@ class SettingsRepository {
   Future<void> saveDeviceName(String name) async {
     final prefs = await _ensurePrefs();
     await prefs.setString(_kDeviceName, name.trim());
+    await prefs.setBool(_kCustomDeviceName, true);
   }
 
   Future<OsmiumSettings> loadSettings() async {

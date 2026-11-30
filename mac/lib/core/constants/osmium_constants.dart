@@ -83,6 +83,7 @@ class OsmiumErrorCode {
   static const int recoverySessionExpired = 3021;
   static const int emailConfirmTooManyAttempts = 3022;
   static const int rateLimited = 4001;
+  static const int concurrentOperation = 4003;
   static const int serviceQuotaExceeded = 4004;
   static const int connectCooldown = 4005;
   static const int deviceOffline = 4006;

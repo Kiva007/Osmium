@@ -1,7 +1,39 @@
 import 'package:flutter/widgets.dart';
+import 'package:macos_glass/macos_glass.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import '../theme/osmium_mac_theme.dart';
+import 'glass_focus.dart';
+
+class OsmiumButton extends StatelessWidget {
+  const OsmiumButton({
+    super.key,
+    required this.onPressed,
+    required this.child,
+    this.controlSize = ControlSize.regular,
+    this.secondary = false,
+  });
+
+  final VoidCallback? onPressed;
+  final Widget child;
+  final ControlSize controlSize;
+  final bool secondary;
+
+  @override
+  Widget build(BuildContext context) => GlassFocus(
+    onActivate: onPressed,
+    child: GlassButton(
+      onPressed: onPressed,
+      style: secondary ? GlassButtonStyle.bezel : GlassButtonStyle.primary,
+      size: controlSize == ControlSize.large
+          ? GlassControlSize.large
+          : controlSize == ControlSize.small || controlSize == ControlSize.mini
+          ? GlassControlSize.small
+          : GlassControlSize.regular,
+      child: child,
+    ),
+  );
+}
 
 /// Rounded translucent card used for every grouped surface.
 class OsmiumCard extends StatelessWidget {
@@ -159,7 +191,7 @@ class SettingsRow extends StatelessWidget {
   }
 }
 
-/// [SettingsRow] with a [MacosSwitch].
+/// A keyboard-accessible macOS toggle.
 class SwitchRow extends StatelessWidget {
   const SwitchRow({
     super.key,
@@ -183,7 +215,13 @@ class SwitchRow extends StatelessWidget {
       icon: icon,
       caption: caption,
       enabled: onChanged != null,
-      trailing: MacosSwitch(value: value, onChanged: onChanged),
+      trailing: GlassFocus(
+        onActivate: onChanged == null ? null : () => onChanged!(!value),
+        child: Semantics(
+          label: title,
+          child: GlassSwitch(value: value, onChanged: onChanged),
+        ),
+      ),
     );
   }
 }

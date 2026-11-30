@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'gamepad_mapping.dart';
+
 import '../constants/osmium_constants.dart';
 import '../input/hid_key_map.dart';
 
@@ -13,6 +15,9 @@ enum ThemePreference { system, light, dark }
 enum SessionWindowMode { windowed, fullScreen }
 
 enum VideoCodecPref { auto, h264, hevc, av1 }
+
+// The order is also used by the auxiliary transfer protocol.
+enum FileTransferDirection { bidirectional, controllerToHost, hostToController }
 
 class ConnectionHistoryEntry {
   const ConnectionHistoryEntry({
@@ -61,10 +66,21 @@ class OsmiumSettings {
     this.enableAudio = true,
     this.enableEncryption = true,
     this.relayOnly = false,
+    this.bypassLocalProxy = true,
+    this.requireApprovalDialog = false,
+    this.useFixedAccessCode = false,
+    this.hostCaptureAudio = true,
+    this.hostCaptureCursor = true,
+    this.hostAllowInputControl = true,
+    this.hostAllowFileTransfer = true,
+    this.hostAllowClipboard = false,
+    this.hostAllowQuickLaunch = false,
+    this.hostAllowRemotePower = false,
     this.osdLevel = OsdLevel.compact,
     this.themePreference = ThemePreference.system,
     this.sharedClipboardEnabled = true,
     this.fileTransferEnabled = true,
+    this.fileTransferDirection = FileTransferDirection.bidirectional,
     this.sessionWindowMode = SessionWindowMode.windowed,
     this.commandKeyMapping = CommandKeyMapping.ctrl,
     this.captureSystemKeys = false,
@@ -74,6 +90,8 @@ class OsmiumSettings {
     this.multiController = false,
     this.swapFaceButtons = false,
     this.backgroundGamepad = false,
+    this.gamepadBindings = const {},
+    this.gamepadProfiles = const {},
     this.keepAwake = true,
     this.connectionWarnings = true,
     this.showSidebarDevices = true,
@@ -142,10 +160,25 @@ class OsmiumSettings {
   final bool enableAudio;
   final bool enableEncryption;
   final bool relayOnly;
+  final bool bypassLocalProxy;
+
+  /// Ask on this Mac before a code-verified, non-same-account peer connects.
+  final bool requireApprovalDialog;
+
+  /// Also accept the Keychain-stored fixed code (Windows UseFixedAccessCode).
+  final bool useFixedAccessCode;
+  final bool hostCaptureAudio;
+  final bool hostCaptureCursor;
+  final bool hostAllowInputControl;
+  final bool hostAllowFileTransfer;
+  final bool hostAllowClipboard;
+  final bool hostAllowQuickLaunch;
+  final bool hostAllowRemotePower;
   final OsdLevel osdLevel;
   final ThemePreference themePreference;
   final bool sharedClipboardEnabled;
   final bool fileTransferEnabled;
+  final FileTransferDirection fileTransferDirection;
   final SessionWindowMode sessionWindowMode;
   final CommandKeyMapping commandKeyMapping;
 
@@ -160,6 +193,12 @@ class OsmiumSettings {
   final bool multiController;
   final bool swapFaceButtons;
   final bool backgroundGamepad;
+  final Map<String, String> gamepadBindings;
+  final Map<String, Map<String, String>> gamepadProfiles;
+
+  Map<String, String> bindingsForGamepad(String profile) =>
+      gamepadProfiles[profile] ?? gamepadBindings;
+
   final bool keepAwake;
   final bool connectionWarnings;
   final bool showSidebarDevices;
@@ -180,10 +219,21 @@ class OsmiumSettings {
     bool? enableAudio,
     bool? enableEncryption,
     bool? relayOnly,
+    bool? bypassLocalProxy,
+    bool? requireApprovalDialog,
+    bool? useFixedAccessCode,
+    bool? hostCaptureAudio,
+    bool? hostCaptureCursor,
+    bool? hostAllowInputControl,
+    bool? hostAllowFileTransfer,
+    bool? hostAllowClipboard,
+    bool? hostAllowQuickLaunch,
+    bool? hostAllowRemotePower,
     OsdLevel? osdLevel,
     ThemePreference? themePreference,
     bool? sharedClipboardEnabled,
     bool? fileTransferEnabled,
+    FileTransferDirection? fileTransferDirection,
     SessionWindowMode? sessionWindowMode,
     CommandKeyMapping? commandKeyMapping,
     bool? captureSystemKeys,
@@ -193,6 +243,8 @@ class OsmiumSettings {
     bool? multiController,
     bool? swapFaceButtons,
     bool? backgroundGamepad,
+    Map<String, String>? gamepadBindings,
+    Map<String, Map<String, String>>? gamepadProfiles,
     bool? keepAwake,
     bool? connectionWarnings,
     bool? showSidebarDevices,
@@ -211,11 +263,26 @@ class OsmiumSettings {
       enableAudio: enableAudio ?? this.enableAudio,
       enableEncryption: enableEncryption ?? this.enableEncryption,
       relayOnly: relayOnly ?? this.relayOnly,
+      bypassLocalProxy: bypassLocalProxy ?? this.bypassLocalProxy,
+      requireApprovalDialog:
+          requireApprovalDialog ?? this.requireApprovalDialog,
+      useFixedAccessCode: useFixedAccessCode ?? this.useFixedAccessCode,
+      hostCaptureAudio: hostCaptureAudio ?? this.hostCaptureAudio,
+      hostCaptureCursor: hostCaptureCursor ?? this.hostCaptureCursor,
+      hostAllowInputControl:
+          hostAllowInputControl ?? this.hostAllowInputControl,
+      hostAllowFileTransfer:
+          hostAllowFileTransfer ?? this.hostAllowFileTransfer,
+      hostAllowClipboard: hostAllowClipboard ?? this.hostAllowClipboard,
+      hostAllowQuickLaunch: hostAllowQuickLaunch ?? this.hostAllowQuickLaunch,
+      hostAllowRemotePower: hostAllowRemotePower ?? this.hostAllowRemotePower,
       osdLevel: osdLevel ?? this.osdLevel,
       themePreference: themePreference ?? this.themePreference,
       sharedClipboardEnabled:
           sharedClipboardEnabled ?? this.sharedClipboardEnabled,
       fileTransferEnabled: fileTransferEnabled ?? this.fileTransferEnabled,
+      fileTransferDirection:
+          fileTransferDirection ?? this.fileTransferDirection,
       sessionWindowMode: sessionWindowMode ?? this.sessionWindowMode,
       commandKeyMapping: commandKeyMapping ?? this.commandKeyMapping,
       captureSystemKeys: captureSystemKeys ?? this.captureSystemKeys,
@@ -225,6 +292,8 @@ class OsmiumSettings {
       multiController: multiController ?? this.multiController,
       swapFaceButtons: swapFaceButtons ?? this.swapFaceButtons,
       backgroundGamepad: backgroundGamepad ?? this.backgroundGamepad,
+      gamepadBindings: gamepadBindings ?? this.gamepadBindings,
+      gamepadProfiles: gamepadProfiles ?? this.gamepadProfiles,
       keepAwake: keepAwake ?? this.keepAwake,
       connectionWarnings: connectionWarnings ?? this.connectionWarnings,
       showSidebarDevices: showSidebarDevices ?? this.showSidebarDevices,
@@ -246,10 +315,21 @@ class OsmiumSettings {
     'enableAudio': enableAudio,
     'enableEncryption': enableEncryption,
     'relayOnly': relayOnly,
+    'bypassLocalProxy': bypassLocalProxy,
+    'requireApprovalDialog': requireApprovalDialog,
+    'useFixedAccessCode': useFixedAccessCode,
+    'hostCaptureAudio': hostCaptureAudio,
+    'hostCaptureCursor': hostCaptureCursor,
+    'hostAllowInputControl': hostAllowInputControl,
+    'hostAllowFileTransfer': hostAllowFileTransfer,
+    'hostAllowClipboard': hostAllowClipboard,
+    'hostAllowQuickLaunch': hostAllowQuickLaunch,
+    'hostAllowRemotePower': hostAllowRemotePower,
     'osdLevel': osdLevel.index,
     'themePreference': themePreference.index,
     'sharedClipboardEnabled': sharedClipboardEnabled,
     'fileTransferEnabled': fileTransferEnabled,
+    'fileTransferDirection': fileTransferDirection.index,
     'sessionWindowMode': sessionWindowMode.index,
     'commandKeyMapping': commandKeyMapping.index,
     'captureSystemKeys': captureSystemKeys,
@@ -259,6 +339,8 @@ class OsmiumSettings {
     'multiController': multiController,
     'swapFaceButtons': swapFaceButtons,
     'backgroundGamepad': backgroundGamepad,
+    'gamepadBindings': gamepadBindings,
+    'gamepadProfiles': gamepadProfiles,
     'keepAwake': keepAwake,
     'connectionWarnings': connectionWarnings,
     'showSidebarDevices': showSidebarDevices,
@@ -293,6 +375,16 @@ class OsmiumSettings {
       enableAudio: json['enableAudio'] != false,
       enableEncryption: json['enableEncryption'] != false,
       relayOnly: json['relayOnly'] == true,
+      bypassLocalProxy: json['bypassLocalProxy'] != false,
+      requireApprovalDialog: json['requireApprovalDialog'] == true,
+      useFixedAccessCode: json['useFixedAccessCode'] == true,
+      hostCaptureAudio: json['hostCaptureAudio'] != false,
+      hostCaptureCursor: json['hostCaptureCursor'] != false,
+      hostAllowInputControl: json['hostAllowInputControl'] != false,
+      hostAllowFileTransfer: json['hostAllowFileTransfer'] != false,
+      hostAllowClipboard: json['hostAllowClipboard'] == true,
+      hostAllowQuickLaunch: json['hostAllowQuickLaunch'] == true,
+      hostAllowRemotePower: json['hostAllowRemotePower'] == true,
       osdLevel: enumAt(OsdLevel.values, json['osdLevel'], OsdLevel.compact),
       themePreference: enumAt(
         ThemePreference.values,
@@ -301,6 +393,11 @@ class OsmiumSettings {
       ),
       sharedClipboardEnabled: json['sharedClipboardEnabled'] != false,
       fileTransferEnabled: json['fileTransferEnabled'] != false,
+      fileTransferDirection: enumAt(
+        FileTransferDirection.values,
+        json['fileTransferDirection'],
+        FileTransferDirection.bidirectional,
+      ),
       sessionWindowMode: enumAt(
         SessionWindowMode.values,
         json['sessionWindowMode'],
@@ -318,6 +415,14 @@ class OsmiumSettings {
       multiController: json['multiController'] == true,
       swapFaceButtons: json['swapFaceButtons'] == true,
       backgroundGamepad: json['backgroundGamepad'] == true,
+      gamepadBindings: GamepadMapping.decode(json['gamepadBindings']),
+      gamepadProfiles: {
+        if (json['gamepadProfiles'] case final Map profiles)
+          for (final entry in profiles.entries)
+            if (entry.key case final String key
+                when key.isNotEmpty && entry.value is Map)
+              key: GamepadMapping.decode(entry.value),
+      },
       keepAwake: json['keepAwake'] != false,
       connectionWarnings: json['connectionWarnings'] != false,
       showSidebarDevices: json['showSidebarDevices'] != false,

@@ -35,6 +35,8 @@ class HostDisplayDto {
 
 class HostSessionStatusDto {
   const HostSessionStatusDto({
+    this.platform = '',
+    this.inputAllowed = true,
     this.activeDisplayIndex = 0,
     this.nativeWidth = 1920,
     this.nativeHeight = 1080,
@@ -47,11 +49,14 @@ class HostSessionStatusDto {
     this.mouseMode = 0,
     this.virtualSpeakerActive = false,
     this.virtualMicActive = false,
+    this.micPlayback = false,
     this.screenLocked = false,
     this.touchInput = false,
     this.displays = const [],
   });
 
+  final String platform;
+  final bool inputAllowed;
   final int activeDisplayIndex;
   final int nativeWidth;
   final int nativeHeight;
@@ -64,6 +69,7 @@ class HostSessionStatusDto {
   final int mouseMode;
   final bool virtualSpeakerActive;
   final bool virtualMicActive;
+  final bool micPlayback;
   final bool screenLocked;
 
   /// The host injects Windows touch input (protocol `InputTouch`); older
@@ -82,6 +88,8 @@ class HostSessionStatusDto {
       }
     }
     return HostSessionStatusDto(
+      platform: (json['platform'] ?? '').toString(),
+      inputAllowed: json['inputAllowed'] != false,
       activeDisplayIndex: (json['activeDisplayIndex'] as num?)?.toInt() ?? 0,
       nativeWidth: (json['nativeWidth'] as num?)?.toInt() ?? 1920,
       nativeHeight: (json['nativeHeight'] as num?)?.toInt() ?? 1080,
@@ -94,6 +102,7 @@ class HostSessionStatusDto {
       mouseMode: (json['mouseMode'] as num?)?.toInt() ?? 0,
       virtualSpeakerActive: json['virtualSpeakerActive'] == true,
       virtualMicActive: json['virtualMicActive'] == true,
+      micPlayback: json['micPlayback'] == true,
       screenLocked: json['screenLocked'] == true,
       touchInput: json['touchInput'] == true,
       displays: displays,

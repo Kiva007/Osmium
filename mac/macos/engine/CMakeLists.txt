@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(osmium_mac_engine LANGUAGES C CXX)
+project(osmium_mac_engine LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,18 +30,34 @@ add_subdirectory("${REPO}/native/deps/opus" opus EXCLUDE_FROM_ALL)
 
 add_library(osmium_mac_engine SHARED
     AppleVideoDecoder.cpp
+    AppleHost.mm
     "${MOBILE}/MobileCrypto.cpp"
     "${MOBILE}/MobileTransport.cpp"
     "${MOBILE}/VideoReassembler.cpp"
     "${MOBILE}/AndroidAudioEngine.cpp"
     "${MOBILE}/OsmiumMobileApi.cpp"
 )
-set_target_properties(osmium_mac_engine PROPERTIES CXX_VISIBILITY_PRESET hidden)
+set_target_properties(osmium_mac_engine PROPERTIES CXX_VISIBILITY_PRESET hidden
+    OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+set_source_files_properties(AppleHost.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_include_directories(osmium_mac_engine PRIVATE . compat "${MOBILE}" "${REPO}/native/osmium-engine/include")
 find_library(AUDIO_TOOLBOX AudioToolbox REQUIRED)
 find_library(CORE_FOUNDATION CoreFoundation REQUIRED)
 find_library(CORE_MEDIA CoreMedia REQUIRED)
 find_library(CORE_VIDEO CoreVideo REQUIRED)
 find_library(VIDEO_TOOLBOX VideoToolbox REQUIRED)
+find_library(CORE_GRAPHICS CoreGraphics REQUIRED)
+find_library(FOUNDATION Foundation REQUIRED)
+find_library(APP_KIT AppKit REQUIRED)
+find_library(APPLICATION_SERVICES ApplicationServices REQUIRED)
 target_link_libraries(osmium_mac_engine PRIVATE opus mbedcrypto
-    "${AUDIO_TOOLBOX}" "${CORE_FOUNDATION}" "${CORE_MEDIA}" "${CORE_VIDEO}" "${VIDEO_TOOLBOX}")
+    "${CORE_GRAPHICS}" "${FOUNDATION}" "${APP_KIT}" "${APPLICATION_SERVICES}" "${AUDIO_TOOLBOX}" "${CORE_FOUNDATION}" "${CORE_MEDIA}" "${CORE_VIDEO}" "${VIDEO_TOOLBOX}")
+# ScreenCaptureKit first shipped in 12.3; keep the controller loadable on 12.0.
+target_link_options(osmium_mac_engine PRIVATE "SHELL:-weak_framework ScreenCaptureKit")
+
+add_executable(osmium_host_protocol_test EXCLUDE_FROM_ALL
+    tests/HostProtocolTest.cpp
+    "${MOBILE}/MobileCrypto.cpp"
+    "${MOBILE}/MobileTransport.cpp")
+target_include_directories(osmium_host_protocol_test PRIVATE compat "${MOBILE}" "${REPO}/native/osmium-engine/include")
+target_link_libraries(osmium_host_protocol_test PRIVATE mbedcrypto)

@@ -2,11 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:macos_glass/macos_glass.dart';
 import 'package:macos_ui/macos_ui.dart';
+
+import '../../core/models/gamepad_mapping.dart';
 
 import '../../services/engine/platform_bridge.dart';
 import '../../state/app_controller.dart';
 import '../theme/osmium_mac_theme.dart';
+import '../widgets/glass_focus.dart';
 import '../widgets/osmium_card.dart';
 import '../widgets/osmium_page.dart';
 
@@ -58,6 +62,100 @@ class _GamepadPageState extends ConsumerState<GamepadPage> {
     super.dispose();
   }
 
+  String get _selectedProfile =>
+      _devices
+          .where((device) => device.index == _selected)
+          .firstOrNull
+          ?.profile ??
+      '';
+
+  Future<void> _editBindings(AppController app) async {
+    final profile = _selectedProfile;
+    final mapping = Map<String, String>.of(
+      app.settings.bindingsForGamepad(profile),
+    );
+    final edited = await showMacosSheet<Map<String, String>>(
+      context: context,
+      builder: (context) => MacosSheet(
+        child: StatefulBuilder(
+          builder: (context, setSheetState) {
+            final inputs = {
+              '': '未绑定',
+              for (final b in GamepadMapping.buttons.keys) b: b,
+              for (final a in GamepadMapping.axes) a: a,
+              for (final a in GamepadMapping.axes) '-$a': '$a（反向）',
+            };
+            return SizedBox(
+              width: 440,
+              height: 420,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  spacing: 8,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: ListView(
+                        children: [
+                          for (final output in [
+                            ...GamepadMapping.buttons.keys,
+                            ...GamepadMapping.axes,
+                          ])
+                            PopupRow(
+                              title: output,
+                              value: mapping[output] ?? output,
+                              options: inputs,
+                              onChanged: (input) =>
+                                  setSheetState(() => mapping[output] = input),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      spacing: 8,
+                      children: [
+                        OsmiumButton(
+                          controlSize: ControlSize.regular,
+                          secondary: true,
+                          onPressed: () => setSheetState(mapping.clear),
+                          child: const Text('恢复默认'),
+                        ),
+                        OsmiumButton(
+                          controlSize: ControlSize.regular,
+                          secondary: true,
+                          onPressed: () => Navigator.of(context).pop(),
+                          child: const Text('取消'),
+                        ),
+                        OsmiumButton(
+                          controlSize: ControlSize.regular,
+                          onPressed: () =>
+                              Navigator.of(context)
+                                  .pop(GamepadMapping.decode(mapping)),
+                          child: const Text('保存'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    if (edited != null && mounted) {
+      final settings = app.settings;
+      await app.updateSettings(
+        profile.isEmpty
+            ? settings.copyWith(gamepadBindings: edited)
+            : settings.copyWith(
+                gamepadProfiles: {...settings.gamepadProfiles, profile: edited},
+              ),
+      );
+    }
+  }
+
   Widget _button(BuildContext context, String label, bool pressed) => Container(
     width: 38,
     height: 32,
@@ -105,8 +203,25 @@ class _GamepadPageState extends ConsumerState<GamepadPage> {
     final app = ref.watch(appControllerProvider);
     final s = app.settings;
     final state = _states[_selected];
+    final (
+      buttons,
+      lx,
+      ly,
+      rx,
+      ry,
+      lt,
+      rt,
+    ) = GamepadMapping(s.bindingsForGamepad(_selectedProfile)).apply(
+      mask: state?.buttonsMask ?? 0,
+      lx: state?.leftThumbX ?? 0,
+      ly: state?.leftThumbY ?? 0,
+      rx: state?.rightThumbX ?? 0,
+      ry: state?.rightThumbY ?? 0,
+      lt: state?.leftTrigger ?? 0,
+      rt: state?.rightTrigger ?? 0,
+    );
     Widget key(String text, int mask) =>
-        _button(context, text, (state?.buttonsMask ?? 0) & mask != 0);
+        _button(context, text, buttons & mask != 0);
     return OsmiumPage(
       title: '手柄映射',
       children: [
@@ -121,7 +236,7 @@ class _GamepadPageState extends ConsumerState<GamepadPage> {
               ),
             SettingsRow(
               title: _devices.isEmpty ? '未检测到手柄' : '已连接 ${_devices.length} 个手柄',
-              trailing: PushButton(
+              trailing: OsmiumButton(
                 controlSize: ControlSize.regular,
                 secondary: true,
                 onPressed: _refresh,
@@ -136,17 +251,9 @@ class _GamepadPageState extends ConsumerState<GamepadPage> {
               children: [
                 Row(
                   children: [
-                    Expanded(
-                      child: ProgressBar(
-                        value: (state?.leftTrigger ?? 0) / 255 * 100,
-                      ),
-                    ),
+                    Expanded(child: ProgressBar(value: lt / 255 * 100)),
                     const SizedBox(width: 60),
-                    Expanded(
-                      child: ProgressBar(
-                        value: (state?.rightTrigger ?? 0) / 255 * 100,
-                      ),
-                    ),
+                    Expanded(child: ProgressBar(value: rt / 255 * 100)),
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -172,12 +279,12 @@ class _GamepadPageState extends ConsumerState<GamepadPage> {
                     ),
                     Column(
                       children: [
-                        key(s.swapFaceButtons ? 'X' : 'Y', 0x8000),
+                        key('Y', 0x8000),
                         Row(
                           children: [
-                            key(s.swapFaceButtons ? 'Y' : 'X', 0x4000),
-                            key(s.swapFaceButtons ? 'B' : 'A', 0x1000),
-                            key(s.swapFaceButtons ? 'A' : 'B', 0x2000),
+                            key('X', 0x4000),
+                            key('A', 0x1000),
+                            key('B', 0x2000),
                           ],
                         ),
                       ],
@@ -188,18 +295,8 @@ class _GamepadPageState extends ConsumerState<GamepadPage> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
-                    _stick(
-                      context,
-                      state?.leftThumbX ?? 0,
-                      state?.leftThumbY ?? 0,
-                      (state?.buttonsMask ?? 0) & 0x40 != 0,
-                    ),
-                    _stick(
-                      context,
-                      state?.rightThumbX ?? 0,
-                      state?.rightThumbY ?? 0,
-                      (state?.buttonsMask ?? 0) & 0x80 != 0,
-                    ),
+                    _stick(context, lx, ly, buttons & 0x40 != 0),
+                    _stick(context, rx, ry, buttons & 0x80 != 0),
                   ],
                 ),
               ],
@@ -207,6 +304,16 @@ class _GamepadPageState extends ConsumerState<GamepadPage> {
           ),
         SettingsGroup(
           children: [
+            SettingsRow(
+              title: '自定义映射',
+              trailing: GlassFocus(
+                onActivate: () => _editBindings(app),
+                child: GlassButton(
+                  onPressed: () => _editBindings(app),
+                  child: const Text('编辑'),
+                ),
+              ),
+            ),
             SwitchRow(
               title: '多手柄',
               value: s.multiController,

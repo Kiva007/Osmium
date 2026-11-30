@@ -379,6 +379,10 @@ class AccountDeviceDto {
     this.activeSessionId,
     this.controllerUserName,
     this.controllerDeviceId,
+    this.controllerUserId,
+    this.controllerDeviceName,
+    this.hostDisplayName,
+    this.sessionStartedAt = 0,
     this.lastActiveAt = 0,
   });
 
@@ -399,6 +403,12 @@ class AccountDeviceDto {
   final String? activeSessionId;
   final String? controllerUserName;
   final String? controllerDeviceId;
+  final String? controllerUserId;
+  final String? controllerDeviceName;
+  final String? hostDisplayName;
+
+  /// Unix milliseconds; 0 when unknown.
+  final int sessionStartedAt;
   final int lastActiveAt;
 
   bool get isComputerDevice {
@@ -476,6 +486,16 @@ class AccountDeviceDto {
       controllerDeviceId:
           (json['controller_device_id'] ?? json['controllerDeviceId'])
               as String?,
+      controllerUserId: (json['controller_user_id'] ?? json['controllerUserId'])
+          ?.toString(),
+      controllerDeviceName:
+          (json['controller_device_name'] ?? json['controllerDeviceName'])
+              as String?,
+      hostDisplayName:
+          (json['host_display_name'] ?? json['hostDisplayName']) as String?,
+      sessionStartedAt: parseTimestamp(
+        json['session_started_at'] ?? json['sessionStartedAt'],
+      ),
       lastActiveAt: parseTimestamp(
         json['last_active_at'] ?? json['lastActiveAt'],
       ),

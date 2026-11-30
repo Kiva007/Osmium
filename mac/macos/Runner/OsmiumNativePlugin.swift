@@ -1,10 +1,79 @@
 import AVFoundation
+import ApplicationServices
 import Cocoa
+import CFNetwork
+import CoreGraphics
+import CoreHID
 import FlutterMacOS
 import GameController
 import ImageIO
 import IOKit.pwr_mgt
+import ServiceManagement
+import SystemConfiguration
 import UniformTypeIdentifiers
+
+@available(macOS 15.0, *)
+private final class HostGamepadDelegate: HIDVirtualDeviceDelegate {
+  func hidVirtualDevice(_ device: HIDVirtualDevice, receivedSetReportRequestOfType type: HIDReportType,
+      id: HIDReportID?, data: Data) async throws {}
+
+  func hidVirtualDevice(_ device: HIDVirtualDevice, receivedGetReportRequestOfType type: HIDReportType,
+      id: HIDReportID?, maxSize: Int) async throws -> Data { Data() }
+}
+
+@available(macOS 15.0, *)
+@MainActor private final class HostGamepads {
+  private static let descriptor = Data([
+    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0b,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0b, 0x81, 0x02, 0x95, 0x05,
+    0x81, 0x03, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x75, 0x04,
+    0x95, 0x01, 0x81, 0x42, 0x81, 0x03, 0x09, 0x30, 0x09, 0x31, 0x09, 0x33,
+    0x09, 0x34, 0x16, 0x00, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x04,
+    0x81, 0x02, 0x09, 0x32, 0x09, 0x35, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75,
+    0x08, 0x95, 0x02, 0x81, 0x02, 0xc0,
+  ])
+  private let delegate = HostGamepadDelegate()
+  private var devices: [UInt8: HIDVirtualDevice] = [:]
+  private var pending: [UInt8: Data] = [:]
+  private var tasks: [UInt8: Task<Void, Never>] = [:]
+
+  func update(_ bytes: Data) {
+    guard let index = bytes.first, index < 4 else { return }
+    if bytes.count == 1 {
+      tasks.removeValue(forKey: index)?.cancel()
+      pending[index] = nil
+      devices[index] = nil
+      return
+    }
+    guard bytes.count == 14 else { return }
+    pending[index] = Data(bytes.dropFirst())
+    guard tasks[index] == nil else { return }
+    tasks[index] = Task { [weak self] in
+      guard let self, !Task.isCancelled else { return }
+      if devices[index] == nil {
+        let properties = HIDVirtualDevice.Properties(descriptor: Self.descriptor, vendorID: 0,
+          productID: UInt32(index) + 1, product: "Osmium Gamepad")
+        if let device = HIDVirtualDevice(properties: properties) {
+          await device.activate(delegate: delegate)
+          if Task.isCancelled { return }
+          devices[index] = device
+        }
+      }
+      while let report = pending.removeValue(forKey: index), let device = devices[index] {
+        try? await device.dispatchInputReport(data: report, timestamp: SuspendingClock.now)
+        if Task.isCancelled { return }
+      }
+      tasks[index] = nil
+    }
+  }
+
+  func reset() {
+    for task in tasks.values { task.cancel() }
+    tasks.removeAll()
+    pending.removeAll()
+    devices.removeAll()
+  }
+}
 
 private final class VideoTexture: NSObject, FlutterTexture {
   private typealias Create = @convention(c) (UnsafeMutableRawPointer, @convention(c) (UnsafeMutableRawPointer?) -> Void) -> Int64
@@ -92,11 +161,15 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
   private let events = InputEvents()
   private var video: VideoTexture?
   private var mouseMonitor: Any?
+  private var systemKeyTap: CFMachPort?
+  private var systemKeySource: CFRunLoopSource?
+  private var interceptedKeys: [Int64: Int] = [:]
   private var sleepAssertion: IOPMAssertionID = 0
   private var gamepadTimer: Timer?
+  private var hostGamepads: AnyObject?
+  private var remoteClipboardRevision: Int?
   private var pads: [GCController] = []
   private var lastStates: [Int: [String: Int]] = [:]
-  private var multiController = false
   private var swapFaceButtons = false
   private var backgroundGamepad = false
 
@@ -130,6 +203,12 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
       video = nil
       result(nil)
     case "setPointerCapture": result(setPointerCapture(enabled))
+    case "setSystemKeyCapture": result(setSystemKeyCapture(enabled))
+    case "isAccessibilityTrusted":
+      if args["prompt"] as? Bool == true {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        result(AXIsProcessTrustedWithOptions(options as CFDictionary))
+      } else { result(AXIsProcessTrusted()) }
     case "isFullScreen": result(NSApp.keyWindow?.styleMask.contains(.fullScreen) ?? false)
     case "setFullScreen":
       if let window = NSApp.keyWindow ?? NSApp.mainWindow, window.styleMask.contains(.fullScreen) != enabled {
@@ -137,6 +216,161 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
       }
       result(nil)
     case "setPreventSleep": setPreventSleep(enabled); result(nil)
+    case "getComputerName": result(Host.current().localizedName ?? ProcessInfo.processInfo.hostName)
+    case "showMainWindow":
+      (NSApp.delegate as? AppDelegate)?.showWindow()
+      result(nil)
+    case "desktopWallpaperPath":
+      result(NSScreen.main.flatMap { NSWorkspace.shared.desktopImageURL(for: $0) }?.path)
+    case "systemProxyForUrl":
+      guard let raw = args["url"] as? String, let url = URL(string: raw),
+            let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue(),
+            let choices = CFNetworkCopyProxiesForURL(url as CFURL, settings).takeRetainedValue() as? [[String: Any]]
+      else { result(nil); return }
+      for choice in choices {
+        let type = choice[kCFProxyTypeKey as String] as? String
+        if type == kCFProxyTypeNone as String { break }
+        guard type == kCFProxyTypeHTTP as String || type == kCFProxyTypeHTTPS as String,
+              let host = choice[kCFProxyHostNameKey as String] as? String,
+              let port = choice[kCFProxyPortNumberKey as String] as? Int,
+              !host.isEmpty, (1...65535).contains(port) else { continue }
+        result("PROXY \(host):\(port)")
+        return
+      }
+      result(nil)
+    case "hostGamepadReports":
+      if #available(macOS 15.0, *), let reports = args["reports"] as? [FlutterStandardTypedData] {
+        Task { @MainActor in
+          let gamepads = self.hostGamepads as? HostGamepads ?? HostGamepads()
+          self.hostGamepads = gamepads
+          if reports.isEmpty { gamepads.reset() }
+          for report in reports { gamepads.update(report.data) }
+          result(nil)
+        }
+      } else { result(nil) }
+    case "supportsHostAudio":
+      if #available(macOS 13.0, *) { result(true) } else { result(false) }
+    case "readSessionClipboard":
+      let board = NSPasteboard.general
+      let revision = board.changeCount
+      var snapshot: [String: Any] = ["revision": revision]
+      let manual = args["manual"] as? Bool == true
+      guard manual || ((args["previousRevision"] as? Int).map {
+        $0 != revision && remoteClipboardRevision != revision
+      } ?? false) else { result(snapshot); return }
+      if args["includeFiles"] as? Bool == true,
+         let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+         !urls.isEmpty {
+        snapshot["paths"] = urls.map(\.path)
+      } else if args["includeTextAndImage"] as? Bool == true {
+        if let text = board.string(forType: .string), !text.isEmpty {
+          if text.utf8.count <= 16 * 1024 * 1024 { snapshot["text"] = text }
+        } else if let image = NSImage(pasteboard: board),
+                  let tiff = image.tiffRepresentation,
+                  let bitmap = NSBitmapImageRep(data: tiff),
+                  let bmp = bitmap.representation(using: .bmp, properties: [:]), bmp.count <= 64 * 1024 * 1024 {
+          snapshot["bmp"] = FlutterStandardTypedData(bytes: bmp)
+        }
+      }
+      result(board.changeCount == revision ? snapshot : ["revision": revision])
+    case "writeSessionClipboard":
+      let objects: [NSPasteboardWriting]
+      switch args["value"] {
+      case let text as String:
+        objects = [text as NSString]
+      case let bmp as FlutterStandardTypedData:
+        guard bmp.data.count <= 64 * 1024 * 1024,
+              let image = NSImage(data: bmp.data) else { result(false); return }
+        objects = [image]
+      case let paths as [String] where !paths.isEmpty:
+        objects = paths.map { NSURL(fileURLWithPath: $0) }
+      default:
+        result(false)
+        return
+      }
+      let board = NSPasteboard.general
+      board.clearContents()
+      let written = board.writeObjects(objects)
+      remoteClipboardRevision = board.changeCount
+      result(written)
+    case "launchApplication":
+      guard let path = args["path"] as? String, path.hasPrefix("/"),
+            path.lowercased().hasSuffix(".app") else { result(nil); return }
+      NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: .init()) { app, _ in
+        DispatchQueue.main.async { result(app?.processIdentifier) }
+      }
+    case "ethernetWakeAddresses":
+      guard let store = SCDynamicStoreCreate(nil, "Osmium" as CFString, nil, nil) else {
+        result(nil)
+        return
+      }
+      var macs: [String] = []
+      var broadcasts: [String] = []
+      for interface in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
+        guard SCNetworkInterfaceGetInterfaceType(interface) as String? == kSCNetworkInterfaceTypeEthernet as String,
+              let name = SCNetworkInterfaceGetBSDName(interface) as String?,
+              let mac = SCNetworkInterfaceGetHardwareAddressString(interface) as String?,
+              let ipv4 = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(name)/IPv4" as CFString)
+                as? [String: Any],
+              let addresses = ipv4["Addresses"] as? [String], !addresses.isEmpty else { continue }
+        macs.append(mac)
+        for (address, mask) in zip(addresses, ipv4["SubnetMasks"] as? [String] ?? []) {
+          var ip = in_addr(), subnet = in_addr()
+          guard inet_pton(AF_INET, address, &ip) == 1, inet_pton(AF_INET, mask, &subnet) == 1,
+                subnet.s_addr != 0, (~UInt32(bigEndian: subnet.s_addr)) > 1 else { continue }
+          var broadcast = in_addr(s_addr: ip.s_addr | ~subnet.s_addr)
+          var bytes = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+          if inet_ntop(AF_INET, &broadcast, &bytes, socklen_t(INET_ADDRSTRLEN)) != nil {
+            broadcasts.append(String(cString: bytes))
+          }
+        }
+      }
+      result(["macs": macs, "broadcasts": broadcasts])
+    case "desktopOptions":
+      var options = ["menuBar": (NSApp.delegate as? AppDelegate)?.keepsMenuBarItem == true]
+      if #available(macOS 13.0, *) {
+        let status = SMAppService.mainApp.status
+        options["login"] = status == .enabled || status == .requiresApproval
+        options["loginRequiresApproval"] = status == .requiresApproval
+      }
+      result(options)
+    case "setMenuBarEnabled":
+      guard let delegate = NSApp.delegate as? AppDelegate else { result(false); return }
+      delegate.setMenuBarEnabled(enabled)
+      result(true)
+    case "setLaunchAtLogin":
+      guard #available(macOS 13.0, *) else { result(false); return }
+      do {
+        let service = SMAppService.mainApp
+        if enabled {
+          try service.register()
+        } else {
+          try service.unregister()
+        }
+        result(true)
+      } catch { result(false) }
+    case "openLoginItemsSettings":
+      if #available(macOS 13.0, *) { SMAppService.openSystemSettingsLoginItems() }
+      result(nil)
+    case "requestPowerAuthorization":
+      result(runSystemEvents("get name"))
+    case "performPowerAction":
+      switch args["action"] as? String {
+      case "restart": _ = runSystemEvents("restart")
+      case "shutdown": _ = runSystemEvents("shut down")
+      default: break
+      }
+      result(nil)
+    case "hostPermissions":
+      guard #available(macOS 12.3, *) else { result("unsupported"); return }
+      let request = args["request"] as? Bool ?? false
+      if !CGPreflightScreenCaptureAccess() {
+        if request { _ = CGRequestScreenCaptureAccess() }
+        result("screen")
+      } else if !CGPreflightPostEventAccess() {
+        if request { _ = CGRequestPostEventAccess() }
+        result("input")
+      } else { result("ready") }
     case "requestMicrophonePermission":
       AVCaptureDevice.requestAccess(for: .audio) { granted in DispatchQueue.main.async { result(granted) } }
     case "getAppVersion": result(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString"))
@@ -156,10 +390,9 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
     case "listGamepads":
       syncControllers()
       result(pads.enumerated().map { ["index": $0.offset, "name": $0.element.vendorName ?? $0.element.productCategory,
-                                      "vendor": $0.element.productCategory] })
+                                      "vendor": $0.element.productCategory, "profile": gamepadProfile($0.element)] })
     case "configureGamepad":
       swapFaceButtons = args["swapFaceButtons"] as? Bool ?? false
-      multiController = args["multiController"] as? Bool ?? false
       backgroundGamepad = args["background"] as? Bool ?? false
       GCController.shouldMonitorBackgroundEvents = backgroundGamepad
       result(nil)
@@ -222,11 +455,81 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
     return mouseMonitor != nil
   }
 
+  private func releaseSystemKeys() {
+    for usage in interceptedKeys.values {
+      events.sink?(["kind": "system_key", "usage": usage, "isDown": false])
+    }
+    interceptedKeys.removeAll()
+  }
+
+  private func setSystemKeyCapture(_ enabled: Bool) -> Bool {
+    if !enabled {
+      releaseSystemKeys()
+      if let source = systemKeySource { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+      if let tap = systemKeyTap { CFMachPortInvalidate(tap) }
+      systemKeySource = nil
+      systemKeyTap = nil
+      return false
+    }
+    if systemKeyTap != nil { return true }
+    guard AXIsProcessTrusted() else { return false }
+    let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue) | (CGEventMask(1) << CGEventType.keyUp.rawValue)
+    guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+      options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, context in
+        guard let context else { return Unmanaged.passUnretained(event) }
+        let plugin = Unmanaged<OsmiumNativePlugin>.fromOpaque(context).takeUnretainedValue()
+        return plugin.interceptSystemKey(type, event) ? nil : Unmanaged.passUnretained(event)
+      }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
+      let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else { return false }
+    systemKeyTap = tap
+    systemKeySource = source
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    CGEvent.tapEnable(tap: tap, enable: true)
+    return true
+  }
+
+  private func interceptSystemKey(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+      releaseSystemKeys()
+      if let tap = systemKeyTap, AXIsProcessTrusted() { CGEvent.tapEnable(tap: tap, enable: true) }
+      return false
+    }
+    guard NSApp.isActive, NSApp.keyWindow != nil, let sink = events.sink else { return false }
+    let key = event.getIntegerValueField(.keyboardEventKeycode)
+    if type == .keyUp {
+      guard let usage = interceptedKeys.removeValue(forKey: key) else { return false }
+      sink(["kind": "system_key", "usage": usage, "isDown": false])
+      return true
+    }
+    guard type == .keyDown else { return false }
+    if interceptedKeys[key] != nil { return true }
+    let usage: Int
+    switch key {
+    case 48 where event.flags.contains(.maskCommand): usage = 0x2B // Tab
+    case 49 where event.flags.contains(.maskCommand): usage = 0x2C // Space
+    case 126 where event.flags.contains(.maskControl): usage = 0x52 // Up
+    case 125 where event.flags.contains(.maskControl): usage = 0x51 // Down
+    case 123 where event.flags.contains(.maskControl): usage = 0x50 // Left
+    case 124 where event.flags.contains(.maskControl): usage = 0x4F // Right
+    default: return false
+    }
+    interceptedKeys[key] = usage
+    sink(["kind": "system_key", "usage": usage, "isDown": true])
+    return true
+  }
+
   @objc private func lostFocus() {
+    releaseSystemKeys()
     if mouseMonitor != nil {
       _ = setPointerCapture(false)
       events.sink?(["kind": "pointer_capture_lost"])
     }
+  }
+
+  private func runSystemEvents(_ command: String) -> Bool {
+    var error: NSDictionary?
+    let script = NSAppleScript(source: "tell application \"System Events\" to \(command)")
+    return script?.executeAndReturnError(&error) != nil && error == nil
   }
 
   private func setPreventSleep(_ enabled: Bool) {
@@ -251,12 +554,16 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
   }
 
   private func syncControllers() {
-    let connected = GCController.controllers().filter { $0.extendedGamepad != nil }
+    let connected = Array(GCController.controllers().filter { $0.extendedGamepad != nil }.prefix(4))
     if pads != connected {
       for i in lastStates.keys { sendPadDisconnect(i) }
       lastStates.removeAll()
       pads = connected
     }
+  }
+
+  private func gamepadProfile(_ controller: GCController) -> String {
+    "\(controller.productCategory):\(controller.vendorName ?? "")"
   }
 
   private func sendPadDisconnect(_ index: Int) {
@@ -265,7 +572,7 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
 
   private func pollGamepads() {
     syncControllers()
-    let count = NSApp.isActive || backgroundGamepad ? min(pads.count, multiController ? 4 : 1) : 0
+    let count = NSApp.isActive || backgroundGamepad ? pads.count : 0
     for i in Array(lastStates.keys) where i >= count {
       lastStates.removeValue(forKey: i)
       sendPadDisconnect(i)
@@ -291,6 +598,7 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
         lastStates[index] = state
         var payload: [String: Any] = state
         payload["kind"] = "gamepad"
+        payload["profile"] = gamepadProfile(pads[index])
         events.sink?(payload)
       }
     }
@@ -299,6 +607,7 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
   deinit {
     NotificationCenter.default.removeObserver(self)
     gamepadTimer?.invalidate()
+    _ = setSystemKeyCapture(false)
     video?.close()
     _ = setPointerCapture(false)
     setPreventSleep(false)
