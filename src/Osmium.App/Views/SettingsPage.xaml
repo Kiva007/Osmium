@@ -846,6 +846,13 @@
                             <TranslateTransform x:Name="PanelNetworkTranslate" X="0" />
                         </StackPanel.RenderTransform>
 
+                        <controls:SettingsRowCard x:Name="RowSignalingServer" Glyph="&#xE753;">
+                            <TextBox x:Name="SignalingServerBox"
+                                     Style="{StaticResource OsmiumRowTextBoxStyle}"
+                                     LostFocus="SignalingServerBox_LostFocus"
+                                     KeyDown="SignalingServerBox_KeyDown" />
+                        </controls:SettingsRowCard>
+
                         <controls:SettingsRowCard x:Name="RowBypassProxy" Glyph="&#xE774;">
                             <ToggleSwitch x:Name="BypassProxySwitch"
                                           Style="{StaticResource OsmiumCompactToggleStyle}"

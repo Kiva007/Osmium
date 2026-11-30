@@ -102,7 +102,13 @@ public sealed class OsmiumSettings
     public const int MinStreamFps = 10;
     public const int MaxStreamFps = 240;
 
-    [JsonIgnore] public string SignalingServerUrl => FixedSignalingServerUrl;
+    /// <summary>Empty means the built-in production server. Lets internal testers point at another deployment.</summary>
+    public string SignalingServerOverride { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string SignalingServerUrl => string.IsNullOrWhiteSpace(SignalingServerOverride)
+        ? FixedSignalingServerUrl
+        : SignalingServerOverride.Trim();
 
     public string? LastAnnouncedUpdateVersion { get; set; }
 

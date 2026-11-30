@@ -310,7 +310,7 @@ public sealed class EngineService : IDisposable
     {
         var id = SettingsService.Identity;
         var powerProfile = GetLocalPowerProfile();
-        Signaling.Start(OsmiumSettings.FixedSignalingServerUrl, id.DeviceId, id.DeviceName,
+        Signaling.Start(SettingsService.Settings.SignalingServerUrl, id.DeviceId, id.DeviceName,
             Coordinator.EffectiveAllowRemoteControl,
             AccountService.CurrentLtoken,
             powerProfile,
