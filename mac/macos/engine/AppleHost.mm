@@ -659,8 +659,8 @@ void Host::SendTextFocus() {
         CGRect rect{};
         if (position && size && CFGetTypeID(position) == AXValueGetTypeID() &&
             CFGetTypeID(size) == AXValueGetTypeID() &&
-            AXValueGetValue(static_cast<AXValueRef>(position), kAXValueCGPointType, &rect.origin) &&
-            AXValueGetValue(static_cast<AXValueRef>(size), kAXValueCGSizeType, &rect.size)) {
+            AXValueGetValue(static_cast<AXValueRef>(position), kAXValueTypeCGPoint, &rect.origin) &&
+            AXValueGetValue(static_cast<AXValueRef>(size), kAXValueTypeCGSize, &rect.size)) {
             const auto screen = CGRectIntersection(rect, bounds);
             if (!CGRectIsEmpty(screen)) {
                 packet.hasRect = 1;
