@@ -1,6 +1,7 @@
 #include "MobileTransport.h"
 
 #include <android/log.h>
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -120,6 +121,22 @@ namespace osmium::mobile
 
         std::mutex g_StunDnsCacheMutex;
         std::unordered_map<std::string, CachedIpv4Dns> g_StunDnsCache;
+
+        int OpenExtraPunchSocket()
+        {
+            int s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (s < 0) return -1;
+            sockaddr_in any{};
+            any.sin_family = AF_INET;
+            if (::bind(s, reinterpret_cast<const sockaddr*>(&any), sizeof(any)) != 0)
+            {
+                ::close(s);
+                return -1;
+            }
+            int f = fcntl(s, F_GETFL, 0);
+            if (f >= 0) fcntl(s, F_SETFL, f | O_NONBLOCK);
+            return s;
+        }
     }
 
     uint64_t MobileTransport::NowMillis()
@@ -164,6 +181,7 @@ namespace osmium::mobile
         m_ActiveSock.store(-1, std::memory_order_release);
         m_UdpConnected.store(false, std::memory_order_release);
         m_PunchAttemptCount = 0;
+        CloseExtraSockets();
         if (s4 >= 0) ::close(s4);
         if (s6 >= 0 && s6 != s4) ::close(s6);
     }
@@ -208,6 +226,15 @@ namespace osmium::mobile
             g_StunDnsCache[key] = CachedIpv4Dns{outAddr.sin_addr, NowMillis() + 300000ULL};
         }
         return true;
+    }
+
+    void MobileTransport::CloseExtraSockets(int keep)
+    {
+        for (int s : m_ExtraSocks)
+        {
+            if (s != keep) ::close(s);
+        }
+        m_ExtraSocks.clear();
     }
 
     bool MobileTransport::InitializeAndProbeStun(
@@ -318,6 +345,7 @@ namespace osmium::mobile
             bool tryBothFormats;
             sockaddr_in addr4{};
             bool resolved = false;
+            int sendSeq = -1;
         };
         std::vector<StunTarget> stunTargets;
         if (stunHost && *stunHost && stunPort > 0)
@@ -340,9 +368,13 @@ namespace osmium::mobile
         rfcReq[4] = 0x21; rfcReq[5] = 0x12; rfcReq[6] = 0xA4; rfcReq[7] = 0x42; // Magic Cookie
         RandomBytes(rfcReq + 8, 12);
 
-        auto sendStunTo = [&](const StunTarget& target)
+        int nextSendSeq = 0;
+        std::vector<natpunch::StunObservation> natObs;
+        uint16_t srflxPort = 0;
+        auto sendStunTo = [&](StunTarget& target)
         {
             if (!target.resolved) return;
+            if (target.sendSeq < 0) target.sendSeq = nextSendSeq++;
             sockaddr_storage stunSs{};
             std::memcpy(&stunSs, &target.addr4, sizeof(sockaddr_in));
             RawSendTo(m_Sock4, stunSs, sizeof(sockaddr_in), rfcReq, sizeof(rfcReq));
@@ -353,10 +385,13 @@ namespace osmium::mobile
         };
 
         bool stunResolved = false;
-        auto waitStunReply = [&](uint64_t waitDeadlineMs)
+        auto waitStunReply = [&](uint64_t waitDeadlineMs, size_t wantObs = 1)
         {
-            while (!stunResolved)
+            while (natObs.size() < wantObs)
             {
+                if (wantObs > 1 && natObs.size() >= 2 &&
+                    natpunch::ClassifyNat(natObs).kind == natpunch::NatKind::Cone)
+                    break;
                 uint64_t nowMs = NowMillis();
                 if (nowMs >= waitDeadlineMs) break;
                 int remMs = static_cast<int>(waitDeadlineMs - nowMs);
@@ -418,6 +453,32 @@ namespace osmium::mobile
                     mapped4.sin_family = AF_INET;
                     std::memcpy(&mapped4.sin_addr, mappedIp, 4);
                     mapped4.sin_port = htons(mappedPort);
+
+                    natpunch::StunObservation ob;
+                    ob.serverIp = ntohl(from.sin_addr.s_addr);
+                    ob.serverPort = ntohs(from.sin_port);
+                    ob.mappedIp = ntohl(mapped4.sin_addr.s_addr);
+                    ob.mappedPort = mappedPort;
+                    bool seenServer = false;
+                    for (const auto& prev : natObs)
+                    {
+                        seenServer |= prev.serverIp == ob.serverIp && prev.serverPort == ob.serverPort;
+                    }
+                    if (!seenServer)
+                    {
+                        for (const auto& t : stunTargets)
+                        {
+                            if (t.resolved && t.addr4.sin_addr.s_addr == from.sin_addr.s_addr &&
+                                t.addr4.sin_port == from.sin_port)
+                            {
+                                ob.sendSeq = t.sendSeq;
+                                break;
+                            }
+                        }
+                        natObs.push_back(ob);
+                    }
+                    if (stunResolved) continue;
+                    srflxPort = mappedPort;
                     if (ClassifyIPv4(ntohl(mapped4.sin_addr.s_addr)) != IPv4Class::Invalid)
                     {
                         CandidateEndpoint srflx;
@@ -471,11 +532,50 @@ namespace osmium::mobile
 
         if (!stunResolved && NowMillis() < totalStunDeadline)
         {
-            for (const auto& target : stunTargets)
+            for (auto& target : stunTargets)
             {
                 sendStunTo(target);
             }
             waitStunReply(totalStunDeadline);
+        }
+
+        // NAT type: compare the mappings that different STUN servers see for this socket.
+        if (stunResolved)
+        {
+            const uint64_t probeDeadline = NowMillis() + 250ULL;
+            for (auto& t : stunTargets)
+            {
+                if (NowMillis() >= probeDeadline) break;
+                bool answered = false;
+                for (const auto& ob : natObs)
+                {
+                    answered |= t.resolved && ob.serverIp == ntohl(t.addr4.sin_addr.s_addr) &&
+                        ob.serverPort == t.port;
+                }
+                if (answered) continue;
+                if (!t.resolved) t.resolved = ResolveIPv4(t.host.c_str(), t.port, t.addr4);
+                sendStunTo(t);
+            }
+            waitStunReply(probeDeadline, 3);
+
+            m_LocalNat = natpunch::ClassifyNat(natObs);
+            const std::string natType = natpunch::EncodeNatType(m_LocalNat);
+            const uint16_t natPort = natpunch::NatCandidatePort(natObs, srflxPort);
+            if (!natType.empty() && natPort != 0 && ClassifyIPv4(m_LocalNat.publicIp) == IPv4Class::Public)
+            {
+                sockaddr_in nat4{};
+                nat4.sin_family = AF_INET;
+                nat4.sin_addr.s_addr = htonl(m_LocalNat.publicIp);
+                nat4.sin_port = htons(natPort);
+                CandidateEndpoint natCand;
+                std::memcpy(&natCand.addr, &nat4, sizeof(sockaddr_in));
+                natCand.addrLen = sizeof(sockaddr_in);
+                natCand.type = natType;
+                natCand.tier = 3;
+                candidates.push_back(natCand);
+            }
+            LOGI("NAT type %s (delta=%d, base=%u, %zu STUN servers answered)",
+                 natpunch::NatKindName(m_LocalNat.kind), m_LocalNat.delta, m_LocalNat.basePort, natObs.size());
         }
 
         // Windows always advertises a loopback candidate so same-machine /
@@ -627,6 +727,41 @@ namespace osmium::mobile
             return false;
         }
 
+        natpunch::NatKind peerNat = natpunch::NatKind::Unknown;
+        int peerNatDelta = 0;
+        uint16_t peerNatPort = 0;
+        uint32_t peerPublicIp = 0; // network byte order
+        for (const auto& c : peerCandidates)
+        {
+            if (c.addr.ss_family != AF_INET || c.tier != 3) continue;
+            const auto* sa = reinterpret_cast<const sockaddr_in*>(&c.addr);
+            if (natpunch::DecodeNatType(c.type, peerNat, peerNatDelta))
+            {
+                peerNatPort = ntohs(sa->sin_port);
+                peerPublicIp = sa->sin_addr.s_addr;
+                break;
+            }
+            if (peerPublicIp == 0) peerPublicIp = sa->sin_addr.s_addr;
+        }
+        const natpunch::PunchPlan plan = peerPublicIp != 0
+                                             ? natpunch::PlanPunch(m_LocalNat, peerNat, peerNatDelta, peerNatPort)
+                                             : natpunch::PunchPlan{};
+        if (!plan.IsDefault())
+        {
+            punchTimeoutMs = std::max(punchTimeoutMs, static_cast<int32_t>(plan.minTimeoutMs));
+            while (static_cast<int>(m_ExtraSocks.size()) < plan.extraSockets)
+            {
+                int xs = OpenExtraPunchSocket();
+                if (xs < 0) break;
+                m_ExtraSocks.push_back(xs);
+            }
+            if (plan.sweepPorts && !m_PortSweep) m_PortSweep = std::make_unique<natpunch::PortSweep>();
+            LOGI("NAT punch plan (attempt %d): local=%s peer=%s extraSockets=%zu predictedPorts=%zu sweep=%d "
+                 "timeout=%dms",
+                 attempt, natpunch::NatKindName(m_LocalNat.kind), natpunch::NatKindName(peerNat),
+                 m_ExtraSocks.size(), plan.peerPorts.size(), plan.sweepPorts ? 1 : 0, punchTimeoutMs);
+        }
+
         if (attempt >= 2)
         {
             std::vector<CandidateEndpoint> expanded;
@@ -671,11 +806,10 @@ namespace osmium::mobile
             }
         }
 
-        bool hasTier1 = false, hasTier2 = false;
+        bool hasTier1 = false;
         for (const auto& c : peerCandidates)
         {
             if (c.tier == 1) hasTier1 = true;
-            else if (c.tier == 2 && m_Sock6 >= 0) hasTier2 = true;
         }
 
         uint8_t punchPkt[24]{};
@@ -693,8 +827,10 @@ namespace osmium::mobile
         std::memcpy(punchAckPkt + 8, m_SessionToken, 16);
 
         const uint64_t tStart = NowMillis();
-        const uint64_t tStartTier2 = (attempt == 1 && hasTier1) ? 35ULL : 0ULL;
-        const uint64_t tStartTier3 = (attempt == 1) ? (tStartTier2 + (hasTier2 ? 70ULL : 0ULL)) : 0ULL;
+        // No tier staggering: every candidate and every strategy starts at t=0, so
+        // nothing is spent waiting for a tier that may never answer.
+        const uint64_t tStartTier2 = 0;
+        const uint64_t tStartTier3 = 0;
         const uint64_t deadline = tStart + static_cast<uint64_t>(std::max(500, punchTimeoutMs));
 
         uint64_t lastBlastMs = 0;
@@ -706,6 +842,15 @@ namespace osmium::mobile
         sockaddr_storage bestPeer{};
         socklen_t bestPeerLen = 0;
         int bestSock = -1;
+        uint64_t lastSprayMs = 0;
+        int sweepSent = 0;
+        std::vector<uint16_t> sweepBatch;
+        std::vector<int> punchSocks;
+        std::vector<pollfd> pfds;
+        sockaddr_storage sprayDst{};
+        auto* sprayDst4 = reinterpret_cast<sockaddr_in*>(&sprayDst);
+        sprayDst4->sin_family = AF_INET;
+        sprayDst4->sin_addr.s_addr = peerPublicIp;
 
         while (!m_Closed.load(std::memory_order_acquire) && !IsHostCancelled())
         {
@@ -746,12 +891,56 @@ namespace osmium::mobile
                 }
             }
 
-            pollfd pfds[2]{};
-            nfds_t nfds = 0;
-            pfds[nfds++] = {m_Sock4, POLLIN, 0};
-            if (m_Sock6 >= 0) pfds[nfds++] = {m_Sock6, POLLIN, 0};
+            if (!plan.IsDefault() && !receivedPunch)
+            {
+                punchSocks.clear();
+                if (m_Sock4 >= 0) punchSocks.push_back(m_Sock4);
+                punchSocks.insert(punchSocks.end(), m_ExtraSocks.begin(), m_ExtraSocks.end());
 
-            int sel = ::poll(pfds, nfds, 12);
+                if (lastSprayMs == 0 || now - lastSprayMs >= static_cast<uint64_t>(natpunch::kSprayIntervalMs))
+                {
+                    lastSprayMs = now;
+                    for (int xs : punchSocks)
+                    {
+                        for (const auto& cand : peerCandidates)
+                        {
+                            if (cand.tier == 3 && cand.addr.ss_family == AF_INET)
+                                RawSendTo(xs, cand.addr, cand.addrLen, punchPkt, sizeof(punchPkt));
+                        }
+                        if (!plan.sprayPeerPorts) continue;
+                        for (uint16_t port : plan.peerPorts)
+                        {
+                            sprayDst4->sin_port = htons(port);
+                            RawSendTo(xs, sprayDst, sizeof(sockaddr_in), punchPkt, sizeof(punchPkt));
+                        }
+                    }
+                }
+                if (plan.sweepPorts && m_PortSweep)
+                {
+                    const int due = natpunch::BlastProbesDue(elapsed) - sweepSent;
+                    if (due > 0)
+                    {
+                        sweepSent += due;
+                        for (int xs : punchSocks)
+                        {
+                            m_PortSweep->Take(static_cast<size_t>(due), sweepBatch);
+                            for (uint16_t port : sweepBatch)
+                            {
+                                sprayDst4->sin_port = htons(port);
+                                RawSendTo(xs, sprayDst, sizeof(sockaddr_in), punchPkt, sizeof(punchPkt));
+                            }
+                        }
+                    }
+                }
+            }
+
+            pfds.clear();
+            pfds.push_back({m_Sock4, POLLIN, 0});
+            if (m_Sock6 >= 0) pfds.push_back({m_Sock6, POLLIN, 0});
+            for (int xs : m_ExtraSocks) pfds.push_back({xs, POLLIN, 0});
+            const nfds_t nfds = static_cast<nfds_t>(pfds.size());
+
+            int sel = ::poll(pfds.data(), nfds, 12);
             if (sel > 0)
             {
                 for (nfds_t i = 0; i < nfds; ++i)
@@ -817,8 +1006,30 @@ namespace osmium::mobile
 
         if (!receivedPunch || bestSock < 0)
         {
-            LOGW("P2P punch attempt %d did not complete within %dms", attempt, punchTimeoutMs);
+            LOGW("P2P punch attempt %d did not complete within %dms (local=%s peer=%s sweepProbes=%d)", attempt,
+                 punchTimeoutMs, natpunch::NatKindName(m_LocalNat.kind), natpunch::NatKindName(peerNat),
+                 sweepSent * static_cast<int>(std::max<size_t>(punchSocks.size(), 1)));
             return false;
+        }
+
+        if (bestSock != m_Sock4 && bestSock != m_Sock6)
+        {
+            // A symmetric-NAT extra socket won: it becomes the IPv4 data socket.
+            CloseExtraSockets(bestSock);
+            if (m_Sock4 >= 0) ::close(m_Sock4);
+            if (m_Sock6 >= 0) ::close(m_Sock6);
+            m_Sock6 = -1;
+            m_Sock4 = bestSock;
+            ConfigureUdpBuffers(bestSock);
+            sockaddr_in la{};
+            socklen_t laLen = sizeof(la);
+            if (::getsockname(bestSock, reinterpret_cast<sockaddr*>(&la), &laLen) == 0)
+                m_LocalPort4 = ntohs(la.sin_port);
+            LOGI("Symmetric NAT punch won on an extra socket (local port %u)", m_LocalPort4);
+        }
+        else
+        {
+            CloseExtraSockets();
         }
 
         for (int i = 0; i < 3; ++i)
@@ -881,6 +1092,7 @@ namespace osmium::mobile
         m_ActiveSock.store(-1, std::memory_order_release);
         m_UdpConnected.store(false, std::memory_order_release);
         m_PunchAttemptCount = 0;
+        CloseExtraSockets();
         if (s4 >= 0) ::close(s4);
         if (s6 >= 0 && s6 != s4) ::close(s6);
 
