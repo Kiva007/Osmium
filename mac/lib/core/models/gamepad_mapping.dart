@@ -22,16 +22,39 @@ class GamepadMapping {
   };
   static const axes = ['LX', 'LY', 'RX', 'RY', 'LT', 'RT'];
 
+  static bool _validInput(String input) =>
+      input.isEmpty ||
+      buttons.containsKey(input) ||
+      axes.contains(input) ||
+      (input.startsWith('-') && axes.contains(input.substring(1)));
+
+  static Map<String, String> parseText(String text) {
+    final bindings = <String, String>{};
+    if (text.trim().isEmpty) return const {};
+    for (final binding in text.split(RegExp(r'[,，\n]'))) {
+      final pair = binding.split(':');
+      if (pair.length != 2) {
+        throw const FormatException('Expected output:input');
+      }
+      final output = pair[0].trim();
+      final input = pair[1].trim();
+      if ((!buttons.containsKey(output) && !axes.contains(output)) ||
+          !_validInput(input) ||
+          bindings.containsKey(output)) {
+        throw const FormatException('Invalid gamepad binding');
+      }
+      bindings[output] = input;
+    }
+    return decode(bindings);
+  }
+
   static Map<String, String> decode(Object? json) {
     if (json is! Map) return const {};
     final result = <String, String>{};
     for (final output in [...buttons.keys, ...axes]) {
       final input = json[output];
       if (input is! String || input == output) continue;
-      if (input.isEmpty ||
-          buttons.containsKey(input) ||
-          axes.contains(input) ||
-          (input.startsWith('-') && axes.contains(input.substring(1)))) {
+      if (_validInput(input)) {
         result[output] = input;
       }
     }

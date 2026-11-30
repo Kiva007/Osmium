@@ -214,6 +214,18 @@ class SignalingClient {
   SignalingConnectionState get state => _state;
   String get serverUrl => _serverUrl;
 
+  (String?, int) stunEndpoint({
+    required bool relayOnly,
+    required int portOverride,
+  }) {
+    if (relayOnly) return (null, 0);
+    if (portOverride > 0 && portOverride <= 65535) {
+      final host = Uri.tryParse(serverUrl)?.host ?? '';
+      return (host.isNotEmpty ? host : advertisedStunHost, portOverride);
+    }
+    return (advertisedStunHost, advertisedStunPort);
+  }
+
   final _stateCtrl = StreamController<SignalingConnectionState>.broadcast();
   final _devicesCtrl = StreamController<List<AccountDeviceDto>>.broadcast();
   final _incomingCtrl = StreamController<IncomingConnectEvent>.broadcast();
@@ -269,6 +281,27 @@ class SignalingClient {
   Stream<(String, String)> get sessionEndedStream => _sessionEndedCtrl.stream;
   Stream<String> get sessionEstablishedStream => _sessionEstablishedCtrl.stream;
   Stream<int> get cooldownStream => _cooldownCtrl.stream;
+
+  final _cooldownClock = Stopwatch()..start();
+  int _cooldownUntilMs = 0;
+
+  int get remainingConnectCooldownMs =>
+      (_cooldownUntilMs - _cooldownClock.elapsedMilliseconds).clamp(
+        0,
+        0x7fffffff,
+      );
+
+  void _updateConnectCooldown(int ms, {bool clear = false}) {
+    if (ms > 0) {
+      _cooldownUntilMs = _cooldownClock.elapsedMilliseconds + ms;
+    } else if (clear) {
+      _cooldownUntilMs = 0;
+    } else {
+      return;
+    }
+    _cooldownCtrl.add(ms > 0 ? ms : 0);
+  }
+
   Stream<void> get quickLaunchSyncStream => _quickLaunchSyncCtrl.stream;
   Stream<QuickLaunchStartResponseEvent> get quickLaunchStartResponseStream =>
       _quickLaunchStartResCtrl.stream;
@@ -737,7 +770,10 @@ class SignalingClient {
         if (root['stunPort'] is num) {
           advertisedStunPort = (root['stunPort'] as num).toInt();
         }
-        _cooldownCtrl.add((root['cooldownRemainingMs'] as num?)?.toInt() ?? 0);
+        _updateConnectCooldown(
+          (root['cooldownRemainingMs'] as num?)?.toInt() ?? 0,
+          clear: true,
+        );
         if (_ltoken != _registeredLtoken) {
           _registeredLtoken = _ltoken;
           sendJson({'type': 'auth_update', 'ltoken': _ltoken});
@@ -897,7 +933,10 @@ class SignalingClient {
             (root['remainingMs'] as num?)?.toInt() ??
             (root['cooldownMs'] as num?)?.toInt() ??
             0;
-        _cooldownCtrl.add(ms);
+        _updateConnectCooldown(
+          ms,
+          clear: root['reason']?.toString().toUpperCase() == 'CLEARED',
+        );
         break;
 
       case 'error':

@@ -7,6 +7,7 @@ import '../../core/models/account_models.dart';
 class SecureStorageService {
   static const _kAccountSessionKey = 'osmium_account_session_v1';
   static const _kFixedAccessCodeKey = 'osmium_fixed_access_code_v1';
+  static const _kTemporaryCodeKey = 'osmium_temporary_code_v1';
 
   final FlutterSecureStorage _storage = const FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
@@ -36,6 +37,17 @@ class SecureStorageService {
   Future<void> clearAccountSession() async {
     await _storage.delete(key: _kAccountSessionKey);
   }
+
+  Future<String> loadTemporaryCode() async {
+    try {
+      return await _storage.read(key: _kTemporaryCodeKey) ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> saveTemporaryCode(String code) =>
+      _storage.write(key: _kTemporaryCodeKey, value: code);
 
   Future<String> loadFixedAccessCode() async {
     try {

@@ -4,6 +4,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <Carbon/Carbon.h>
+#include <CoreAudio/CoreAudio.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <mbedtls/platform_util.h>
@@ -11,6 +12,7 @@
 #include "MobileTransport.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -20,6 +22,119 @@
 
 using namespace osmium::mobile;
 namespace proto = osmium::proto;
+namespace {
+constexpr int64_t kRemoteInputTag = 0x4f534d49554d;
+}
+
+@interface OsmiumPrivacyScreen : NSObject
+@property(nonatomic, readonly) NSSet<NSNumber*>* windowIDs;
+- (BOOL)showWithWallpaper:(NSString*)path stopSession:(dispatch_block_t)stopSession;
+- (void)hide;
+@end
+
+@implementation OsmiumPrivacyScreen {
+    NSArray<NSPanel*>* _panels;
+    NSStatusItem* _statusItem;
+    id _globalMonitor;
+    id _localMonitor;
+    id _screenObserver;
+    id _sleepObserver;
+    id _sessionObserver;
+    dispatch_block_t _stopSession;
+}
+
+- (BOOL)showWithWallpaper:(NSString*)path stopSession:(dispatch_block_t)stopSession {
+    NSArray<NSScreen*>* screens = NSScreen.screens;
+    if (screens.count == 0) return NO;
+
+    _stopSession = [stopSession copy];
+    _statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    if (!_statusItem.button) {
+        [self hide];
+        return NO;
+    }
+    _statusItem.button.title = @"隐私屏";
+    NSMenu* menu = [[NSMenu alloc] init];
+    NSMenuItem* disconnect = [menu addItemWithTitle:@"退出隐私屏并断开连接"
+        action:@selector(disconnectSession:) keyEquivalent:@""];
+    disconnect.target = self;
+    _statusItem.menu = menu;
+
+    BOOL (^isExitKey)(NSEvent*) = ^BOOL(NSEvent* event) {
+        const auto modifiers = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        const auto required = NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift;
+        CGEventRef cg = event.CGEvent;
+        return event.keyCode == kVK_ANSI_P && (modifiers & (required | NSEventModifierFlagCommand)) == required &&
+            (!cg || CGEventGetIntegerValueField(cg, kCGEventSourceUserData) != kRemoteInputTag);
+    };
+    _globalMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent* event) {
+        if (isExitKey(event)) stopSession();
+    }];
+    _localMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent*(NSEvent* event) {
+        if (!isExitKey(event)) return event;
+        stopSession();
+        return nil;
+    }];
+    _screenObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) { stopSession(); }];
+    auto* workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    _sleepObserver = [workspace addObserverForName:NSWorkspaceWillSleepNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) { stopSession(); }];
+    _sessionObserver = [workspace addObserverForName:NSWorkspaceSessionDidResignActiveNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) { stopSession(); }];
+
+    NSImage* image = path.length ? [[NSImage alloc] initWithContentsOfFile:path] : nil;
+    auto* panels = [NSMutableArray<NSPanel*> arrayWithCapacity:screens.count];
+    auto* ids = [NSMutableSet<NSNumber*> setWithCapacity:screens.count];
+    for (NSScreen* screen in screens) {
+        auto* panel = [[NSPanel alloc] initWithContentRect:screen.frame
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        panel.backgroundColor = NSColor.blackColor;
+        panel.opaque = YES;
+        panel.hasShadow = NO;
+        panel.hidesOnDeactivate = NO;
+        panel.ignoresMouseEvents = YES;
+        panel.level = NSMainMenuWindowLevel - 1;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
+        [panel setFrame:screen.frame display:NO];
+        if (image) {
+            auto* view = [[NSImageView alloc] initWithFrame:panel.contentView.bounds];
+            view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            view.imageScaling = NSImageScaleProportionallyUpOrDown;
+            view.image = image;
+            [panel.contentView addSubview:view];
+        }
+        [panel orderFrontRegardless];
+        [panels addObject:panel];
+        [ids addObject:@(panel.windowNumber)];
+    }
+    _panels = [panels copy];
+    _windowIDs = [ids copy];
+    return YES;
+}
+
+- (void)disconnectSession:(id)sender {
+    if (_stopSession) _stopSession();
+}
+
+- (void)hide {
+    for (NSPanel* panel in _panels) [panel orderOut:nil];
+    _panels = nil;
+    if (_statusItem) [NSStatusBar.systemStatusBar removeStatusItem:_statusItem];
+    _statusItem = nil;
+    if (_globalMonitor) [NSEvent removeMonitor:_globalMonitor];
+    if (_localMonitor) [NSEvent removeMonitor:_localMonitor];
+    if (_screenObserver) [NSNotificationCenter.defaultCenter removeObserver:_screenObserver];
+    auto* workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    if (_sleepObserver) [workspace removeObserver:_sleepObserver];
+    if (_sessionObserver) [workspace removeObserver:_sessionObserver];
+    _globalMonitor = _localMonitor = _screenObserver = _sleepObserver = _sessionObserver = nil;
+    _stopSession = nil;
+}
+@end
+
 namespace {
 using Type = proto::AppPacketType;
 
@@ -105,13 +220,94 @@ constexpr MouseTypes mouse[] = {
     {kCGEventOtherMouseDown, kCGEventOtherMouseUp, kCGEventOtherMouseDragged, static_cast<CGMouseButton>(4)},
 };
 
+class SpeakerMute {
+public:
+    ~SpeakerMute() { Restore(); }
+
+    void SetRequested(bool requested, bool available) {
+        requested_ = requested;
+        if (!requested) Restore();
+        Refresh(available, requested);
+    }
+
+    void Refresh(bool available, bool retry = false) {
+        const auto output = available ? DefaultOutput() : kAudioObjectUnknown;
+        const bool changed = output != output_;
+        if (changed) {
+            Restore();
+            output_ = output;
+        }
+        UInt32 muted = 0;
+        const bool readable = ReadMute(output_, muted);
+        supported_ = readable && IsSettable(output_);
+        if (readable && muted == 0) {
+            owned_ = requested_ && supported_ && (changed || retry) && WriteMute(output_, 1);
+            muted = owned_ ? 1 : 0;
+        }
+        active_ = requested_ && readable && muted != 0;
+    }
+
+    void Restore() {
+        if (owned_) {
+            UInt32 muted = 0;
+            if (ReadMute(output_, muted) && muted != 0) WriteMute(output_, 0);
+        }
+        owned_ = false;
+        active_ = false;
+    }
+
+    bool supported() const { return supported_; }
+    bool active() const { return active_; }
+
+private:
+    static constexpr AudioObjectPropertyAddress kMute = {
+        kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain,
+    };
+
+    static AudioDeviceID DefaultOutput() {
+        constexpr AudioObjectPropertyAddress address = {
+            kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain,
+        };
+        AudioDeviceID device = kAudioObjectUnknown;
+        UInt32 size = sizeof(device);
+        return AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &size, &device) == noErr
+            ? device : kAudioObjectUnknown;
+    }
+
+    static bool IsSettable(AudioDeviceID device) {
+        Boolean settable = false;
+        return AudioObjectIsPropertySettable(device, &kMute, &settable) == noErr && settable;
+    }
+
+    static bool ReadMute(AudioDeviceID device, UInt32& muted) {
+        UInt32 size = sizeof(muted);
+        return device != kAudioObjectUnknown &&
+            AudioObjectGetPropertyData(device, &kMute, 0, nullptr, &size, &muted) == noErr;
+    }
+
+    static bool WriteMute(AudioDeviceID device, UInt32 muted) {
+        return AudioObjectSetPropertyData(device, &kMute, 0, nullptr, sizeof(muted), &muted) == noErr;
+    }
+
+    AudioDeviceID output_ = kAudioObjectUnknown;
+    bool requested_ = false;
+    bool owned_ = false;
+    bool supported_ = false;
+    bool active_ = false;
+};
+
+struct CaptureConfig {
+    int displayIndex, maxWidth, maxHeight, maxFps, maxBitrate, codec, encoder, udpVideoMtu;
+};
+
 struct Host {
     MobileTransport& transport;
     const bool viewOnly;
     const bool relay;
     std::vector<CGDirectDisplayID> displays;
     int activeDisplay = 0;
-    CGDirectDisplayID display = CGMainDisplayID();
+    const CaptureConfig config;
+    CGDirectDisplayID display = kCGNullDirectDisplay;
     CGRect bounds = CGDisplayBounds(display);
     bool reconfigure = false;
     bool trackTextFocus = false;
@@ -120,6 +316,11 @@ struct Host {
     AXUIElementRef focusedText = nullptr;
     const bool allowCursor;
     const bool captureAudio;
+    const bool allowPrivacyScreen;
+    NSString* const privacyWallpaper;
+    bool privacyRequested = false;
+    OsmiumPrivacyScreen* privacyScreen = nil;
+    const std::shared_ptr<std::atomic<bool>> stopFromPrivacy = std::make_shared<std::atomic<bool>>(false);
     bool showCursor;
     proto::AuthRequestPayload profile;
     std::array<int, 256> keys;
@@ -141,6 +342,8 @@ struct Host {
     std::atomic<MobileTransport*> audioTransport{nullptr};
     std::atomic<int> audioBitrate{128};
     std::atomic<bool> audioMuted{false};
+    SpeakerMute speakerMute;
+    uint16_t lastVirtualAudioAction = 0;
     AndroidAudioEngine micPlayback;
     OpusEncoder* audioEncoder = nullptr;
     static constexpr int audioFrameSize = 960;
@@ -159,9 +362,11 @@ struct Host {
     CMVideoCodecType codec = kCMVideoCodecType_H264;
     static constexpr size_t auxCapacity = 2048;
 
-    Host(MobileTransport& t, bool view, bool cursor, bool audio, const proto::AuthRequestPayload& p)
+    Host(MobileTransport& t, bool view, bool cursor, bool audio, const proto::AuthRequestPayload& p,
+         CaptureConfig limits, bool allowPrivacy, NSString* wallpaper)
         : transport(t), viewOnly(view), relay(t.GetRoute() == static_cast<int>(TransportRoute::CloudRelay)),
-          allowCursor(cursor), captureAudio(audio), showCursor(cursor), profile(p) {
+          config(limits), allowCursor(cursor), captureAudio(audio), allowPrivacyScreen(allowPrivacy && !view),
+          privacyWallpaper(wallpaper), showCursor(cursor), profile(p) {
         keys.fill(-1);
     }
     ~Host() {
@@ -173,9 +378,11 @@ struct Host {
         if (focusedText) CFRelease(focusedText);
     }
 
-    bool Stopping() const { return stop.load() || transport.IsHostCancelled(); }
+    bool Stopping() const { return stop.load() || stopFromPrivacy->load() || transport.IsHostCancelled(); }
     void Run();
     void RunCapture();
+    bool ShowPrivacyScreen();
+    void HidePrivacyScreen();
     void ResetEncoder();
     bool SetupEncoder();
     void OnSample(CMSampleBufferRef sample);
@@ -185,6 +392,10 @@ struct Host {
     void SendFrame(CMSampleBufferRef sample);
     void Process(const std::vector<uint8_t>& packet);
     void SendStatus();
+    bool CanMuteSpeaker() const {
+        auto* audio = audioTransport.load();
+        return !viewOnly && captureAudio && audio && audio->IsConnected();
+    }
     void SendTextFocus();
     void Gamepad(const proto::InputGamepadPayload& input);
     void Key(uint16_t vk, bool down, bool extended = false);
@@ -203,6 +414,7 @@ struct Host {
             }
         }
         CGEventSetFlags(event, flags);
+        CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
         CGEventPost(kCGSessionEventTap, event);
         CFRelease(event);
     }
@@ -252,7 +464,28 @@ void Host::Run() {
     stop.store(true);
     for (uint16_t vk = 0; vk < keys.size(); ++vk) Key(vk, false);
     for (size_t i = 0; i < buttons.size(); ++i) if (buttons[i]) Button(i, false, Cursor());
+    speakerMute.Restore();
+    HidePrivacyScreen();
     if (status.load() != -2) status.store(status.load() == 0 ? -2 : -1);
+}
+
+bool Host::ShowPrivacyScreen() {
+    const auto localStop = stopFromPrivacy;
+    NSString* wallpaper = privacyWallpaper;
+    __block OsmiumPrivacyScreen* screen = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        auto* overlay = [OsmiumPrivacyScreen new];
+        if ([overlay showWithWallpaper:wallpaper stopSession:^{ localStop->store(true); }]) screen = overlay;
+    });
+    privacyScreen = screen;
+    return screen != nil;
+}
+
+void Host::HidePrivacyScreen() {
+    if (!privacyScreen) return;
+    auto* overlay = privacyScreen;
+    dispatch_sync(dispatch_get_main_queue(), ^{ [overlay hide]; });
+    privacyScreen = nil;
 }
 
 void Host::RunCapture() {
@@ -263,9 +496,11 @@ void Host::RunCapture() {
                     return true;
             return false;
         };
+        // Remove the local overlays before switching back to an unfiltered stream.
+        if (!privacyRequested) HidePrivacyScreen();
         auto ready = dispatch_semaphore_create(0);
         __block SCShareableContent* content = nil;
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:!privacyRequested
             completionHandler:^(SCShareableContent* result, NSError*) {
                 content = result;
                 dispatch_semaphore_signal(ready);
@@ -276,20 +511,47 @@ void Host::RunCapture() {
         }
         displays.clear();
         const auto primary = CGMainDisplayID();
+        for (SCDisplay* screen in content.displays) displays.push_back(screen.displayID);
+        std::sort(displays.begin(), displays.end(), [primary](auto a, auto b) {
+            if (a == b) return false;
+            if (a == primary || b == primary) return a == primary;
+            const auto lhs = CGDisplayBounds(a).origin, rhs = CGDisplayBounds(b).origin;
+            if (lhs.x != rhs.x) return lhs.x < rhs.x;
+            if (lhs.y != rhs.y) return lhs.y < rhs.y;
+            return a < b;
+        });
+        if (display == kCGNullDirectDisplay && config.displayIndex >= 0 &&
+            static_cast<size_t>(config.displayIndex) < displays.size()) {
+            display = displays[config.displayIndex];
+        }
+        if (std::find(displays.begin(), displays.end(), display) == displays.end()) display = displays.front();
         SCDisplay* selected = nil;
-        for (SCDisplay* screen in content.displays) {
-            if (screen.displayID == display) selected = screen;
-            if (screen.displayID == primary) displays.insert(displays.begin(), primary);
-            else displays.push_back(screen.displayID);
-        }
-        if (!selected) {
-            display = displays.front();
-            for (SCDisplay* screen in content.displays)
-                if (screen.displayID == display) { selected = screen; break; }
-        }
+        for (SCDisplay* screen in content.displays)
+            if (screen.displayID == display) { selected = screen; break; }
         activeDisplay = static_cast<int>(std::find(displays.begin(), displays.end(), display) - displays.begin());
         bounds = CGDisplayBounds(display);
-        if (!selected || !SetupEncoder()) {
+        SCContentFilter* filter = nil;
+        if (selected && privacyRequested) {
+            const auto pid = NSProcessInfo.processInfo.processIdentifier;
+            SCRunningApplication* ownApp = nil;
+            for (SCRunningApplication* app in content.applications) {
+                if (app.processID == pid) { ownApp = app; break; }
+            }
+            if (ownApp) {
+                auto* exceptions = [NSMutableArray<SCWindow*> array];
+                NSSet<NSNumber*>* overlayIDs = privacyScreen.windowIDs;
+                for (SCWindow* window in content.windows) {
+                    if (window.owningApplication.processID == pid && ![overlayIDs containsObject:@(window.windowID)]) {
+                        [exceptions addObject:window];
+                    }
+                }
+                // Exclude this application's future windows before ordering the overlays on screen.
+                filter = [[SCContentFilter alloc] initWithDisplay:selected excludingApplications:@[ownApp]
+                    exceptingWindows:exceptions];
+            }
+            if (!filter && !privacyScreen) privacyRequested = false;
+        }
+        if (!selected || (privacyRequested && !filter) || !SetupEncoder()) {
             ResetEncoder();
             status.store(-2);
             return;
@@ -301,7 +563,7 @@ void Host::RunCapture() {
         config.minimumFrameInterval = CMTimeMake(1, fps);
         config.queueDepth = 3;
         config.showsCursor = showCursor;
-        auto* filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
+        if (!filter) filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
         auto* output = [OsmiumCaptureOutput new];
         output.host = this;
         if (@available(macOS 13.0, *)) {
@@ -329,6 +591,10 @@ void Host::RunCapture() {
             dispatch_semaphore_signal(started);
         }
         if (wait(started) && captureOK && !Stopping()) {
+            if (privacyRequested && !privacyScreen && !ShowPrivacyScreen()) {
+                privacyRequested = false;
+                reconfigure = true;
+            }
             auto lastRx = MobileTransport::NowMillis();
             auto nextStatus = lastRx;
             std::vector<uint8_t> packet;
@@ -392,20 +658,32 @@ bool Host::SetupEncoder() {
     const int nativeW = static_cast<int>(CGDisplayPixelsWide(display));
     const int nativeH = static_cast<int>(CGDisplayPixelsHigh(display));
     if (nativeW <= 1 || nativeH <= 1) return false;
-    const auto fit = [](int requested, int maximum) { return requested > 0 ? std::clamp(requested, 320, maximum) : maximum; };
-    const double scale = std::min({1.0, static_cast<double>(fit(profile.desiredWidth, relay ? 1920 : 3840)) / nativeW,
-        static_cast<double>(fit(profile.desiredHeight, relay ? 1080 : 2160)) / nativeH});
+    const auto cap = [](int setting, int minimum, int maximum) {
+        return setting > 0 ? std::clamp(setting, minimum, maximum) : maximum;
+    };
+    const auto maxWidth = cap(config.maxWidth, 320, relay ? 1920 : 3840);
+    const auto maxHeight = cap(config.maxHeight, 240, relay ? 1080 : 2160);
+    const double scale = std::min({1.0, static_cast<double>(cap(profile.desiredWidth, 320, maxWidth)) / nativeW,
+        static_cast<double>(cap(profile.desiredHeight, 240, maxHeight)) / nativeH});
     width = std::max(2, static_cast<int>(nativeW * scale) & ~1);
     height = std::max(2, static_cast<int>(nativeH * scale) & ~1);
-    fps = std::clamp(profile.desiredFps > 0 ? profile.desiredFps : 60, 10, relay ? 60 : 120);
-    bitrate = std::clamp(profile.desiredBitrateKbps > 0 ? profile.desiredBitrateKbps : 6000, 1000, relay ? 8000 : 60000);
-    const auto create = [this] {
-        return VTCompressionSessionCreate(nullptr, width, height, codec, nullptr, nullptr, nullptr,
+    fps = cap(profile.desiredFps > 0 ? profile.desiredFps : 60, 10, cap(config.maxFps, 10, relay ? 60 : 120));
+    bitrate = cap(profile.desiredBitrateKbps > 0 ? profile.desiredBitrateKbps : 6000, 1000,
+        cap(config.maxBitrate, 1000, relay ? 8000 : 60000));
+    NSDictionary* specification = nil;
+    if (config.encoder == 1) {
+        specification = @{(__bridge NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES};
+    } else if (config.encoder == 2) {
+        specification = @{(__bridge NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO};
+    }
+    const auto create = [this, specification] {
+        return VTCompressionSessionCreate(nullptr, width, height, codec, (__bridge CFDictionaryRef)specification, nullptr, nullptr,
             [](void* ctx, void*, OSStatus result, VTEncodeInfoFlags, CMSampleBufferRef sample) {
                 if (result == noErr && sample) static_cast<Host*>(ctx)->SendFrame(sample);
             }, this, &encoder) == noErr;
     };
-    if (profile.codecPreference == static_cast<int>(proto::VideoCodecId::HEVC)) codec = kCMVideoCodecType_HEVC;
+    const auto preferred = profile.codecPreference > 0 ? profile.codecPreference : config.codec;
+    codec = preferred == static_cast<int>(proto::VideoCodecId::HEVC) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     if (!create()) {
         if (codec == kCMVideoCodecType_H264) return false;
         codec = kCMVideoCodecType_H264;
@@ -570,7 +848,12 @@ void Host::SendFrame(CMSampleBufferRef sample) {
         appendNal(avcc.data() + offset, size);
         offset += size;
     }
-    const size_t chunkSize = relay ? proto::kMaxRelayVideoChunkPayload : proto::kMaxWanVideoChunkPayload;
+    size_t chunkSize = relay ? proto::kMaxRelayVideoChunkPayload : proto::kMaxWanVideoChunkPayload;
+    if (!relay && config.udpVideoMtu != 0) {
+        constexpr size_t overhead = sizeof(proto::EncryptedFrameHeader) + sizeof(proto::VideoChunkHeader) + 48;
+        const size_t mtu = std::clamp(config.udpVideoMtu, 1000, 1280);
+        chunkSize = std::min(chunkSize, mtu - overhead);
+    }
     const size_t chunks = (annexB.size() + chunkSize - 1) / chunkSize;
     // One relay frame must fit in the send queue without evicting itself.
     if (chunks > (relay ? 96 : 8192)) { forceKey.store(true); return; }
@@ -598,6 +881,7 @@ void Host::SendFrame(CMSampleBufferRef sample) {
 }
 
 void Host::SendStatus() {
+    speakerMute.Refresh(CanMuteSpeaker());
     const auto nativeW = CGDisplayPixelsWide(display);
     const auto nativeH = CGDisplayPixelsHigh(display);
     auto* screens = [NSMutableArray arrayWithCapacity:displays.size()];
@@ -616,6 +900,8 @@ void Host::SendStatus() {
         @"streamWidth": @(width), @"streamHeight": @(height), @"fps": @(fps),
         @"bitrateKbps": @(bitrate), @"displays": screens,
         @"micPlayback": @(!viewOnly && audioTransport.load() != nullptr),
+        @"speakerMuteSupported": @(speakerMute.supported()), @"virtualSpeakerActive": @(speakerMute.active()),
+        @"allowPrivacyScreen": @(allowPrivacyScreen), @"privacyScreenActive": @(privacyScreen != nil),
     } options:0 error:nullptr];
     if (!json.length) return;
     std::vector<uint8_t> packet(sizeof(proto::AppPacketHeader) + json.length);
@@ -765,9 +1051,30 @@ void Host::Process(const std::vector<uint8_t>& packet) {
         });
     }
     if (viewOnly || Stopping()) return;
+    if (type == Type::ControlVirtualAudio && len == sizeof(proto::ControlVirtualAudioPayload)) {
+        if (hdr->flags & proto::kAppFlagHasActionSeq) {
+            if (lastVirtualAudioAction != 0 && static_cast<int16_t>(hdr->reserved - lastVirtualAudioAction) <= 0)
+                return;
+            lastVirtualAudioAction = hdr->reserved;
+        }
+        const auto* params = reinterpret_cast<const proto::ControlVirtualAudioPayload*>(data);
+        speakerMute.SetRequested(params->virtualSpeakerEnabled != 0, CanMuteSpeaker());
+        SendStatus();
+        return;
+    }
     if (type == Type::ControlSystemAction && len == sizeof(proto::ControlSystemActionPayload)) {
         const auto action = reinterpret_cast<const proto::ControlSystemActionPayload*>(data)->action;
-        if (action == static_cast<int32_t>(proto::SystemActionId::OpenTaskManager)) {
+        if (action == static_cast<int32_t>(proto::SystemActionId::EnablePrivacyScreen) && allowPrivacyScreen) {
+            if (!privacyRequested) {
+                privacyRequested = true;
+                reconfigure = true;
+            }
+        } else if (action == static_cast<int32_t>(proto::SystemActionId::DisablePrivacyScreen)) {
+            if (privacyRequested) {
+                privacyRequested = false;
+                reconfigure = true;
+            }
+        } else if (action == static_cast<int32_t>(proto::SystemActionId::OpenTaskManager)) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
                 NSURL* app = [workspace URLForApplicationWithBundleIdentifier:@"com.apple.ActivityMonitor"];
@@ -889,13 +1196,17 @@ EXPORT void OsmiumMac_SetHostRole(void* transport) {
     static_cast<MobileTransport*>(transport)->SetHostRole();
 }
 
-EXPORT int32_t OsmiumMac_StartHost(void* handle, const uint8_t* tag, int32_t flags,
-    int32_t timeout, void** outHost) {
-    if (!handle || !tag || !outHost) return -2;
+EXPORT int32_t OsmiumMac_StartHostConfigured(void* handle, const uint8_t* tag, int32_t flags,
+    int32_t timeout, void** outHost, const int32_t* settings, const char* wallpaperPath) {
+    if (!handle || !tag || !outHost || !settings) return -2;
+    const CaptureConfig capture{settings[0], settings[1], settings[2], settings[3],
+        settings[4], settings[5], settings[6], settings[7]};
     *outHost = nullptr;
     const bool viewOnly = (flags & 1) != 0;
     const bool showCursor = (flags & 2) == 0;
     const bool captureAudio = (flags & 4) == 0;
+    const bool allowPrivacy = (flags & 8) != 0;
+    NSString* wallpaper = allowPrivacy && wallpaperPath ? [NSString stringWithUTF8String:wallpaperPath] : nil;
     auto& transport = *static_cast<MobileTransport*>(handle);
     const auto deadline = MobileTransport::NowMillis() + std::clamp(timeout, 500, 12000);
     std::vector<uint8_t> packet;
@@ -910,7 +1221,8 @@ EXPORT int32_t OsmiumMac_StartHost(void* handle, const uint8_t* tag, int32_t fla
         if (transport.IsHostCancelled()) return 0;
         if (!CGPreflightScreenCaptureAccess() || (!viewOnly && !CGPreflightPostEventAccess())) return -2;
         try {
-            auto host = std::make_unique<Host>(transport, viewOnly, showCursor, captureAudio, *req);
+            auto host = std::make_unique<Host>(transport, viewOnly, showCursor, captureAudio, *req, capture,
+                allowPrivacy, wallpaper);
             mbedtls_platform_zeroize(req->authTag, sizeof(req->authTag));
             ReplyAuth(transport, true);
             auto* ptr = host.get();
@@ -920,6 +1232,12 @@ EXPORT int32_t OsmiumMac_StartHost(void* handle, const uint8_t* tag, int32_t fla
         } catch (...) { return -2; }
     }
     return 0;
+}
+
+EXPORT int32_t OsmiumMac_StartHost(void* handle, const uint8_t* tag, int32_t flags,
+    int32_t timeout, void** outHost) {
+    const int32_t defaults[8]{};
+    return OsmiumMac_StartHostConfigured(handle, tag, flags, timeout, outHost, defaults, nullptr);
 }
 
 EXPORT int32_t OsmiumMac_HostStatus(void* host) { return static_cast<Host*>(host)->status.load(); }

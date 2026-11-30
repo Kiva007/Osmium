@@ -135,8 +135,44 @@ class PlatformBridge {
 
   Future<void> showMainWindow() => _invoke<void>('showMainWindow');
 
+  Future<void> hostSessionStarted({
+    required String controllerName,
+    required bool notify,
+    required bool dockAttention,
+    required bool lockWindow,
+  }) => _invoke<void>('hostSessionStarted', {
+    'controllerName': controllerName,
+    'notify': notify,
+    'dockAttention': dockAttention,
+    'lockWindow': lockWindow,
+  });
+
+  Future<void> hostSessionEnded() => _invoke<void>('hostSessionEnded');
+
+  /// Returns null when the picker is canceled and false if import fails.
+  Future<bool?> choosePrivacyWallpaper() =>
+      _invoke<bool>('choosePrivacyWallpaper');
+
+  Future<String?> privacyWallpaperPath() =>
+      _invoke<String>('privacyWallpaperPath');
+
   Future<String?> desktopWallpaperPath() =>
       _invoke<String>('desktopWallpaperPath');
+
+  Future<List<String>> hostDisplays() async =>
+      (await _invoke<List<Object?>>('hostDisplays'))
+          ?.whereType<String>()
+          .toList() ??
+      const [];
+
+  Future<Map<Object?, Object?>> hostPermissionStatus() async =>
+      await _invoke<Map<Object?, Object?>>('hostPermissionStatus') ?? const {};
+
+  Future<bool> openHostPermissionSettings(String permission) async =>
+      await _invoke<bool>('openHostPermissionSettings', {
+        'permission': permission,
+      }) ??
+      false;
 
   Future<String?> hostPermissions({bool request = false}) =>
       _invoke<String>('hostPermissions', {'request': request});

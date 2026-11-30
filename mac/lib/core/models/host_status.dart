@@ -48,9 +48,12 @@ class HostSessionStatusDto {
     this.yuv444 = false,
     this.mouseMode = 0,
     this.virtualSpeakerActive = false,
+    this.speakerMuteSupported = false,
     this.virtualMicActive = false,
     this.micPlayback = false,
     this.screenLocked = false,
+    this.allowPrivacyScreen = false,
+    this.privacyScreenActive = false,
     this.touchInput = false,
     this.displays = const [],
   });
@@ -68,9 +71,12 @@ class HostSessionStatusDto {
   final bool yuv444;
   final int mouseMode;
   final bool virtualSpeakerActive;
+  final bool speakerMuteSupported;
   final bool virtualMicActive;
   final bool micPlayback;
   final bool screenLocked;
+  final bool allowPrivacyScreen;
+  final bool privacyScreenActive;
 
   /// The host injects Windows touch input (protocol `InputTouch`); older
   /// hosts only take mouse events.
@@ -101,9 +107,12 @@ class HostSessionStatusDto {
       yuv444: json['yuv444'] == true,
       mouseMode: (json['mouseMode'] as num?)?.toInt() ?? 0,
       virtualSpeakerActive: json['virtualSpeakerActive'] == true,
+      speakerMuteSupported: json['speakerMuteSupported'] == true,
       virtualMicActive: json['virtualMicActive'] == true,
       micPlayback: json['micPlayback'] == true,
       screenLocked: json['screenLocked'] == true,
+      allowPrivacyScreen: json['allowPrivacyScreen'] == true,
+      privacyScreenActive: json['privacyScreenActive'] == true,
       touchInput: json['touchInput'] == true,
       displays: displays,
     );

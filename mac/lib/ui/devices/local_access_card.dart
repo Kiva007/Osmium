@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:macos_glass/macos_glass.dart';
@@ -9,8 +11,10 @@ import '../shell/shell_scope.dart';
 import '../theme/osmium_mac_theme.dart';
 import '../widgets/glass_focus.dart';
 import '../widgets/osmium_card.dart';
-import '../widgets/osmium_dialogs.dart';
 
+/// Windows RemoteConnectPage "本设备" card: header with the allow switch, then
+/// the device ID on the left and the verify-method / access-code pills plus
+/// the share button on the right, all bottom-aligned.
 class LocalAccessCard extends StatefulWidget {
   const LocalAccessCard({super.key, required this.app});
 
@@ -23,13 +27,15 @@ class LocalAccessCard extends StatefulWidget {
 class _LocalAccessCardState extends State<LocalAccessCard> {
   bool _visible = false;
   String? _visibleCode;
+  int _copyVersion = 0;
+  bool _copied = false;
 
   @override
   Widget build(BuildContext context) {
     final app = widget.app;
     final host = app.host;
     final id = app.identity.deviceId;
-    final theme = MacosTheme.of(context).typography;
+    final secondary = OsmiumMacTheme.secondaryText(context);
     return ListenableBuilder(
       listenable: host,
       builder: (context, _) {
@@ -59,28 +65,133 @@ class _LocalAccessCardState extends State<LocalAccessCard> {
         final toggle = app.initialized && !host.changing
             ? host.setEnabled
             : null;
-        void activate() => toggle?.call(!host.enabled);
         Future<void> copy() async {
-          if (!canShare || host.controllerName != null) return;
-          await Clipboard.setData(ClipboardData(text: '设备码：$id\n验证码：$code'));
-          if (context.mounted) OsmiumToast.show(context, '已复制连接信息');
+          await Clipboard.setData(
+            ClipboardData(
+              text:
+                  'Osmium设备ID: ${DeviceIdentity.formatDeviceId(id)} | '
+                  '远控代码: $code',
+            ),
+          );
+          final version = ++_copyVersion;
+          if (!mounted) return;
+          setState(() => _copied = true);
+          await Future<void>.delayed(const Duration(milliseconds: 1800));
+          if (mounted && version == _copyVersion) {
+            setState(() => _copied = false);
+          }
         }
 
-        return OsmiumCard(
-          padding: const EdgeInsets.all(18),
+        final idColumn = Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          spacing: 6,
+          children: [
+            Text('本设备ID', style: TextStyle(fontSize: 12, color: secondary)),
+            Text(
+              app.initialized ? DeviceIdentity.formatDeviceId(id) : '—',
+              style: const TextStyle(
+                fontSize: 26,
+                fontWeight: FontWeight.w600,
+                height: 1.15,
+                fontFeatures: OsmiumMacTheme.tabular,
+              ),
+            ),
+          ],
+        );
+        final pills = IntrinsicWidth(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 14,
+            mainAxisSize: MainAxisSize.min,
+            spacing: 8,
+            children: [
+              _Pill(
+                children: [
+                  Text(
+                    '验证方式：',
+                    style: TextStyle(fontSize: 13, color: secondary),
+                  ),
+                  Expanded(
+                    child: MacosPopupButton<int>(
+                      value: method,
+                      onChanged: host.streaming ? null : setMethod,
+                      items: const [
+                        MacosPopupMenuItem(value: 0, child: Text('临时验证码直连')),
+                        MacosPopupMenuItem(value: 1, child: Text('验证码 + 本机确认')),
+                        MacosPopupMenuItem(value: 2, child: Text('使用固定安全代码')),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              _Pill(
+                children: [
+                  Text(
+                    '验证码：',
+                    style: TextStyle(fontSize: 13, color: secondary),
+                  ),
+                  Expanded(
+                    child: Text(
+                      canShare ? (visible ? code : '••••••') : '—',
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: OsmiumMacTheme.tabular,
+                      ),
+                    ),
+                  ),
+                  _PillIcon(
+                    icon: visible
+                        ? CupertinoIcons.eye_slash
+                        : CupertinoIcons.eye,
+                    tooltip: visible ? '隐藏验证码' : '显示验证码',
+                    onPressed: canShare
+                        ? () => setState(() {
+                            _visible = !visible;
+                            _visibleCode = code;
+                          })
+                        : null,
+                  ),
+                  _PillIcon(
+                    icon: CupertinoIcons.arrow_clockwise,
+                    tooltip: '刷新验证码',
+                    onPressed: canShare && method != 2
+                        ? host.refreshCode
+                        : null,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
+        final share = OsmiumButton(
+          controlSize: ControlSize.large,
+          secondary: true,
+          onPressed: canShare ? copy : null,
+          child: Text(_copied ? '已复制 ✓' : '复制并分享'),
+        );
+
+        return OsmiumCard(
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 18,
             children: [
               Row(
-                spacing: 8,
                 children: [
-                  Expanded(child: Text('本机', style: theme.headline)),
-                  const Text('允许远程控制'),
+                  const Text(
+                    '本设备',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(width: 16),
+                  const Text('允许他人远程协助', style: TextStyle(fontSize: 13)),
+                  const SizedBox(width: 10),
                   GlassFocus(
-                    onActivate: toggle == null ? null : activate,
+                    onActivate: toggle == null
+                        ? null
+                        : () => toggle(!host.enabled),
                     child: Semantics(
-                      label: '允许远程控制',
+                      label: '允许他人远程协助',
                       child: GlassSwitch(
                         value: host.enabled,
                         onChanged: toggle,
@@ -89,105 +200,29 @@ class _LocalAccessCardState extends State<LocalAccessCard> {
                   ),
                 ],
               ),
-              Row(
-                spacing: 8,
-                children: [
-                  const Text('验证方式'),
-                  MacosPopupButton<int>(
-                    value: method,
-                    onChanged: host.streaming ? null : setMethod,
-                    items: const [
-                      MacosPopupMenuItem(value: 0, child: Text('临时验证码直连')),
-                      MacosPopupMenuItem(value: 1, child: Text('验证码 + 本机确认')),
-                      MacosPopupMenuItem(value: 2, child: Text('使用固定安全代码')),
-                    ],
-                  ),
-                ],
-              ),
               LayoutBuilder(
                 builder: (context, constraints) {
-                  final device = Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: 4,
-                    children: [
-                      const Text('设备码'),
-                      Text(
-                        app.initialized
-                            ? DeviceIdentity.formatDeviceId(id)
-                            : '—',
-                        style: theme.title2.copyWith(
-                          fontFeatures: OsmiumMacTheme.tabular,
-                        ),
-                      ),
-                    ],
-                  );
-                  final credentials = Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: 7,
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        spacing: 4,
-                        children: [
-                          const Text('验证码'),
-                          Text(
-                            canShare ? (visible ? code : '••••••') : '—',
-                            style: theme.title2.copyWith(
-                              fontFeatures: OsmiumMacTheme.tabular,
-                            ),
-                          ),
-                        ],
-                      ),
-                      MacosTooltip(
-                        message: visible ? '隐藏验证码' : '显示验证码',
-                        child: MacosIconButton(
-                          icon: MacosIcon(
-                            visible
-                                ? CupertinoIcons.eye_slash
-                                : CupertinoIcons.eye,
-                            size: 16,
-                          ),
-                          onPressed: canShare
-                              ? () => setState(() {
-                                  _visible = !visible;
-                                  _visibleCode = code;
-                                })
-                              : null,
-                        ),
-                      ),
-                      MacosTooltip(
-                        message: '刷新验证码',
-                        child: MacosIconButton(
-                          icon: const MacosIcon(
-                            CupertinoIcons.arrow_clockwise,
-                            size: 16,
-                          ),
-                          onPressed: canShare && method != 2
-                              ? host.refreshCode
-                              : null,
-                        ),
-                      ),
-                      OsmiumButton(
-                        controlSize: ControlSize.regular,
-                        secondary: true,
-                        onPressed: canShare ? copy : null,
-                        child: const Text('复制'),
-                      ),
-                    ],
-                  );
-                  if (constraints.maxWidth < 360) {
+                  if (constraints.maxWidth < 560) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: 12,
-                      children: [device, credentials],
+                      spacing: 14,
+                      children: [
+                        idColumn,
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          spacing: 12,
+                          children: [pills, share],
+                        ),
+                      ],
                     );
                   }
                   return Row(
                     crossAxisAlignment: CrossAxisAlignment.end,
-                    spacing: 16,
+                    spacing: 20,
                     children: [
-                      Expanded(child: device),
-                      credentials,
+                      Expanded(child: idColumn),
+                      pills,
+                      share,
                     ],
                   );
                 },
@@ -201,6 +236,53 @@ class _LocalAccessCardState extends State<LocalAccessCard> {
           ),
         );
       },
+    );
+  }
+}
+
+/// Windows `OsmiumSubtlePillBrush` strip, one control height tall.
+class _Pill extends StatelessWidget {
+  const _Pill({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: kOsmiumControlHeight,
+      padding: const EdgeInsets.only(left: 12, right: 6),
+      decoration: BoxDecoration(
+        color: OsmiumMacTheme.isDark(context)
+            ? const Color(0x16FFFFFF)
+            : const Color(0x0B000000),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(spacing: 6, children: children),
+    );
+  }
+}
+
+class _PillIcon extends StatelessWidget {
+  const _PillIcon({required this.icon, required this.tooltip, this.onPressed});
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return MacosTooltip(
+      message: tooltip,
+      child: MacosIconButton(
+        icon: MacosIcon(
+          icon,
+          size: 16,
+          color: MacosTheme.of(context).typography.body.color,
+        ),
+        boxConstraints: const BoxConstraints.tightFor(width: 26, height: 26),
+        padding: EdgeInsets.zero,
+        onPressed: onPressed,
+      ),
     );
   }
 }

@@ -14,6 +14,7 @@ import '../engine/osmium_engine.dart';
 import '../engine/platform_bridge.dart';
 import '../signaling/signaling_client.dart';
 import 'aux_channel.dart';
+import 'host_capture_config.dart';
 import 'relay_packets.dart';
 import 'session_clipboard.dart';
 
@@ -22,8 +23,10 @@ class HostSessionController extends ChangeNotifier {
     this._signaling,
     this._engine,
     this._platform,
-    this._settings,
-  ) {
+    this._settings, {
+    Future<void> Function(String)? persistCode,
+    // ignore: prefer_initializing_formals
+  }) : _persistCode = persistCode {
     _incoming = _signaling.incomingConnectStream.listen(_connect);
     _ended = _signaling.sessionEndedStream.listen((event) {
       if (_attempt?.request.sessionId == event.$1.toUpperCase()) {
@@ -44,11 +47,35 @@ class HostSessionController extends ChangeNotifier {
   String _code = '';
   String? _error;
 
+  final Future<void> Function(String)? _persistCode;
+  Future<void> _codeWrite = Future.value();
+
+  void initializeTemporaryCode(String saved) {
+    if (_enabled || _code.isNotEmpty) return;
+    if (_settings().accessCodeRefreshPolicy !=
+            AccessCodeRefreshPolicy.onAppStartup &&
+        RegExp(r'^[A-Z0-9]{6}$').hasMatch(saved)) {
+      _code = saved;
+    } else {
+      _rotateCode();
+    }
+  }
+
+  void _rotateCode() {
+    final code = _code = DeviceIdentity.generateAccessCode();
+    final persist = _persistCode;
+    if (persist != null) {
+      _codeWrite = _codeWrite
+          .then((_) => persist(code))
+          .catchError((Object _) {});
+    }
+  }
+
   bool get enabled => _enabled;
   bool get canAcceptConnection =>
       _enabled && !_controllerOpen && _attempt == null;
   bool get changing => _changing;
-  String get code => _code;
+  String get code => _enabled ? _code : '';
   String? get error => _error;
   String? get controllerName => _attempt?.request.clientName;
   IncomingConnectEvent? get controllerRequest => _attempt?.request;
@@ -62,6 +89,7 @@ class HostSessionController extends ChangeNotifier {
   Future<bool> Function(IncomingConnectEvent request)? confirmIncoming;
   String? get sessionId => _attempt?.request.sessionId;
   bool get streaming => _attempt?.streaming == true;
+  bool get windowLocked => _attempt?.lockWindow == true;
   DateTime? get streamingSince => _attempt?.streamingSince;
   bool get canSendClipboard =>
       streaming && _attempt?.aux?.canSendClipboard == true;
@@ -85,7 +113,6 @@ class HostSessionController extends ChangeNotifier {
     _error = null;
     if (!enabled) {
       _enabled = false;
-      _code = '';
       _end();
       _signaling.setAllowRemote(false);
       _changed();
@@ -105,7 +132,7 @@ class HostSessionController extends ChangeNotifier {
     };
     if (_error == null) {
       _enabled = true;
-      _code = DeviceIdentity.generateAccessCode();
+      if (_code.isEmpty) _rotateCode();
       _signaling.setAllowRemote(!_controllerOpen);
     }
     _changed();
@@ -113,7 +140,7 @@ class HostSessionController extends ChangeNotifier {
 
   void refreshCode() {
     if (_enabled && _attempt == null) {
-      _code = DeviceIdentity.generateAccessCode();
+      _rotateCode();
       _changed();
     }
   }
@@ -235,7 +262,6 @@ class HostSessionController extends ChangeNotifier {
       if (await _platform.hostPermissions() != 'ready') {
         if (!attempt.active) return;
         _enabled = false;
-        _code = '';
         _signaling.setAllowRemote(false);
         _error = '受控权限已失效，请检查系统设置。';
         return _reject(
@@ -332,10 +358,11 @@ class HostSessionController extends ChangeNotifier {
         return;
       }
 
-      final created = await _createTransport(
-        settings.relayOnly ? null : _signaling.advertisedStunHost,
-        settings.relayOnly ? 0 : _signaling.advertisedStunPort,
+      final (stunHost, stunPort) = _signaling.stunEndpoint(
+        relayOnly: settings.relayOnly,
+        portOverride: settings.stunPortOverride,
       );
+      final created = await _createTransport(stunHost, stunPort);
       if (created == null) throw StateError('Transport unavailable');
       final (address, candidates) = created;
       final transport = Pointer<Void>.fromAddress(address);
@@ -354,10 +381,7 @@ class HostSessionController extends ChangeNotifier {
         final audioKey = _engine.deriveAudioKey(material.aesKey32);
         if (audioKey != null) {
           try {
-            final audio = await _createTransport(
-              settings.relayOnly ? null : _signaling.advertisedStunHost,
-              settings.relayOnly ? 0 : _signaling.advertisedStunPort,
-            );
+            final audio = await _createTransport(stunHost, stunPort);
             if (audio != null) {
               final pointer = Pointer<Void>.fromAddress(audio.$1);
               attempt.audioTransport = pointer;
@@ -476,6 +500,17 @@ class HostSessionController extends ChangeNotifier {
         enabled: punched && route.kcpEnabled,
       );
       final tag = material.authTag32;
+      final capture = HostCaptureConfig.fromSettings(
+        settings,
+        viewOnly: viewOnly,
+        privacyWallpaperPath:
+            settings.hostAllowPrivacyScreen &&
+                settings.hostUsePrivacyWallpaper &&
+                !viewOnly
+            ? await _platform.privacyWallpaperPath()
+            : null,
+      );
+      if (!attempt.active) return;
       var (result, hostAddress) = await _startHost(
         address,
         tag,
@@ -483,6 +518,7 @@ class HostSessionController extends ChangeNotifier {
         settings.hostCaptureCursor,
         audioTransport != null,
         punched ? 5500 : 12000,
+        capture,
       );
       if (result == 0 &&
           punched &&
@@ -496,6 +532,7 @@ class HostSessionController extends ChangeNotifier {
           settings.hostCaptureCursor,
           audioTransport != null,
           12000,
+          capture,
         );
       }
       if (hostAddress != 0) host = Pointer<Void>.fromAddress(hostAddress);
@@ -590,6 +627,18 @@ class HostSessionController extends ChangeNotifier {
         if (!attempt.streaming && status == 1) {
           attempt.streaming = true;
           attempt.streamingSince = DateTime.now();
+          final current = _settings();
+          attempt.lockWindow = current.hostLockWindowDuringRemote;
+          unawaited(
+            _platform.hostSessionStarted(
+              controllerName: request.clientName.trim().isEmpty
+                  ? request.clientId
+                  : request.clientName,
+              notify: current.hostNotifyOnConnect,
+              dockAttention: current.hostFlashDockOnConnect,
+              lockWindow: attempt.lockWindow,
+            ),
+          );
           _changed();
         }
         if (attempt.streaming &&
@@ -629,6 +678,11 @@ class HostSessionController extends ChangeNotifier {
       attempt.relay?.close();
       attempt.audioRelay?.close();
       if (host != null) await _stopHost(host.address);
+      if (attempt.streaming) {
+        await _platform.hostSessionEnded();
+        attempt.lockWindow = false;
+        _changed();
+      }
       await audioSetup;
       _engine.destroyTransport(attempt.audioTransport);
       final transport = attempt.transport;
@@ -637,7 +691,13 @@ class HostSessionController extends ChangeNotifier {
       material?.aesKey32.fillRange(0, 32, 0);
       material?.authTag32.fillRange(0, 32, 0);
       _attempt = null;
-      if (_enabled && tunnelReady) _code = DeviceIdentity.generateAccessCode();
+      if (tunnelReady &&
+          refreshesCodeAfterSession(
+            _settings().accessCodeRefreshPolicy,
+            sameAccount: request.sameAccountVerified,
+          )) {
+        _rotateCode();
+      }
       _changed();
     }
   }
@@ -734,6 +794,7 @@ class _HostAttempt {
   final cancelled = Completer<void>();
   bool get active => !cancelled.isCompleted;
   bool streaming = false;
+  bool lockWindow = false;
   DateTime? streamingSince;
   Pointer<Void>? transport;
   _HostRelay? relay;
@@ -796,6 +857,7 @@ Future<(int, int)> _startHost(
   bool showCursor,
   bool captureAudio,
   int timeout,
+  HostCaptureConfig capture,
 ) => Isolate.run(
   () => OsmiumEngine().startHost(
     Pointer<Void>.fromAddress(address),
@@ -804,6 +866,7 @@ Future<(int, int)> _startHost(
     timeout,
     showCursor: showCursor,
     captureAudio: captureAudio,
+    capture: capture,
   ),
 );
 

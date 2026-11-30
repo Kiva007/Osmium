@@ -16,6 +16,7 @@ import '../../core/models/host_status.dart';
 import '../../core/models/osmium_settings.dart';
 import '../engine/osmium_engine.dart';
 import '../engine/platform_bridge.dart';
+import 'gamepad_mouse.dart';
 import '../signaling/signaling_client.dart';
 import 'aux_channel.dart';
 import 'relay_packets.dart';
@@ -235,10 +236,30 @@ class RemoteSessionController extends ChangeNotifier {
   Timer? _textFocusTimer;
 
   bool _audioMuted = false;
+  bool _windowFocused = true;
   bool get audioMuted => _audioMuted;
 
+  void setWindowFocused(bool focused) {
+    if (_windowFocused == focused) return;
+    _windowFocused = focused;
+    if (!focused) _resetGamepadMouse();
+    if (_settings.muteOnFocusLoss) _updateAudioMute();
+  }
+
+  void _updateAudioMute() => engine.setAudioMute(
+    _sessionHandle,
+    _audioMuted || (_settings.muteOnFocusLoss && !_windowFocused),
+  );
+
   bool _virtualSpeaker = false;
+  bool _speakerPreferenceApplied = false;
   bool get virtualSpeaker => _virtualSpeaker;
+  bool get canToggleVirtualSpeaker =>
+      !viewOnly &&
+      hostStatus.inputAllowed &&
+      (hostStatus.platform != 'macos' ||
+          hostStatus.speakerMuteSupported ||
+          virtualSpeaker);
 
   bool _micEnabled = false;
   bool get micEnabled => _micEnabled;
@@ -285,6 +306,20 @@ class RemoteSessionController extends ChangeNotifier {
   AuxTransferChannel? _auxChannel;
   StreamSubscription<NativeInputEvent>? _nativeInputSub;
   final _gamepads = <int, NativeGamepadEvent>{};
+  final _startTaps = <int, Timer>{};
+  late final _gamepadMouse = GamepadMouse(
+    onActivate: (index) => _sendGamepad(index, _gamepads[index], neutral: true),
+    move: sendRelativeMouse,
+    button: (button, down) => engine.sendMouseButton(
+      _sessionHandle,
+      button: _settings.swapMouseButtons ? 3 - button : button,
+      isDown: down,
+    ),
+    scroll: (dx, dy) {
+      final sign = _settings.reverseScroll ? -1 : 1;
+      sendMouseWheel(dx: dx * sign, dy: dy * sign);
+    },
+  );
   StreamSubscription<(String, String)>? _sessionEndSub;
   StreamSubscription<String>? _sessionEstablishedSub;
   SessionClipboard? _clipboard;
@@ -384,6 +419,8 @@ class RemoteSessionController extends ChangeNotifier {
     _hostName = req.targetDeviceName;
     _viewOnly = req.viewOnly;
     _hostStatus = const HostSessionStatusDto();
+    _virtualSpeaker = false;
+    _speakerPreferenceApplied = false;
     _errorMessage = null;
     _pendingCaptcha = null;
     _hasReceivedFirstFrame = false;
@@ -552,8 +589,11 @@ class RemoteSessionController extends ChangeNotifier {
     Future<NativeSurfaceInfo?>? preSurfaceFuture;
     try {
       final engineFactory = _isolateEngineFactory;
-      final preStunHost = relayOnly ? null : signaling.advertisedStunHost;
-      final preStunPort = relayOnly ? 0 : signaling.advertisedStunPort;
+      final override = _settings.stunPortOverride;
+      final (preStunHost, preStunPort) = signaling.stunEndpoint(
+        relayOnly: relayOnly,
+        portOverride: override,
+      );
 
       preTransportFuture = _engineOpRunner<(int, String)?>(
         _createTransportOp(engineFactory, preStunHost, preStunPort),
@@ -678,6 +718,7 @@ class RemoteSessionController extends ChangeNotifier {
 
       // Rare fallback: challenge advertised a different STUN endpoint and pre-gather had no srflx.
       if (!relayOnly &&
+          override == 0 &&
           !aborted() &&
           transportRes != null &&
           !transportRes.$2.contains('"srflx"') &&
@@ -1421,6 +1462,9 @@ class RemoteSessionController extends ChangeNotifier {
     });
 
     _nativeInputSub?.cancel();
+    if (_audioMuted || (_settings.muteOnFocusLoss && !_windowFocused)) {
+      _updateAudioMute();
+    }
     _nativeInputSub = platformBridge.events.listen(_handleNativeInput);
     if (_settings.captureSystemKeys && !_viewOnly) {
       unawaited(platformBridge.setSystemKeyCapture(true));
@@ -1487,6 +1531,13 @@ class RemoteSessionController extends ChangeNotifier {
                 }
               }
               _virtualSpeaker = next.virtualSpeakerActive;
+              if (!_speakerPreferenceApplied &&
+                  _settings.enableAudio &&
+                  _settings.muteHostSpeakers &&
+                  canToggleVirtualSpeaker) {
+                _speakerPreferenceApplied = true;
+                if (!_virtualSpeaker) _setVirtualSpeaker(true);
+              }
               if (sizeChanged &&
                   next.streamWidth > 0 &&
                   next.streamHeight > 0) {
@@ -1598,20 +1649,66 @@ class RemoteSessionController extends ChangeNotifier {
         sendHidKey(usage, isDown);
         break;
       case NativeGamepadEvent():
-        if (event.connected) {
-          _gamepads[event.controllerIndex] = event;
-        } else {
-          _gamepads.remove(event.controllerIndex);
-        }
-        if (!_viewOnly) {
-          _sendGamepad(event.controllerIndex, _gamepads[event.controllerIndex]);
-        }
+        _handleGamepad(event);
         break;
     }
   }
 
-  void _sendGamepad(int index, NativeGamepadEvent? state) {
+  void _handleGamepad(NativeGamepadEvent event) {
+    final index = event.controllerIndex;
+    final previous = _gamepads[index];
+    if (event.connected) {
+      _gamepads[index] = event;
+    } else {
+      _gamepads.remove(index);
+      _startTaps.remove(index)?.cancel();
+    }
+    if (_viewOnly || _cancelling) return;
+    if (_settings.gamepadMouse &&
+        _windowFocused &&
+        (index == 0 || _settings.multiController)) {
+      final input = _gamepadMouse.update(
+        event,
+        startWasDown: (previous?.buttonsMask ?? 0) & GamepadMouse.start != 0,
+      );
+      switch (input) {
+        case GamepadMouseInput.mouse:
+          return;
+        case GamepadMouseInput.holdStart:
+          _startTaps.remove(index)?.cancel();
+          _sendGamepad(index, event, suppressStart: true);
+          return;
+        case GamepadMouseInput.tapStart:
+          _startTaps[index] = Timer(const Duration(milliseconds: 32), () {
+            _startTaps.remove(index);
+            _sendGamepad(index, _gamepads[index]);
+          });
+        case GamepadMouseInput.gamepad:
+          break;
+      }
+    }
+    _sendGamepad(index, _gamepads[index]);
+  }
+
+  void _resetGamepadMouse() {
+    _gamepadMouse.reset();
+    final taps = _startTaps.keys.toList();
+    for (final index in taps) {
+      _startTaps.remove(index)?.cancel();
+      _sendGamepad(index, _gamepads[index], neutral: true);
+    }
+  }
+
+  void _sendGamepad(
+    int index,
+    NativeGamepadEvent? state, {
+    bool suppressStart = false,
+    bool neutral = false,
+  }) {
     if (state != null && index != 0 && !_settings.multiController) return;
+    var buttons = state?.buttonsMask ?? 0;
+    if (suppressStart) buttons &= ~GamepadMouse.start;
+    if (_startTaps.containsKey(index)) buttons |= GamepadMouse.start;
     final (
       mask,
       lx,
@@ -1622,13 +1719,13 @@ class RemoteSessionController extends ChangeNotifier {
       rt,
     ) = GamepadMapping(_settings.bindingsForGamepad(state?.profile ?? ''))
         .apply(
-          mask: state?.buttonsMask ?? 0,
-          lx: state?.leftThumbX ?? 0,
-          ly: state?.leftThumbY ?? 0,
-          rx: state?.rightThumbX ?? 0,
-          ry: state?.rightThumbY ?? 0,
-          lt: state?.leftTrigger ?? 0,
-          rt: state?.rightTrigger ?? 0,
+          mask: neutral ? 0 : buttons,
+          lx: neutral ? 0 : state?.leftThumbX ?? 0,
+          ly: neutral ? 0 : state?.leftThumbY ?? 0,
+          rx: neutral ? 0 : state?.rightThumbX ?? 0,
+          ry: neutral ? 0 : state?.rightThumbY ?? 0,
+          lt: neutral ? 0 : state?.leftTrigger ?? 0,
+          rt: neutral ? 0 : state?.rightTrigger ?? 0,
         );
     // Windows sends SDL stick coordinates, where positive Y points down.
     engine.sendGamepad(
@@ -1778,6 +1875,7 @@ class RemoteSessionController extends ChangeNotifier {
   /// Releases everything the host may still think is held, e.g. after the
   /// window loses focus mid-chord.
   void releaseHeldInput() {
+    _resetGamepadMouse();
     if (_sessionHandle == null) return;
     engine.releaseHeldInput(_sessionHandle, includeKeys: true);
   }
@@ -1819,7 +1917,14 @@ class RemoteSessionController extends ChangeNotifier {
         _settings.fileTransferDirection != next.fileTransferDirection;
     final multiControllerChanged =
         _settings.multiController != next.multiController;
+    final focusMuteChanged = _settings.muteOnFocusLoss != next.muteOnFocusLoss;
+    if (_settings.gamepadMouse != next.gamepadMouse ||
+        multiControllerChanged ||
+        _settings.swapMouseButtons != next.swapMouseButtons) {
+      _resetGamepadMouse();
+    }
     _settings = next;
+    if (focusMuteChanged) _updateAudioMute();
     if (auxChanged) _publishAuxSettings();
     if (multiControllerChanged && !_viewOnly) {
       for (final pad in _gamepads.entries.where((entry) => entry.key != 0)) {
@@ -1850,18 +1955,24 @@ class RemoteSessionController extends ChangeNotifier {
 
   void toggleMute() {
     _audioMuted = !_audioMuted;
-    engine.setAudioMute(_sessionHandle, _audioMuted);
+    _updateAudioMute();
     notifyListeners();
   }
 
   void toggleVirtualSpeaker() {
-    _virtualSpeaker = !_virtualSpeaker;
+    if (!canToggleVirtualSpeaker) return;
+    _speakerPreferenceApplied = true;
+    _setVirtualSpeaker(!_virtualSpeaker);
+    notifyListeners();
+  }
+
+  void _setVirtualSpeaker(bool enabled) {
+    _virtualSpeaker = enabled;
     engine.setVirtualAudio(
       _sessionHandle,
-      virtualSpeaker: _virtualSpeaker,
+      virtualSpeaker: enabled,
       virtualMic: _micEnabled,
     );
-    notifyListeners();
   }
 
   Future<void> toggleMicPassthrough() async {
@@ -1922,6 +2033,20 @@ class RemoteSessionController extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool get canTogglePrivacyScreen {
+    final status = hostStatus;
+    return !viewOnly &&
+        status.inputAllowed &&
+        status.allowPrivacyScreen &&
+        (!status.screenLocked || status.privacyScreenActive);
+  }
+
+  void togglePrivacyScreen() {
+    if (!canTogglePrivacyScreen) return;
+    // Wire SystemActionId values shared with the Windows host.
+    sendSystemAction(hostStatus.privacyScreenActive ? 7 : 6);
+  }
+
   void sendSystemAction(int action) {
     engine.sendSystemAction(_sessionHandle, action);
   }
@@ -1970,6 +2095,7 @@ class RemoteSessionController extends ChangeNotifier {
   }
 
   Future<void> _cleanupNative({required bool notifySignaling}) async {
+    _resetGamepadMouse();
     _clipboard?.dispose();
     _clipboard = null;
     if (_micEnabled) _setMic(false);

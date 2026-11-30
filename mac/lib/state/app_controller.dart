@@ -83,6 +83,7 @@ class AppController extends ChangeNotifier {
     engine,
     platformBridge,
     () => _settings,
+    persistCode: secureStorage.saveTemporaryCode,
   );
 
   late final _hostAccountActions = HostAccountActions(
@@ -253,6 +254,7 @@ class AppController extends ChangeNotifier {
     );
     _settings = await settingsRepo.loadSettings();
     host.fixedAccessCode = await secureStorage.loadFixedAccessCode();
+    host.initializeTemporaryCode(await secureStorage.loadTemporaryCode());
     await _applyProxyPolicy();
     accountService.useProxyPolicy(signaling.proxy);
     _history = await settingsRepo.loadHistory();
@@ -677,6 +679,7 @@ class AppController extends ChangeNotifier {
   Future<void> updateSettings(OsmiumSettings next) async {
     if (_settings.enableEncryption != next.enableEncryption ||
         _settings.hostAllowInputControl != next.hostAllowInputControl ||
+        _settings.hostAllowPrivacyScreen != next.hostAllowPrivacyScreen ||
         _settings.hostCaptureAudio != next.hostCaptureAudio ||
         _settings.hostCaptureCursor != next.hostCaptureCursor) {
       host.disconnect();

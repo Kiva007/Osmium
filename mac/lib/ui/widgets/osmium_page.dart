@@ -36,7 +36,8 @@ class OsmiumPage extends StatelessWidget {
         titleWidth: 260,
         leading: leading,
         automaticallyImplyLeading: false,
-        actions: actions.isEmpty ? null : actions,
+        // Always a list: toggling between null and a list crashes ToolBar.
+        actions: actions,
       ),
       children: [
         ContentArea(

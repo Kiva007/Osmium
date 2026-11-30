@@ -1,0 +1,98 @@
+import '../../core/models/osmium_settings.dart';
+
+/// Host-side capture and encode limits handed to AppleHost, the macOS
+/// counterpart of the Windows `OsmiumHostConfig`.
+class HostCaptureConfig {
+  const HostCaptureConfig({
+    this.displayIndex = 0,
+    this.maxWidth = 0,
+    this.maxHeight = 0,
+    this.maxFps = 0,
+    this.maxBitrateKbps = 0,
+    this.codec = 0,
+    this.encoder = 0,
+    this.udpVideoMtu = 0,
+    this.allowPrivacyScreen = false,
+    this.privacyWallpaperPath,
+  });
+
+  /// Index into the host's display order: primary first, then left to right.
+  final int displayIndex;
+
+  /// 0 keeps the native size.
+  final int maxWidth;
+  final int maxHeight;
+
+  /// 0 leaves the controller's request unlimited by the host.
+  final int maxFps;
+  final int maxBitrateKbps;
+
+  /// Wire `VideoCodecId` (1 H.264, 2 HEVC) or 0 for auto.
+  final int codec;
+
+  /// [HostEncoderMode] index.
+  final int encoder;
+
+  /// Maximum direct-video IP packet size, or 0 for the protocol default.
+  final int udpVideoMtu;
+  static const minUdpVideoMtu = 1000;
+  static const maxUdpVideoMtu = 1280;
+  final bool allowPrivacyScreen;
+  final String? privacyWallpaperPath;
+
+  /// AppleHost caps every stream at 4K and 120 FPS, and its 60 Mbps encoder
+  /// ceiling, so the settings offer nothing above those.
+  static const fpsOptions = [30, 60, 90, 120];
+  static const resolutionOptions = <(int, int, String)>[
+    (3840, 2160, '4K'),
+    (3440, 1440, 'UWQHD'),
+    (2560, 1440, '2K'),
+    (1920, 1080, '1080p'),
+    (1280, 720, '720p'),
+  ];
+  static const minBitrateKbps = 2000;
+  static const maxBitrateKbps_ = 60000;
+
+  /// VideoToolbox encodes H.264 and HEVC; AV1 is decode-only on Apple
+  /// silicon, so an AV1 preference falls back to auto.
+  static int codecId(VideoCodecPref pref) => switch (pref) {
+    VideoCodecPref.h264 => 1,
+    VideoCodecPref.hevc => 2,
+    _ => 0,
+  };
+
+  factory HostCaptureConfig.fromSettings(
+    OsmiumSettings s, {
+    required bool viewOnly,
+    String? privacyWallpaperPath,
+  }) {
+    final limit = s.hostLimitVideoRates;
+    final allowPrivacy =
+        s.hostAllowPrivacyScreen && s.hostAllowInputControl && !viewOnly;
+    return HostCaptureConfig(
+      displayIndex: s.hostDisplayIndex < 0 ? 0 : s.hostDisplayIndex,
+      maxWidth: s.hostMaxHeight > 0 ? s.hostMaxWidth : 0,
+      maxHeight: s.hostMaxWidth > 0 ? s.hostMaxHeight : 0,
+      maxFps: limit ? s.hostMaxFps.clamp(10, fpsOptions.last) : 0,
+      maxBitrateKbps: limit
+          ? s.hostMaxBitrateKbps.clamp(minBitrateKbps, maxBitrateKbps_)
+          : 0,
+      codec: codecId(s.hostCodec),
+      encoder: s.hostEncoderMode.index,
+      udpVideoMtu: s.udpVideoMtu == 0
+          ? 0
+          : s.udpVideoMtu.clamp(minUdpVideoMtu, maxUdpVideoMtu),
+      allowPrivacyScreen: allowPrivacy,
+      privacyWallpaperPath: allowPrivacy && s.hostUsePrivacyWallpaper
+          ? privacyWallpaperPath
+          : null,
+    );
+  }
+}
+
+/// Windows `_pendingHostRefreshTempCode`: a session verified by code (not by
+/// the same account) consumes the temporary code unless it is manual-only.
+bool refreshesCodeAfterSession(
+  AccessCodeRefreshPolicy policy, {
+  required bool sameAccount,
+}) => !sameAccount && policy != AccessCodeRefreshPolicy.manualOnly;

@@ -11,7 +11,9 @@ import 'ui/shell/mac_shell.dart';
 import 'ui/theme/osmium_mac_theme.dart';
 
 class OsmiumMacApp extends ConsumerWidget {
-  const OsmiumMacApp({super.key});
+  const OsmiumMacApp({super.key, this.disableWallpaperTinting = false});
+
+  final bool disableWallpaperTinting;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -53,7 +55,7 @@ class OsmiumMacApp extends ConsumerWidget {
           child: child ?? const SizedBox.shrink(),
         ),
       ),
-      home: const MacShell(),
+      home: MacShell(disableWallpaperTinting: disableWallpaperTinting),
     );
   }
 }

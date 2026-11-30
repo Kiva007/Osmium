@@ -11,6 +11,7 @@ import IOKit.pwr_mgt
 import ServiceManagement
 import SystemConfiguration
 import UniformTypeIdentifiers
+import UserNotifications
 
 @available(macOS 15.0, *)
 private final class HostGamepadDelegate: HIDVirtualDeviceDelegate {
@@ -172,6 +173,8 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
   private var lastStates: [Int: [String: Int]] = [:]
   private var swapFaceButtons = false
   private var backgroundGamepad = false
+  private var hostAttention = 0
+  private var hostNotification: UUID?
 
   static func register(with registrar: FlutterPluginRegistrar) {
     let plugin = OsmiumNativePlugin(registry: registrar.textures)
@@ -187,6 +190,8 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
     events.onChange = { [weak self] in self?.updateGamepadTimer() }
     NotificationCenter.default.addObserver(self, selector: #selector(lostFocus),
       name: NSWindow.didResignKeyNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(clearHostAttention),
+      name: NSApplication.didBecomeActiveNotification, object: NSApp)
   }
 
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -220,6 +225,34 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
     case "showMainWindow":
       (NSApp.delegate as? AppDelegate)?.showWindow()
       result(nil)
+    case "hostSessionStarted":
+      (NSApp.delegate as? AppDelegate)?.setHostWindowLocked(args["lockWindow"] as? Bool == true)
+      if args["dockAttention"] as? Bool == true && !NSApp.isActive {
+        hostAttention = NSApp.requestUserAttention(.criticalRequest)
+      }
+      if args["notify"] as? Bool == true {
+        postHostNotification(args["controllerName"] as? String ?? "")
+      }
+      result(nil)
+    case "hostSessionEnded":
+      clearHostAttention()
+      hostNotification = nil
+      (NSApp.delegate as? AppDelegate)?.setHostWindowLocked(false)
+      result(nil)
+    case "choosePrivacyWallpaper":
+      let panel = NSOpenPanel()
+      panel.allowedContentTypes = [.jpeg, .png, .bmp]
+      panel.canChooseDirectories = false
+      panel.begin { response in
+        guard response == .OK, let url = panel.url else { result(nil); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+          let imported = Self.importPrivacyWallpaper(url)
+          DispatchQueue.main.async { result(imported) }
+        }
+      }
+    case "privacyWallpaperPath":
+      let url = Self.privacyWallpaperURL()
+      result(url.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil })
     case "desktopWallpaperPath":
       result(NSScreen.main.flatMap { NSWorkspace.shared.desktopImageURL(for: $0) }?.path)
     case "systemProxyForUrl":
@@ -361,6 +394,37 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
       default: break
       }
       result(nil)
+    case "hostDisplays":
+      let displayKey = NSDeviceDescriptionKey("NSScreenNumber")
+      let primary = CGMainDisplayID()
+      let displays = NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, String)? in
+        guard let id = screen.deviceDescription[displayKey] as? NSNumber else { return nil }
+        return (id.uint32Value, screen.localizedName)
+      }.sorted { lhs, rhs in
+        if lhs.0 == rhs.0 { return false }
+        if lhs.0 == primary || rhs.0 == primary { return lhs.0 == primary }
+        let a = CGDisplayBounds(lhs.0).origin, b = CGDisplayBounds(rhs.0).origin
+        if a.x != b.x { return a.x < b.x }
+        if a.y != b.y { return a.y < b.y }
+        return lhs.0 < rhs.0
+      }
+      result(displays.map { $0.1 })
+    case "hostPermissionStatus":
+      result([
+        "screen": CGPreflightScreenCaptureAccess(),
+        "input": CGPreflightPostEventAccess(),
+        "microphone": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+      ])
+    case "openHostPermissionSettings":
+      let panes = [
+        "screen": "Privacy_ScreenCapture",
+        "input": "Privacy_Accessibility",
+        "microphone": "Privacy_Microphone",
+      ]
+      if let key = args["permission"] as? String, let pane = panes[key],
+         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+        result(NSWorkspace.shared.open(url))
+      } else { result(false) }
     case "hostPermissions":
       guard #available(macOS 12.3, *) else { result("unsupported"); return }
       let request = args["request"] as? Bool ?? false
@@ -397,6 +461,37 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
       GCController.shouldMonitorBackgroundEvents = backgroundGamepad
       result(nil)
     default: result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private static func privacyWallpaperURL() -> URL? {
+    guard let identifier = Bundle.main.bundleIdentifier,
+          let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    else { return nil }
+    return support.appendingPathComponent(identifier, isDirectory: true)
+      .appendingPathComponent("privacy-wallpaper.jpg")
+  }
+
+  private static func importPrivacyWallpaper(_ url: URL) -> Bool {
+    guard let file = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+          file.isRegularFile == true, let size = file.fileSize, size > 0, size <= 64 * 1024 * 1024,
+          let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 4096,
+          ] as CFDictionary), let target = privacyWallpaperURL() else { return false }
+    let data = NSMutableData()
+    guard let output = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil)
+    else { return false }
+    CGImageDestinationAddImage(output, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+    guard CGImageDestinationFinalize(output) else { return false }
+    do {
+      try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try (data as Data).write(to: target, options: .atomic)
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -516,6 +611,29 @@ final class OsmiumNativePlugin: NSObject, FlutterPlugin {
     interceptedKeys[key] = usage
     sink(["kind": "system_key", "usage": usage, "isDown": true])
     return true
+  }
+
+  @objc private func clearHostAttention() {
+    guard hostAttention != 0 else { return }
+    NSApp.cancelUserAttentionRequest(hostAttention)
+    hostAttention = 0
+  }
+
+  private func postHostNotification(_ peer: String) {
+    let id = UUID()
+    hostNotification = id
+    let center = UNUserNotificationCenter.current()
+    center.requestAuthorization(options: [.alert]) { [weak self] granted, _ in
+      guard granted else { return }
+      DispatchQueue.main.async {
+        guard self?.hostNotification == id else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "收到远程控制连接"
+        content.body = "\(peer) 已连接到此 Mac。"
+        center.add(UNNotificationRequest(identifier: id.uuidString, content: content, trigger: nil),
+          withCompletionHandler: nil)
+      }
+    }
   }
 
   @objc private func lostFocus() {

@@ -1,3 +1,5 @@
+import 'package:flutter/cupertino.dart' show CupertinoIcons, CupertinoTextField;
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:macos_glass/macos_glass.dart';
 import 'package:macos_ui/macos_ui.dart';
@@ -33,6 +35,113 @@ class OsmiumButton extends StatelessWidget {
       child: child,
     ),
   );
+}
+
+/// Shared control height so fields and buttons in one row line up (Windows
+/// uses 36–38 for inputs and their action buttons).
+const double kOsmiumControlHeight = 34;
+
+/// Single-line text field at [kOsmiumControlHeight], with an optional
+/// show/hide toggle for secrets.
+class OsmiumField extends StatefulWidget {
+  const OsmiumField({
+    super.key,
+    this.controller,
+    this.placeholder,
+    this.onSubmitted,
+    this.onChanged,
+    this.inputFormatters,
+    this.secret = false,
+    this.enabled = true,
+    this.autofocus = false,
+  });
+
+  final TextEditingController? controller;
+  final String? placeholder;
+  final ValueChanged<String>? onSubmitted;
+  final ValueChanged<String>? onChanged;
+  final List<TextInputFormatter>? inputFormatters;
+  final bool secret;
+  final bool enabled;
+  final bool autofocus;
+
+  @override
+  State<OsmiumField> createState() => _OsmiumFieldState();
+}
+
+class _OsmiumFieldState extends State<OsmiumField> {
+  final _focus = FocusNode();
+  late bool _obscure = widget.secret;
+
+  @override
+  void initState() {
+    super.initState();
+    _focus.addListener(() => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GlassTheme.of(context);
+    final focused = _focus.hasFocus;
+    return SizedBox(
+      height: kOsmiumControlHeight,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: t.fieldFill,
+          borderRadius: BorderRadius.circular(7),
+          border: Border.all(
+            color: focused ? t.accent : t.fieldBorder,
+            width: focused ? 1.5 : 0.8,
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: CupertinoTextField(
+                controller: widget.controller,
+                focusNode: _focus,
+                autofocus: widget.autofocus,
+                enabled: widget.enabled,
+                placeholder: widget.placeholder,
+                onSubmitted: widget.onSubmitted,
+                onChanged: widget.onChanged,
+                inputFormatters: widget.inputFormatters,
+                obscureText: _obscure,
+                cursorColor: t.accent,
+                cursorWidth: 1.5,
+                style: widget.enabled
+                    ? t.body
+                    : t.body.copyWith(color: t.tertiaryLabel),
+                placeholderStyle: t.body.copyWith(color: t.tertiaryLabel),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                // Empty (non-null) decoration: a null one paints a grey band when disabled.
+                decoration: const BoxDecoration(),
+              ),
+            ),
+            if (widget.secret)
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => setState(() => _obscure = !_obscure),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  child: Icon(
+                    _obscure ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
+                    size: 15,
+                    color: t.secondaryLabel,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// Rounded translucent card used for every grouped surface.
@@ -80,7 +189,9 @@ class SettingsGroup extends StatelessWidget {
     final card = DecoratedBox(
       decoration: BoxDecoration(
         color: OsmiumMacTheme.cardFill(context),
-        borderRadius: BorderRadius.circular(OsmiumMacTheme.cardRadius),
+        borderRadius: BorderRadius.circular(
+          list.length > 1 ? OsmiumMacTheme.cardRadius : 8,
+        ),
         border: Border.all(color: OsmiumMacTheme.cardStroke(context)),
       ),
       child: Column(
@@ -88,11 +199,7 @@ class SettingsGroup extends StatelessWidget {
         children: [
           for (var i = 0; i < list.length; i++) ...[
             if (i > 0)
-              Container(
-                height: 1,
-                margin: const EdgeInsets.only(left: 16),
-                color: OsmiumMacTheme.divider(context),
-              ),
+              Container(height: 1, color: OsmiumMacTheme.divider(context)),
             list[i],
           ],
         ],
@@ -141,17 +248,13 @@ class SettingsRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = MacosTheme.of(context);
     final row = ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: OsmiumMacTheme.rowMinHeight),
+      constraints: const BoxConstraints(minHeight: 64),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
         child: Row(
           children: [
             if (icon != null) ...[
-              MacosIcon(
-                icon,
-                size: 18,
-                color: OsmiumMacTheme.secondaryText(context),
-              ),
+              SizedBox(width: 28, child: MacosIcon(icon, size: 20)),
               const SizedBox(width: 14),
             ],
             Expanded(
@@ -159,7 +262,14 @@ class SettingsRow extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(title, style: theme.typography.body),
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.typography.body.copyWith(
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
                   if (caption != null && caption!.isNotEmpty)
                     Padding(
                       padding: const EdgeInsets.only(top: 2),

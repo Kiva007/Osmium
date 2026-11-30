@@ -5,6 +5,8 @@ import FlutterMacOS
 class AppDelegate: FlutterAppDelegate {
   private var statusItem: NSStatusItem?
   private var retainedWindow: NSWindow?
+  private weak var lockedWindow: NSWindow?
+  private var lockedWindowControls: NSWindow.StyleMask = []
   var keepsMenuBarItem: Bool { UserDefaults.standard.bool(forKey: "keepInMenuBar") }
 
   override func applicationWillFinishLaunching(_ notification: Notification) {
@@ -43,6 +45,20 @@ class AppDelegate: FlutterAppDelegate {
     menu.addItem(withTitle: "退出 Osmium", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "").target = NSApp
     item.menu = menu
     statusItem = item
+  }
+
+  func setHostWindowLocked(_ locked: Bool) {
+    if locked {
+      guard lockedWindow == nil, let window = retainedWindow ?? mainFlutterWindow else { return }
+      showWindow()
+      lockedWindow = window
+      lockedWindowControls = window.styleMask.intersection([.closable, .miniaturizable])
+      window.styleMask.subtract(lockedWindowControls)
+    } else if let window = lockedWindow {
+      window.styleMask.formUnion(lockedWindowControls)
+      lockedWindow = nil
+      lockedWindowControls = []
+    }
   }
 
   @objc func showWindow() {

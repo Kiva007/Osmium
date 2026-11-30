@@ -1,7 +1,6 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:macos_glass/macos_glass.dart';
 import 'package:macos_ui/macos_ui.dart';
 
 import '../../core/models/device_identity.dart';
@@ -15,6 +14,8 @@ import '../widgets/osmium_card.dart';
 import '../widgets/osmium_dialogs.dart';
 import '../widgets/osmium_page.dart';
 
+/// Mirrors the Windows RemoteConnectPage: "本设备" card, then the partner
+/// card with ID / code / connect on one row and the recent-session chips.
 class ConnectPage extends ConsumerStatefulWidget {
   const ConnectPage({super.key});
 
@@ -25,7 +26,6 @@ class ConnectPage extends ConsumerStatefulWidget {
 class _ConnectPageState extends ConsumerState<ConnectPage> {
   final _id = TextEditingController();
   final _code = TextEditingController();
-  bool _obscure = true;
   String? _error;
 
   @override
@@ -46,11 +46,11 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
     final peer = app.findAccountDevice(id);
     final code = DeviceIdentity.normalizeAccessCode(_code.text);
     if (id.length != 9 || id == app.identity.deviceId) {
-      setState(() => _error = '请输入其他设备的 9 位设备码');
+      setState(() => _error = '请输入其他设备的 9 位设备ID');
       return;
     }
     if (code.isEmpty && peer == null) {
-      setState(() => _error = '请输入伙伴设备的验证码');
+      setState(() => _error = '请输入远控代码');
       return;
     }
     setState(() => _error = null);
@@ -68,44 +68,58 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
   @override
   Widget build(BuildContext context) {
     final app = ref.watch(appControllerProvider);
-    final headline = MacosTheme.of(context).typography.headline;
+    final label = TextStyle(
+      fontSize: 12,
+      color: OsmiumMacTheme.secondaryText(context),
+    );
+    final hostControlled = app.host.streaming;
     return OsmiumPage(
       title: '开始协助',
       children: [
         LocalAccessCard(app: app),
         OsmiumCard(
-          padding: const EdgeInsets.all(18),
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 18),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             spacing: 14,
             children: [
               Row(
+                spacing: 6,
                 children: [
-                  Expanded(child: Text('伙伴设备', style: headline)),
-                  if (!app.isLoggedIn)
-                    OsmiumButton(
-                      controlSize: ControlSize.regular,
-                      secondary: true,
-                      onPressed: () =>
+                  const Expanded(
+                    child: Text(
+                      '远控伙伴设备',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (!app.isLoggedIn) ...[
+                    Text('请先登录后发起远程控制', style: label),
+                    _Link(
+                      '前往登录',
+                      () =>
                           ShellScope.of(context)
                               .navigate(ShellDestination.account),
-                      child: const Text('登录'),
                     ),
+                  ],
                 ],
               ),
               Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
-                spacing: 10,
+                spacing: 12,
                 children: [
                   Expanded(
+                    flex: 115,
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: 5,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 6,
                       children: [
-                        const Text('伙伴设备码'),
-                        GlassTextField(
+                        Text('伙伴的设备ID', style: label),
+                        OsmiumField(
                           controller: _id,
-                          placeholder: '000 000 000',
+                          placeholder: '请输入设备ID',
                           inputFormatters: [
                             FilteringTextInputFormatter.allow(
                               RegExp(r'[0-9 ]'),
@@ -118,34 +132,26 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
                     ),
                   ),
                   Expanded(
+                    flex: 100,
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: 5,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 6,
                       children: [
-                        const Text('验证码'),
-                        MacosTextField(
+                        Text('远控代码', style: label),
+                        OsmiumField(
                           controller: _code,
-                          obscureText: _obscure,
+                          placeholder: '请输入远控代码',
+                          secret: true,
                           onSubmitted: (_) => _connect(),
-                          suffix: MacosIconButton(
-                            icon: MacosIcon(
-                              _obscure
-                                  ? CupertinoIcons.eye
-                                  : CupertinoIcons.eye_slash,
-                              size: 15,
-                            ),
-                            onPressed: () =>
-                                setState(() => _obscure = !_obscure),
-                          ),
                         ),
                       ],
                     ),
                   ),
-                  GlassFocus(
-                    onActivate: _connect,
-                    child: GlassButton(
-                      style: GlassButtonStyle.primary,
-                      onPressed: _connect,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minWidth: 106),
+                    child: OsmiumButton(
+                      controlSize: ControlSize.large,
+                      onPressed: hostControlled ? null : _connect,
                       child: const Text('连接'),
                     ),
                   ),
@@ -156,86 +162,62 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
                   error,
                   style: const TextStyle(color: OsmiumMacTheme.danger),
                 ),
-              Container(height: 1, color: OsmiumMacTheme.divider(context)),
+              Container(
+                height: 1,
+                margin: const EdgeInsets.only(top: 4),
+                color: OsmiumMacTheme.divider(context),
+              ),
               Row(
                 children: [
-                  Expanded(child: Text('最近连接', style: headline)),
+                  const Expanded(
+                    child: Text(
+                      '最近连接',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
                   if (app.history.isNotEmpty)
-                    OsmiumButton(
-                      controlSize: ControlSize.small,
-                      secondary: true,
-                      onPressed: () async {
-                        if (await showOsmiumConfirm(
-                          context,
-                          title: '清空最近连接？',
-                          destructive: true,
-                        )) {
-                          await app.clearConnectionHistory();
-                        }
-                      },
-                      child: const Text('清空'),
+                    _Link(
+                      '清除记录',
+                      hostControlled
+                          ? null
+                          : () async {
+                              if (await showOsmiumConfirm(
+                                context,
+                                title: '清除最近连接记录？',
+                                destructive: true,
+                              )) {
+                                await app.clearConnectionHistory();
+                              }
+                            },
+                      icon: CupertinoIcons.trash,
+                      muted: true,
                     ),
                 ],
               ),
               if (app.history.isEmpty)
-                Text(
-                  '暂无连接记录',
-                  style: TextStyle(
-                    color: OsmiumMacTheme.secondaryText(context),
-                  ),
-                )
+                Text('暂无历史连接记录', style: label)
               else
                 Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+                  spacing: 10,
+                  runSpacing: 10,
                   children: [
                     for (final entry in app.history)
-                      SizedBox(
-                        width: 172,
-                        child: OsmiumCard(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          onTap: () {
-                            _id.text = DeviceIdentity.formatDeviceId(
-                              entry.deviceId,
-                            );
-                            _code.clear();
-                            if (app.findAccountDevice(entry.deviceId) != null) {
-                              _connect();
-                            }
-                          },
-                          child: Row(
-                            spacing: 6,
-                            children: [
-                              const MacosIcon(
-                                CupertinoIcons.desktopcomputer,
-                                size: 15,
-                              ),
-                              Expanded(
-                                child: MacosTooltip(
-                                  message: DeviceIdentity.formatDeviceId(
-                                    entry.deviceId,
-                                  ),
-                                  child: Text(
-                                    entry.deviceName,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              ),
-                              MacosIconButton(
-                                icon: const MacosIcon(
-                                  CupertinoIcons.xmark,
-                                  size: 12,
-                                ),
-                                onPressed: () =>
-                                    app.removeHistoryEntry(entry.deviceId),
-                              ),
-                            ],
-                          ),
-                        ),
+                      _RecentTile(
+                        id: DeviceIdentity.formatDeviceId(entry.deviceId),
+                        name: entry.deviceName,
+                        onTap: () {
+                          _id.text = DeviceIdentity.formatDeviceId(
+                            entry.deviceId,
+                          );
+                          _code.clear();
+                          if (app.findAccountDevice(entry.deviceId) != null) {
+                            _connect();
+                          }
+                        },
+                        onRemove: () => app.removeHistoryEntry(entry.deviceId),
                       ),
                   ],
                 ),
@@ -243,6 +225,122 @@ class _ConnectPageState extends ConsumerState<ConnectPage> {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Borderless text button (Windows HyperlinkButton / transparent button).
+class _Link extends StatelessWidget {
+  const _Link(this.text, this.onTap, {this.icon, this.muted = false});
+
+  final String text;
+  final VoidCallback? onTap;
+  final IconData? icon;
+  final bool muted;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = muted
+        ? OsmiumMacTheme.secondaryText(context)
+        : OsmiumMacTheme.brand(context);
+    return GlassFocus(
+      onActivate: onTap,
+      child: MouseRegion(
+        cursor: onTap == null ? MouseCursor.defer : SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: Opacity(
+            opacity: onTap == null ? 0.4 : 1,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  if (icon != null) MacosIcon(icon, size: 14, color: color),
+                  Text(text, style: TextStyle(fontSize: 12, color: color)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Windows recent-session chip: 172×36, icon, formatted ID, remove button.
+class _RecentTile extends StatelessWidget {
+  const _RecentTile({
+    required this.id,
+    required this.name,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  final String id;
+  final String name;
+  final VoidCallback onTap;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final secondary = OsmiumMacTheme.secondaryText(context);
+    return MacosTooltip(
+      message: name,
+      child: GlassFocus(
+        onActivate: onTap,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: onTap,
+            child: Container(
+              width: 172,
+              height: 36,
+              padding: const EdgeInsets.only(left: 10, right: 4),
+              decoration: BoxDecoration(
+                color: OsmiumMacTheme.cardFill(context),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: OsmiumMacTheme.cardStroke(context)),
+              ),
+              child: Row(
+                spacing: 8,
+                children: [
+                  MacosIcon(
+                    CupertinoIcons.desktopcomputer,
+                    size: 15,
+                    color: secondary,
+                  ),
+                  Expanded(
+                    child: Text(
+                      id,
+                      maxLines: 1,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontFeatures: OsmiumMacTheme.tabular,
+                      ),
+                    ),
+                  ),
+                  MacosIconButton(
+                    icon: MacosIcon(
+                      CupertinoIcons.xmark,
+                      size: 12,
+                      color: secondary,
+                    ),
+                    boxConstraints: const BoxConstraints.tightFor(
+                      width: 24,
+                      height: 24,
+                    ),
+                    padding: EdgeInsets.zero,
+                    onPressed: onRemove,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

@@ -455,6 +455,8 @@ class NativeBindings {
           Int32,
           Int32,
           Pointer<Pointer<Void>>,
+          Pointer<Int32>,
+          Pointer<Utf8>,
         ),
         int Function(
           Pointer<Void>,
@@ -462,8 +464,10 @@ class NativeBindings {
           int,
           int,
           Pointer<Pointer<Void>>,
+          Pointer<Int32>,
+          Pointer<Utf8>,
         )
-      >('OsmiumMac_StartHost');
+      >('OsmiumMac_StartHostConfigured');
   late final hostStatus = _lib
       .lookupFunction<
         Int32 Function(Pointer<Void>),

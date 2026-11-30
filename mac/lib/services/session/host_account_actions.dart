@@ -145,65 +145,9 @@ class HostAccountActions {
       final path = (command['path'] ?? command['exePath'] ?? '').toString();
       switch (type) {
         case 'quick_launch_browse_req':
-          final roots = await _roots();
-          final requested = path.isEmpty ? '' : await _resolve(path, roots);
-          if (requested == null || requested.toLowerCase().endsWith('.app')) {
-            return fail(missing, 'DIRECTORY_NOT_FOUND');
-          }
-          final entries = requested.isEmpty
-              ? roots.map(Directory.new).toList()
-              : await Directory(requested)
-                    .list(followLinks: false)
-                    .where((e) => e is Directory)
-                    .take(500)
-                    .toList();
-          entries.sort(
-            (a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()),
-          );
-          final directories = <Map<String, String>>[];
-          final applications = <Map<String, String>>[];
-          for (final entry in entries) {
-            final app = entry.path.toLowerCase().endsWith('.app');
-            (app ? applications : directories).add(_entry(entry.path));
-          }
-          reply({
-            'ok': true,
-            'code': 0,
-            'currentPath': requested,
-            'parentPath': requested.isEmpty || roots.contains(requested)
-                ? ''
-                : Directory(requested).parent.path,
-            'directories': directories,
-            'executables': applications,
-          });
+          reply(await browse(path));
         case 'quick_launch_validate_req':
-          final resolved = await _resolve(path, await _roots());
-          if (resolved == null) return fail(missing, 'BINARY_NOT_FOUND');
-          final app = resolved.toLowerCase().endsWith('.app');
-          final candidates = app
-              ? const <Map<String, String>>[]
-              : await Directory(resolved)
-                    .list(followLinks: false)
-                    .where(
-                      (e) =>
-                          e is Directory &&
-                          e.path.toLowerCase().endsWith('.app'),
-                    )
-                    .take(500)
-                    .map((e) => _entry(e.path))
-                    .toList();
-          if (!app && candidates.isEmpty) {
-            return fail(missing, 'BINARY_NOT_FOUND');
-          }
-          reply({
-            'ok': true,
-            'code': 0,
-            'needsExeSelection': !app,
-            'directoryPath': app ? Directory(resolved).parent.path : resolved,
-            'resolvedExePath': app ? resolved : '',
-            'suggestedName': _entry(resolved)['name'],
-            'candidates': candidates,
-          });
+          reply(await validate(path));
         case 'quick_launch_start_req':
           if (!_host.canAcceptConnection) {
             return fail(OsmiumErrorCode.remoteDisabled, 'REMOTE_DISABLED');
@@ -236,6 +180,75 @@ class HostAccountActions {
       fail(missing, 'PATH_NOT_FOUND');
     }
   }
+
+  // Used by the on-device picker and by authenticated remote requests.
+  static Future<Map<String, dynamic>> browse(String path) async {
+    final roots = await _roots();
+    final requested = path.isEmpty ? '' : await _resolve(path, roots);
+    if (requested == null || requested.toLowerCase().endsWith('.app')) {
+      return _missing('DIRECTORY_NOT_FOUND');
+    }
+    final entries = requested.isEmpty
+        ? roots.map(Directory.new).toList()
+        : await Directory(requested)
+              .list(followLinks: false)
+              .where((e) => e is Directory)
+              .take(500)
+              .toList();
+    entries.sort(
+      (a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()),
+    );
+    final directories = <Map<String, String>>[];
+    final applications = <Map<String, String>>[];
+    for (final entry in entries) {
+      final app = entry.path.toLowerCase().endsWith('.app');
+      (app ? applications : directories).add(_entry(entry.path));
+    }
+    return {
+      'ok': true,
+      'code': 0,
+      'currentPath': requested,
+      'parentPath': requested.isEmpty || roots.contains(requested)
+          ? ''
+          : Directory(requested).parent.path,
+      'directories': directories,
+      'executables': applications,
+    };
+  }
+
+  static Future<Map<String, dynamic>> validate(String path) async {
+    final resolved = await _resolve(path, await _roots());
+    if (resolved == null) return _missing('BINARY_NOT_FOUND');
+    final app = resolved.toLowerCase().endsWith('.app');
+    final candidates = app
+        ? const <Map<String, String>>[]
+        : await Directory(resolved)
+              .list(followLinks: false)
+              .where(
+                (e) => e is Directory && e.path.toLowerCase().endsWith('.app'),
+              )
+              .take(500)
+              .map((e) => _entry(e.path))
+              .toList();
+    if (!app && candidates.isEmpty) {
+      return _missing('BINARY_NOT_FOUND');
+    }
+    return {
+      'ok': true,
+      'code': 0,
+      'needsExeSelection': !app,
+      'directoryPath': app ? Directory(resolved).parent.path : resolved,
+      'resolvedExePath': app ? resolved : '',
+      'suggestedName': _entry(resolved)['name'],
+      'candidates': candidates,
+    };
+  }
+
+  static Map<String, dynamic> _missing(String reason) => {
+    'ok': false,
+    'code': OsmiumErrorCode.quickLaunchNotFound,
+    'reason': reason,
+  };
 
   static Map<String, String> _entry(String path) {
     final name = Directory(path).uri.pathSegments

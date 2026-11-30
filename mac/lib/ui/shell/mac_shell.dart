@@ -30,7 +30,9 @@ import 'shell_scope.dart';
 /// assistance tools, account and settings in the footer) on a native macOS
 /// sidebar.
 class MacShell extends ConsumerStatefulWidget {
-  const MacShell({super.key});
+  const MacShell({super.key, this.disableWallpaperTinting = false});
+
+  final bool disableWallpaperTinting;
 
   @override
   ConsumerState<MacShell> createState() => _MacShellState();
@@ -175,107 +177,143 @@ class _MacShellState extends ConsumerState<MacShell>
       navigate: _navigate,
       openSession: _openSession,
       sessionOpen: _sessionOpen,
-      child: MacosWindow(
-        sidebar: Sidebar(
-          minWidth: 220,
-          startWidth: 230,
-          maxWidth: 320,
-          top: const _SidebarBrand(),
-          bottom: _SidebarFooter(
-            destination: _destination,
-            onSelect: _navigate,
-          ),
-          builder: (context, scrollController) => _SidebarList(
-            scrollController: scrollController,
-            peers: peers,
-            destination: _destination,
-            onSelect: _navigate,
-          ),
-        ),
-        child: Column(
-          children: [
-            Expanded(child: _buildPage()),
-            ListenableBuilder(
-              listenable: host,
-              builder: (context, _) {
-                final peer = host.controllerName;
-                if (peer == null) return const SizedBox.shrink();
-                final transfer = host.transfer;
-                return Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
-                  child: OsmiumCard(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    child: Row(
-                      spacing: 10,
-                      children: [
-                        const MacosIcon(CupertinoIcons.desktopcomputer),
-                        Expanded(
-                          child: Text(
-                            host.streaming ? '正在共享屏幕 · $peer' : '正在连接 · $peer',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        if (transfer != null)
-                          Text(
-                            transfer.failed
-                                ? '传输失败'
-                                : transfer.completed
-                                ? (transfer.isOutgoing ? '已发送' : '已接收')
-                                : '${(transfer.progress * 100).round()}%',
-                          ),
-                        if (host.canSendClipboard)
-                          MacosTooltip(
-                            message: '发送剪贴板',
-                            child: MacosIconButton(
-                              icon: const MacosIcon(
-                                CupertinoIcons.doc_on_clipboard,
-                              ),
-                              onPressed: host.sendClipboard,
-                            ),
-                          ),
-                        if (host.canSendFile)
-                          MacosTooltip(
-                            message: '发送文件',
-                            child: MacosIconButton(
-                              icon: const MacosIcon(CupertinoIcons.paperclip),
-                              onPressed: () async {
-                                final session = host.sessionId;
-                                final result = await FilePicker.platform
-                                    .pickFiles(allowMultiple: true);
-                                final paths = result?.paths.nonNulls.toList();
-                                if (paths == null ||
-                                    paths.isEmpty ||
-                                    host.sessionId != session) {
-                                  return;
-                                }
-                                try {
-                                  await host.sendFiles(paths);
-                                } on FileSystemException catch (error) {
-                                  if (context.mounted) {
-                                    OsmiumToast.show(context, error.message);
-                                  }
-                                }
-                              },
-                            ),
-                          ),
-                        OsmiumButton(
-                          controlSize: ControlSize.regular,
-                          secondary: true,
-                          onPressed: host.disconnect,
-                          child: const Text('断开'),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
+      child: ListenableBuilder(
+        listenable: host,
+        child: MacosWindow(
+          disableWallpaperTinting: widget.disableWallpaperTinting,
+          sidebar: Sidebar(
+            decoration: widget.disableWallpaperTinting
+                ? BoxDecoration(color: MacosTheme.of(context).canvasColor)
+                : null,
+            minWidth: 220,
+            startWidth: 230,
+            maxWidth: 320,
+            top: const _SidebarBrand(),
+            bottom: _SidebarFooter(
+              destination: _destination,
+              onSelect: _navigate,
             ),
-          ],
+            builder: (context, scrollController) => _SidebarList(
+              scrollController: scrollController,
+              peers: peers,
+              destination: _destination,
+              onSelect: _navigate,
+            ),
+          ),
+          child: Column(
+            children: [
+              Expanded(child: _buildPage()),
+              ListenableBuilder(
+                listenable: host,
+                builder: (context, _) {
+                  final peer = host.controllerName;
+                  if (peer == null) return const SizedBox.shrink();
+                  final transfer = host.transfer;
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
+                    child: OsmiumCard(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        spacing: 10,
+                        children: [
+                          const MacosIcon(CupertinoIcons.desktopcomputer),
+                          Expanded(
+                            child: Text(
+                              host.streaming
+                                  ? '正在共享屏幕 · $peer'
+                                  : '正在连接 · $peer',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (transfer != null)
+                            Text(
+                              transfer.failed
+                                  ? '传输失败'
+                                  : transfer.completed
+                                  ? (transfer.isOutgoing ? '已发送' : '已接收')
+                                  : '${(transfer.progress * 100).round()}%',
+                            ),
+                          if (host.canSendClipboard)
+                            MacosTooltip(
+                              message: '发送剪贴板',
+                              child: MacosIconButton(
+                                icon: const MacosIcon(
+                                  CupertinoIcons.doc_on_clipboard,
+                                ),
+                                onPressed: host.sendClipboard,
+                              ),
+                            ),
+                          if (host.canSendFile)
+                            MacosTooltip(
+                              message: '发送文件',
+                              child: MacosIconButton(
+                                icon: const MacosIcon(CupertinoIcons.paperclip),
+                                onPressed: () async {
+                                  final session = host.sessionId;
+                                  final result = await FilePicker.platform
+                                      .pickFiles(allowMultiple: true);
+                                  final paths = result?.paths.nonNulls.toList();
+                                  if (paths == null ||
+                                      paths.isEmpty ||
+                                      host.sessionId != session) {
+                                    return;
+                                  }
+                                  try {
+                                    await host.sendFiles(paths);
+                                  } on FileSystemException catch (error) {
+                                    if (context.mounted) {
+                                      OsmiumToast.show(context, error.message);
+                                    }
+                                  }
+                                },
+                              ),
+                            ),
+                          OsmiumButton(
+                            controlSize: ControlSize.regular,
+                            secondary: true,
+                            onPressed: host.disconnect,
+                            child: const Text('断开'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
         ),
+        builder: (context, child) {
+          if (!host.windowLocked) return child!;
+          final peer = host.controllerName;
+          return MacosWindow(
+            key: const ValueKey('host-window-locked'),
+            disableWallpaperTinting: widget.disableWallpaperTinting,
+            child: Center(
+              child: OsmiumCard(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 14,
+                  children: [
+                    const MacosIcon(CupertinoIcons.desktopcomputer, size: 28),
+                    Text(
+                      '正在共享屏幕 · $peer',
+                      style: MacosTheme.of(context).typography.title2,
+                    ),
+                    OsmiumButton(
+                      onPressed: host.disconnect,
+                      child: const Text('断开连接'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }

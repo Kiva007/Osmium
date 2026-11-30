@@ -76,6 +76,7 @@ Future<String?> showOsmiumTextInput(
   int? maxLength,
   bool obscure = false,
   bool trim = true,
+  String? Function(String)? validate,
 }) {
   return showMacosSheet<String>(
     context: context,
@@ -88,6 +89,7 @@ Future<String?> showOsmiumTextInput(
       maxLength: maxLength,
       obscure: obscure,
       trim: trim,
+      validate: validate,
     ),
   );
 }
@@ -101,6 +103,7 @@ class _TextInputSheet extends StatefulWidget {
     required this.maxLength,
     required this.obscure,
     required this.trim,
+    required this.validate,
   });
 
   final String title;
@@ -110,6 +113,7 @@ class _TextInputSheet extends StatefulWidget {
   final int? maxLength;
   final bool obscure;
   final bool trim;
+  final String? Function(String)? validate;
 
   @override
   State<_TextInputSheet> createState() => _TextInputSheetState();
@@ -126,8 +130,17 @@ class _TextInputSheetState extends State<_TextInputSheet> {
     super.dispose();
   }
 
-  void _submit() =>
-      Navigator.of(context).pop(widget.trim ? _ctrl.text.trim() : _ctrl.text);
+  String? _error;
+
+  void _submit() {
+    final text = widget.trim ? _ctrl.text.trim() : _ctrl.text;
+    final error = widget.validate?.call(text);
+    if (error != null) {
+      setState(() => _error = error);
+      return;
+    }
+    Navigator.of(context).pop(text);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -147,13 +160,21 @@ class _TextInputSheetState extends State<_TextInputSheet> {
           child: Text(widget.confirmLabel),
         ),
       ],
-      child: MacosTextField(
-        controller: _ctrl,
-        autofocus: true,
-        placeholder: widget.placeholder,
-        maxLength: widget.maxLength,
-        obscureText: widget.obscure,
-        onSubmitted: (_) => _submit(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 6,
+        children: [
+          MacosTextField(
+            controller: _ctrl,
+            autofocus: true,
+            placeholder: widget.placeholder,
+            maxLength: widget.maxLength,
+            obscureText: widget.obscure,
+            onSubmitted: (_) => _submit(),
+          ),
+          if (_error != null)
+            Text(_error!, style: const TextStyle(color: OsmiumMacTheme.danger)),
+        ],
       ),
     );
   }

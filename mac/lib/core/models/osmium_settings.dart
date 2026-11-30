@@ -16,6 +16,12 @@ enum SessionWindowMode { windowed, fullScreen }
 
 enum VideoCodecPref { auto, h264, hevc, av1 }
 
+/// Windows `HardwarePreference` for the host encoder.
+enum HostEncoderMode { auto, hardware, software }
+
+/// Windows `AccessCodeRefreshPolicy`; indices match the Windows values.
+enum AccessCodeRefreshPolicy { manualOnly, afterEachSession, onAppStartup }
+
 // The order is also used by the auxiliary transfer protocol.
 enum FileTransferDirection { bidirectional, controllerToHost, hostToController }
 
@@ -66,6 +72,10 @@ class OsmiumSettings {
     this.enableAudio = true,
     this.enableEncryption = true,
     this.relayOnly = false,
+    this.muteOnFocusLoss = false,
+    this.muteHostSpeakers = false,
+    this.stunPortOverride = 0,
+    this.udpVideoMtu = 0,
     this.bypassLocalProxy = true,
     this.requireApprovalDialog = false,
     this.useFixedAccessCode = false,
@@ -88,6 +98,7 @@ class OsmiumSettings {
     this.swapMouseButtons = false,
     this.reverseScroll = false,
     this.multiController = false,
+    this.gamepadMouse = false,
     this.swapFaceButtons = false,
     this.backgroundGamepad = false,
     this.gamepadBindings = const {},
@@ -97,6 +108,20 @@ class OsmiumSettings {
     this.showSidebarDevices = true,
     this.hiddenSidebarDeviceIds = const [],
     this.unlockBitrate = false,
+    this.hostDisplayIndex = 0,
+    this.hostMaxWidth = 0,
+    this.hostMaxHeight = 0,
+    this.hostLimitVideoRates = false,
+    this.hostMaxFps = 120,
+    this.hostMaxBitrateKbps = 60000,
+    this.hostCodec = VideoCodecPref.auto,
+    this.hostEncoderMode = HostEncoderMode.auto,
+    this.accessCodeRefreshPolicy = AccessCodeRefreshPolicy.afterEachSession,
+    this.hostAllowPrivacyScreen = false,
+    this.hostUsePrivacyWallpaper = false,
+    this.hostNotifyOnConnect = true,
+    this.hostFlashDockOnConnect = true,
+    this.hostLockWindowDuringRemote = false,
   });
 
   final int desiredWidth;
@@ -160,6 +185,10 @@ class OsmiumSettings {
   final bool enableAudio;
   final bool enableEncryption;
   final bool relayOnly;
+  final bool muteOnFocusLoss;
+  final bool muteHostSpeakers;
+  final int stunPortOverride;
+  final int udpVideoMtu;
   final bool bypassLocalProxy;
 
   /// Ask on this Mac before a code-verified, non-same-account peer connects.
@@ -191,6 +220,7 @@ class OsmiumSettings {
   final bool swapMouseButtons;
   final bool reverseScroll;
   final bool multiController;
+  final bool gamepadMouse;
   final bool swapFaceButtons;
   final bool backgroundGamepad;
   final Map<String, String> gamepadBindings;
@@ -207,6 +237,34 @@ class OsmiumSettings {
   /// Raises the manual bitrate slider ceiling from 150 to 500 Mbps.
   final bool unlockBitrate;
 
+  /// Shared display, in the host's order (primary first, then left to right).
+  final int hostDisplayIndex;
+
+  /// 0×0 keeps the display's native resolution.
+  final int hostMaxWidth;
+  final int hostMaxHeight;
+
+  /// [hostMaxFps] and [hostMaxBitrateKbps] apply only while this is on.
+  final bool hostLimitVideoRates;
+  final int hostMaxFps;
+  final int hostMaxBitrateKbps;
+
+  /// Used when the controller leaves the codec on auto (Windows HostCodec).
+  final VideoCodecPref hostCodec;
+  final HostEncoderMode hostEncoderMode;
+  final AccessCodeRefreshPolicy accessCodeRefreshPolicy;
+
+  /// Lets the controller black out this Mac's screens while input is allowed.
+  final bool hostAllowPrivacyScreen;
+
+  /// Show the imported picture instead of black on the privacy screen.
+  final bool hostUsePrivacyWallpaper;
+  final bool hostNotifyOnConnect;
+
+  /// Windows HostFlashTaskbarOnConnect: badge and bounce the Dock icon.
+  final bool hostFlashDockOnConnect;
+  final bool hostLockWindowDuringRemote;
+
   OsmiumSettings copyWith({
     int? desiredWidth,
     int? desiredHeight,
@@ -219,6 +277,10 @@ class OsmiumSettings {
     bool? enableAudio,
     bool? enableEncryption,
     bool? relayOnly,
+    bool? muteOnFocusLoss,
+    bool? muteHostSpeakers,
+    int? stunPortOverride,
+    int? udpVideoMtu,
     bool? bypassLocalProxy,
     bool? requireApprovalDialog,
     bool? useFixedAccessCode,
@@ -241,6 +303,7 @@ class OsmiumSettings {
     bool? swapMouseButtons,
     bool? reverseScroll,
     bool? multiController,
+    bool? gamepadMouse,
     bool? swapFaceButtons,
     bool? backgroundGamepad,
     Map<String, String>? gamepadBindings,
@@ -250,6 +313,20 @@ class OsmiumSettings {
     bool? showSidebarDevices,
     List<String>? hiddenSidebarDeviceIds,
     bool? unlockBitrate,
+    int? hostDisplayIndex,
+    int? hostMaxWidth,
+    int? hostMaxHeight,
+    bool? hostLimitVideoRates,
+    int? hostMaxFps,
+    int? hostMaxBitrateKbps,
+    VideoCodecPref? hostCodec,
+    HostEncoderMode? hostEncoderMode,
+    AccessCodeRefreshPolicy? accessCodeRefreshPolicy,
+    bool? hostAllowPrivacyScreen,
+    bool? hostUsePrivacyWallpaper,
+    bool? hostNotifyOnConnect,
+    bool? hostFlashDockOnConnect,
+    bool? hostLockWindowDuringRemote,
   }) {
     return OsmiumSettings(
       desiredWidth: desiredWidth ?? this.desiredWidth,
@@ -263,6 +340,10 @@ class OsmiumSettings {
       enableAudio: enableAudio ?? this.enableAudio,
       enableEncryption: enableEncryption ?? this.enableEncryption,
       relayOnly: relayOnly ?? this.relayOnly,
+      muteOnFocusLoss: muteOnFocusLoss ?? this.muteOnFocusLoss,
+      muteHostSpeakers: muteHostSpeakers ?? this.muteHostSpeakers,
+      stunPortOverride: stunPortOverride ?? this.stunPortOverride,
+      udpVideoMtu: udpVideoMtu ?? this.udpVideoMtu,
       bypassLocalProxy: bypassLocalProxy ?? this.bypassLocalProxy,
       requireApprovalDialog:
           requireApprovalDialog ?? this.requireApprovalDialog,
@@ -290,6 +371,7 @@ class OsmiumSettings {
       swapMouseButtons: swapMouseButtons ?? this.swapMouseButtons,
       reverseScroll: reverseScroll ?? this.reverseScroll,
       multiController: multiController ?? this.multiController,
+      gamepadMouse: gamepadMouse ?? this.gamepadMouse,
       swapFaceButtons: swapFaceButtons ?? this.swapFaceButtons,
       backgroundGamepad: backgroundGamepad ?? this.backgroundGamepad,
       gamepadBindings: gamepadBindings ?? this.gamepadBindings,
@@ -300,6 +382,25 @@ class OsmiumSettings {
       hiddenSidebarDeviceIds:
           hiddenSidebarDeviceIds ?? this.hiddenSidebarDeviceIds,
       unlockBitrate: unlockBitrate ?? this.unlockBitrate,
+      hostDisplayIndex: hostDisplayIndex ?? this.hostDisplayIndex,
+      hostMaxWidth: hostMaxWidth ?? this.hostMaxWidth,
+      hostMaxHeight: hostMaxHeight ?? this.hostMaxHeight,
+      hostLimitVideoRates: hostLimitVideoRates ?? this.hostLimitVideoRates,
+      hostMaxFps: hostMaxFps ?? this.hostMaxFps,
+      hostMaxBitrateKbps: hostMaxBitrateKbps ?? this.hostMaxBitrateKbps,
+      hostCodec: hostCodec ?? this.hostCodec,
+      hostEncoderMode: hostEncoderMode ?? this.hostEncoderMode,
+      accessCodeRefreshPolicy:
+          accessCodeRefreshPolicy ?? this.accessCodeRefreshPolicy,
+      hostAllowPrivacyScreen:
+          hostAllowPrivacyScreen ?? this.hostAllowPrivacyScreen,
+      hostUsePrivacyWallpaper:
+          hostUsePrivacyWallpaper ?? this.hostUsePrivacyWallpaper,
+      hostNotifyOnConnect: hostNotifyOnConnect ?? this.hostNotifyOnConnect,
+      hostFlashDockOnConnect:
+          hostFlashDockOnConnect ?? this.hostFlashDockOnConnect,
+      hostLockWindowDuringRemote:
+          hostLockWindowDuringRemote ?? this.hostLockWindowDuringRemote,
     );
   }
 
@@ -315,6 +416,10 @@ class OsmiumSettings {
     'enableAudio': enableAudio,
     'enableEncryption': enableEncryption,
     'relayOnly': relayOnly,
+    'muteOnFocusLoss': muteOnFocusLoss,
+    'muteHostSpeakers': muteHostSpeakers,
+    'stunPortOverride': stunPortOverride,
+    'udpVideoMtu': udpVideoMtu,
     'bypassLocalProxy': bypassLocalProxy,
     'requireApprovalDialog': requireApprovalDialog,
     'useFixedAccessCode': useFixedAccessCode,
@@ -337,6 +442,7 @@ class OsmiumSettings {
     'swapMouseButtons': swapMouseButtons,
     'reverseScroll': reverseScroll,
     'multiController': multiController,
+    'gamepadMouse': gamepadMouse,
     'swapFaceButtons': swapFaceButtons,
     'backgroundGamepad': backgroundGamepad,
     'gamepadBindings': gamepadBindings,
@@ -346,6 +452,20 @@ class OsmiumSettings {
     'showSidebarDevices': showSidebarDevices,
     'hiddenSidebarDeviceIds': hiddenSidebarDeviceIds,
     'unlockBitrate': unlockBitrate,
+    'hostDisplayIndex': hostDisplayIndex,
+    'hostMaxWidth': hostMaxWidth,
+    'hostMaxHeight': hostMaxHeight,
+    'hostLimitVideoRates': hostLimitVideoRates,
+    'hostMaxFps': hostMaxFps,
+    'hostMaxBitrateKbps': hostMaxBitrateKbps,
+    'hostCodec': hostCodec.index,
+    'hostEncoderMode': hostEncoderMode.index,
+    'accessCodeRefreshPolicy': accessCodeRefreshPolicy.index,
+    'hostAllowPrivacyScreen': hostAllowPrivacyScreen,
+    'hostUsePrivacyWallpaper': hostUsePrivacyWallpaper,
+    'hostNotifyOnConnect': hostNotifyOnConnect,
+    'hostFlashDockOnConnect': hostFlashDockOnConnect,
+    'hostLockWindowDuringRemote': hostLockWindowDuringRemote,
   };
 
   factory OsmiumSettings.fromJson(Map<String, dynamic> json) {
@@ -375,6 +495,11 @@ class OsmiumSettings {
       enableAudio: json['enableAudio'] != false,
       enableEncryption: json['enableEncryption'] != false,
       relayOnly: json['relayOnly'] == true,
+      udpVideoMtu: (json['udpVideoMtu'] as num?)?.toInt() ?? 0,
+      muteOnFocusLoss: json['muteOnFocusLoss'] == true,
+      muteHostSpeakers: json['muteHostSpeakers'] == true,
+      stunPortOverride:
+          (json['stunPortOverride'] as num?)?.toInt().clamp(0, 65535) ?? 0,
       bypassLocalProxy: json['bypassLocalProxy'] != false,
       requireApprovalDialog: json['requireApprovalDialog'] == true,
       useFixedAccessCode: json['useFixedAccessCode'] == true,
@@ -413,6 +538,7 @@ class OsmiumSettings {
       swapMouseButtons: json['swapMouseButtons'] == true,
       reverseScroll: json['reverseScroll'] == true,
       multiController: json['multiController'] == true,
+      gamepadMouse: json['gamepadMouse'] == true,
       swapFaceButtons: json['swapFaceButtons'] == true,
       backgroundGamepad: json['backgroundGamepad'] == true,
       gamepadBindings: GamepadMapping.decode(json['gamepadBindings']),
@@ -431,6 +557,42 @@ class OsmiumSettings {
               .map((e) => e.toString())
               .toList(),
       unlockBitrate: json['unlockBitrate'] == true,
+      hostDisplayIndex: math.max(
+        0,
+        (json['hostDisplayIndex'] as num?)?.toInt() ?? 0,
+      ),
+      hostMaxWidth: math.max(0, (json['hostMaxWidth'] as num?)?.toInt() ?? 0),
+      hostMaxHeight: math.max(0, (json['hostMaxHeight'] as num?)?.toInt() ?? 0),
+      hostLimitVideoRates: json['hostLimitVideoRates'] == true,
+      hostMaxFps: ((json['hostMaxFps'] as num?)?.toInt() ?? 120).clamp(
+        OsmiumConstants.minStreamFps,
+        OsmiumConstants.maxStreamFps,
+      ),
+      hostMaxBitrateKbps:
+          ((json['hostMaxBitrateKbps'] as num?)?.toInt() ?? 60000).clamp(
+            2000,
+            500000,
+          ),
+      hostCodec: enumAt(
+        VideoCodecPref.values,
+        json['hostCodec'],
+        VideoCodecPref.auto,
+      ),
+      hostEncoderMode: enumAt(
+        HostEncoderMode.values,
+        json['hostEncoderMode'],
+        HostEncoderMode.auto,
+      ),
+      accessCodeRefreshPolicy: enumAt(
+        AccessCodeRefreshPolicy.values,
+        json['accessCodeRefreshPolicy'],
+        AccessCodeRefreshPolicy.afterEachSession,
+      ),
+      hostAllowPrivacyScreen: json['hostAllowPrivacyScreen'] == true,
+      hostUsePrivacyWallpaper: json['hostUsePrivacyWallpaper'] == true,
+      hostNotifyOnConnect: json['hostNotifyOnConnect'] != false,
+      hostFlashDockOnConnect: json['hostFlashDockOnConnect'] != false,
+      hostLockWindowDuringRemote: json['hostLockWindowDuringRemote'] == true,
     );
   }
 }

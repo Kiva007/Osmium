@@ -1,4 +1,5 @@
 // Renders the main pages with demo data: flutter test tool/screenshots_test.dart
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
@@ -11,14 +12,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:osmium_mac/app.dart';
 import 'package:osmium_mac/core/models/account_models.dart';
 import 'package:osmium_mac/core/models/device_identity.dart';
+import 'package:osmium_mac/core/models/host_status.dart';
 import 'package:osmium_mac/core/models/osmium_settings.dart';
 import 'package:osmium_mac/services/account/account_service.dart';
+import 'package:osmium_mac/services/engine/osmium_engine.dart';
 import 'package:osmium_mac/services/engine/platform_bridge.dart';
 import 'package:osmium_mac/services/session/host_session_controller.dart';
+import 'package:osmium_mac/services/session/remote_session_controller.dart';
 import 'package:osmium_mac/services/signaling/signaling_client.dart';
 import 'package:osmium_mac/services/storage/secure_storage_service.dart';
 import 'package:osmium_mac/services/storage/settings_repository.dart';
 import 'package:osmium_mac/state/app_controller.dart';
+import 'package:osmium_mac/ui/session/remote_session_page.dart';
+import 'package:osmium_mac/ui/widgets/osmium_card.dart';
 
 final _bridge = _DemoBridge();
 final _now = DateTime(2026, 11, 30, 10).millisecondsSinceEpoch;
@@ -58,6 +64,167 @@ class _DemoHost extends HostSessionController {
   String get code => 'K7M4Q2';
 }
 
+typedef _LaunchResult = ({
+  bool ok,
+  String message,
+  String deviceName,
+  bool cancelled,
+});
+
+/// Answers the add-wizard's browse/validate requests like a Studio PC host.
+class _DemoSignaling extends SignalingClient {
+  final _browse = StreamController<QuickLaunchBrowseResult>.broadcast(
+    sync: true,
+  );
+  final _validate = StreamController<QuickLaunchValidateResult>.broadcast(
+    sync: true,
+  );
+  static const _steam = r'C:\Program Files (x86)\Steam';
+  int browseRequests = 0;
+
+  @override
+  Stream<QuickLaunchBrowseResult> get quickLaunchBrowseResponseStream =>
+      _browse.stream;
+
+  @override
+  Stream<QuickLaunchValidateResult> get quickLaunchValidateResponseStream =>
+      _validate.stream;
+
+  @override
+  bool sendQuickLaunchBrowseRequest({
+    required String requestId,
+    required String targetDeviceId,
+    required String path,
+  }) {
+    browseRequests++;
+    _browse.add(
+      QuickLaunchBrowseResult(
+        requestId: requestId,
+        hostDeviceId: targetDeviceId,
+        ok: true,
+        currentPath: _steam,
+        parentPath: r'C:\Program Files (x86)',
+        directories: const [
+          QuickLaunchBrowseEntry(name: 'bin', path: '$_steam\\bin'),
+          QuickLaunchBrowseEntry(name: 'config', path: '$_steam\\config'),
+          QuickLaunchBrowseEntry(name: 'steamapps', path: '$_steam\\steamapps'),
+        ],
+        executables: const [
+          QuickLaunchBrowseEntry(name: 'steam.exe', path: '$_steam\\steam.exe'),
+          QuickLaunchBrowseEntry(
+            name: 'uninstall.exe',
+            path: '$_steam\\uninstall.exe',
+          ),
+        ],
+      ),
+    );
+    return true;
+  }
+
+  @override
+  bool sendQuickLaunchValidateRequest({
+    required String requestId,
+    required String targetDeviceId,
+    required String path,
+  }) {
+    scheduleMicrotask(
+      () => _validate.add(
+        QuickLaunchValidateResult(
+          requestId: requestId,
+          hostDeviceId: targetDeviceId,
+          ok: true,
+          directoryPath: _steam,
+          resolvedExePath: path,
+          suggestedName: 'Steam',
+        ),
+      ),
+    );
+    return true;
+  }
+
+  @override
+  void dispose() {
+    _browse.close();
+    _validate.close();
+    super.dispose();
+  }
+}
+
+/// A streaming session: two displays (second active), host screen locked.
+class _DemoSession extends RemoteSessionController {
+  _DemoSession(AppController app)
+    : super(
+        engine: OsmiumEngine(),
+        platformBridge: _bridge,
+        signaling: app.signaling,
+        initialSettings: app.settings.copyWith(osdLevel: OsdLevel.standard),
+      );
+
+  int _active = 1;
+
+  @override
+  SessionPhase get phase => SessionPhase.streaming;
+
+  @override
+  bool get hasReceivedFirstFrame => true;
+
+  @override
+  int? get textureId => null;
+
+  @override
+  HostSessionStatusDto get hostStatus => HostSessionStatusDto(
+    platform: 'windows',
+    activeDisplayIndex: _active,
+    screenLocked: true,
+    displays: const [
+      HostDisplayDto(
+        index: 0,
+        width: 2560,
+        height: 1440,
+        refreshRate: 144,
+        isPrimary: true,
+        name: r'\\.\DISPLAY1',
+        deviceName: 'DELL U2723QE',
+      ),
+      HostDisplayDto(
+        index: 1,
+        width: 1920,
+        height: 1080,
+        refreshRate: 60,
+        isPrimary: false,
+        name: r'\\.\DISPLAY2',
+        deviceName: 'LG HDR 4K',
+      ),
+    ],
+  );
+
+  @override
+  SessionStatsSnapshot get stats => const SessionStatsSnapshot(
+    fps: 120,
+    rttMs: 6,
+    bitrateKbps: 42000,
+    codecId: 2,
+    videoWidth: 1920,
+    videoHeight: 1080,
+  );
+
+  @override
+  Future<void> connect(SessionConnectRequest req, {required String ltoken}) =>
+      Future.value();
+
+  @override
+  Future<void> disconnect({
+    bool notifySignaling = true,
+    bool resetState = true,
+  }) => Future.value();
+
+  @override
+  void switchDisplay(int displayIndex) {
+    _active = displayIndex;
+    notifyListeners();
+  }
+}
+
 class _DemoApp extends AppController {
   _DemoApp({
     required super.accountService,
@@ -68,6 +235,29 @@ class _DemoApp extends AppController {
 
   final bool loggedIn;
   final bool dark;
+
+  /// Quick-launch outcome; null keeps the progress dialog spinning.
+  _LaunchResult? launchResult;
+
+  @override
+  Future<_LaunchResult> launchQuickApp(
+    QuickLaunchAppDto app, {
+    required void Function(String stage) onStage,
+    required ValueNotifier<bool> cancelled,
+  }) => launchResult == null
+      ? Completer<_LaunchResult>().future
+      : Future.value(launchResult);
+
+  @override
+  Future<String?> refreshLtokenForRemoteConnect() async => null;
+
+  @override
+  Future<void> recordConnectionHistory({
+    required String deviceId,
+    required String deviceName,
+    String savedAccessCode = '',
+    bool sameAccount = false,
+  }) async {}
 
   @override
   Future<void> initialize() async {}
@@ -230,8 +420,27 @@ void main() {
     ('4_quick_launch', '快速启动', true),
     ('5_gamepad', '手柄映射', true),
     ('6_account', 'Demo', true),
+    ('6b_account_devices', 'Demo>已登录设备', true),
+    ('6c_account_signed_out', '账户管理', false),
+    ('6d_account_register', '账户管理>注册新账户', false),
     ('7_settings', '设置', true),
+    ('7b_settings_security', '设置>采集与安全', true),
+    ('7c_settings_power', '设置>远程开关机', true),
+    ('7d_settings_video', '设置>画面', true),
+    ('7e_settings_input', '设置>音频与输入', true),
+    ('7f_settings_network', '设置>网络', true),
+    ('7g_settings_devices', '设置>设备管理', true),
+    ('7h_settings_about', '设置>关于', true),
     ('8_connect_dark', '开始协助', true),
+    ('8_quick_launch_dark', '快速启动', true),
+    ('8_gamepad_dark', '手柄映射', true),
+    ('8_account_dark', 'Demo', true),
+    ('8_settings_dark', '设置', true),
+    ('9_quick_launch_confirm', '快速启动>添加程序>Studio PC>steam.exe', true),
+    ('9_quick_launch_progress', '快速启动>Steam', true),
+    ('9_quick_launch_error', '快速启动>Steam', true),
+    ('10_session', null, true),
+    ('10_session_menu', null, true),
   ];
   for (final (name, tab, loggedIn) in pages) {
     testWidgets(name, (tester) async {
@@ -239,33 +448,92 @@ void main() {
       tester.view.devicePixelRatio = 2;
       addTearDown(tester.view.reset);
       final service = AccountService(SecureStorageService());
-      final signaling = SignalingClient();
+      final signaling = _DemoSignaling();
       final app = _DemoApp(
         accountService: service,
         signaling: signaling,
         loggedIn: loggedIn,
         dark: name.endsWith('dark'),
       );
+      if (name == '9_quick_launch_error') {
+        app.launchResult = (
+          ok: false,
+          message: '目标计算机当前离线，无法启动程序',
+          deviceName: 'Studio PC',
+          cancelled: false,
+        );
+      }
       addTearDown(service.dispose);
       addTearDown(signaling.dispose);
       final key = GlobalKey();
       await tester.pumpWidget(
         RepaintBoundary(
           key: key,
-          child: ProviderScope(
-            overrides: [
-              appControllerProvider.overrideWith((_) => app),
-              platformBridgeProvider.overrideWithValue(_bridge),
-            ],
-            child: const OsmiumMacApp(),
+          child: ColoredBox(
+            color: app.dark ? const Color(0xFF252525) : const Color(0xFFF1F1F3),
+            child: ProviderScope(
+              overrides: [
+                appControllerProvider.overrideWith((_) => app),
+                platformBridgeProvider.overrideWithValue(_bridge),
+              ],
+              child: const OsmiumMacApp(disableWallpaperTinting: true),
+            ),
           ),
         ),
       );
       await tester.pump(const Duration(milliseconds: 500));
-      if (tab != null) {
-        await tester.tap(find.text(tab).first);
+      final steps = tab?.split('>') ?? const <String>[];
+      for (final (i, step) in steps.indexed) {
+        final targets = name.endsWith('_confirm') && i == 2
+            ? find.widgetWithText(SettingsRow, step)
+            : find.text(step);
+        expect(
+          targets,
+          findsWidgets,
+          reason: 'tap $step (browse requests: ${signaling.browseRequests})',
+        );
+        final target = i == 0 ? targets.first : targets.last;
+        if (i > 0) await tester.ensureVisible(target);
+        await tester.tap(target);
+        await tester.pump();
+        if (name.endsWith('_confirm')) {
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        }
         await tester.pump(const Duration(milliseconds: 800));
       }
+      if (name.startsWith('10_session')) {
+        final nav = tester.state<NavigatorState>(find.byType(Navigator).first);
+        unawaited(
+          nav.push<void>(
+            PageRouteBuilder<void>(
+              pageBuilder: (_, _, _) => RemoteSessionPage(
+                request: const SessionConnectRequest(
+                  targetDeviceId: '731905264',
+                  targetDeviceName: 'Studio PC',
+                  sameAccount: true,
+                ),
+                controller: _DemoSession(app),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.text('当前已锁屏'), findsOneWidget);
+        expect(find.text('2. LG HDR 4K'), findsOneWidget);
+        if (name.endsWith('menu')) {
+          await tester.tap(find.text('控制中心'));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 500));
+          expect(find.text('画质'), findsOneWidget);
+        }
+      }
+      if (name.endsWith('_confirm')) {
+        expect(find.widgetWithText(OsmiumButton, '确认添加'), findsOneWidget);
+        expect(find.text('3 / 3'), findsOneWidget);
+      }
+      if (name.endsWith('_progress')) expect(find.text('取消连接'), findsOneWidget);
+      if (name.endsWith('_error')) expect(find.text('连接失败'), findsOneWidget);
       await tester.pump(const Duration(milliseconds: 800));
       await tester.runAsync(() async {
         final boundary =

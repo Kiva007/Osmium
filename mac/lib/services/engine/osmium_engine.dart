@@ -7,6 +7,7 @@ import 'package:ffi/ffi.dart';
 
 import '../../core/models/host_status.dart';
 import '../../core/models/osmium_settings.dart';
+import '../session/host_capture_config.dart';
 import 'native_bindings.dart';
 
 class NativeKeyPair {
@@ -369,25 +370,45 @@ class OsmiumEngine {
     int timeoutMs, {
     bool showCursor = true,
     bool captureAudio = true,
+    HostCaptureConfig capture = const HostCaptureConfig(),
   }) {
     final b = _bindings;
     if (b == null || tag.length != 32) return (0, 0);
     final expected = calloc<Uint8>(32);
     final handle = calloc<Pointer<Void>>();
+    final options = calloc<Int32>(8);
+    final wallpaper = capture.privacyWallpaperPath?.toNativeUtf8() ?? nullptr;
     try {
+      options.asTypedList(8).setAll(0, [
+        capture.displayIndex,
+        capture.maxWidth,
+        capture.maxHeight,
+        capture.maxFps,
+        capture.maxBitrateKbps,
+        capture.codec,
+        capture.encoder,
+        capture.udpVideoMtu,
+      ]);
       expected.asTypedList(32).setAll(0, tag);
       final result = b.startHost(
         transport,
         expected,
-        (viewOnly ? 1 : 0) | (showCursor ? 0 : 2) | (captureAudio ? 0 : 4),
+        (viewOnly ? 1 : 0) |
+            (showCursor ? 0 : 2) |
+            (captureAudio ? 0 : 4) |
+            (capture.allowPrivacyScreen ? 8 : 0),
         timeoutMs,
         handle,
+        options,
+        wallpaper,
       );
       return (result, handle.value.address);
     } finally {
       expected.asTypedList(32).fillRange(0, 32, 0);
       calloc.free(expected);
       calloc.free(handle);
+      calloc.free(options);
+      if (wallpaper != nullptr) malloc.free(wallpaper);
     }
   }
 
