@@ -532,3 +532,6 @@ tmp/
 
 # Installer build output
 Osmium.Installer/installer/
+
+# Locally built native self-tests
+*SelfTest.exe

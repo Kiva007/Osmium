@@ -1,0 +1,1187 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:macos_glass/macos_glass.dart';
+import 'package:macos_ui/macos_ui.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+
+import '../../core/models/account_models.dart';
+import '../../core/models/device_identity.dart';
+import '../../state/app_controller.dart';
+import '../session/captcha_webview_page.dart';
+import '../shell/shell_scope.dart';
+import '../theme/osmium_mac_theme.dart';
+import '../widgets/osmium_card.dart';
+import '../widgets/osmium_dialogs.dart';
+import '../widgets/osmium_page.dart';
+import 'account_widgets.dart';
+import 'auth/account_auth_view.dart';
+
+const _pageTitle = '账户与安全';
+
+/// Mirrors the Windows AccountPage: top tabs, then profile / bindings /
+/// security cards, the device list, and the two 30-day history lists.
+class AccountPage extends ConsumerStatefulWidget {
+  const AccountPage({super.key});
+
+  @override
+  ConsumerState<AccountPage> createState() => _AccountPageState();
+}
+
+class _AccountPageState extends ConsumerState<AccountPage> {
+  static const _tabs = ['个人资料与安全', '已登录设备', '近30天登录记录', '近30天远控记录'];
+
+  int _tab = 0;
+  Future<AccountApiResult<Map<String, dynamic>>>? _loginHistory;
+  Future<AccountApiResult<Map<String, dynamic>>>? _remoteHistory;
+  bool _busy = false;
+  final _name = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _name.text = ref.read(appControllerProvider).account?.username ?? '';
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _select(int tab) {
+    setState(() => _tab = tab);
+    if (tab >= 2) _loadHistory(remote: tab == 3);
+  }
+
+  void _loadHistory({required bool remote}) {
+    final future = ref
+        .read(accountServiceProvider)
+        .fetchAccountHistory(remote: remote);
+    setState(() {
+      if (remote) {
+        _remoteHistory = future;
+      } else {
+        _loginHistory = future;
+      }
+    });
+  }
+
+  Widget _button(
+    String label,
+    VoidCallback? action, {
+    bool primary = false,
+    bool danger = false,
+  }) => OsmiumButton(
+    controlSize: accountControlSize,
+    secondary: !primary,
+    onPressed: _busy ? null : action,
+    child: danger ? dangerLabel(label) : Text(label),
+  );
+
+  Future<void> _run(Future<void> Function() action) async {
+    if (!mounted || _busy) return;
+    setState(() => _busy = true);
+    try {
+      await action();
+    } on FormatException catch (e) {
+      if (mounted) OsmiumToast.show(context, e.message);
+    } catch (_) {
+      if (mounted) OsmiumToast.show(context, '操作失败，请重试');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<bool> _verify(
+    AppController app,
+    AccountApiResult<dynamic> result,
+  ) async {
+    if (!mounted) return false;
+    if (result.needsCaptcha) {
+      final verified = await Navigator.of(context).push<Map<String, dynamic>>(
+        CupertinoPageRoute(
+          builder: (_) => CaptchaWebViewPage(
+            challenge: result.challenge!,
+            accountService: app.accountService,
+          ),
+        ),
+      );
+      return verified != null && mounted;
+    }
+    if (!result.ok) {
+      throw FormatException(
+        result.httpStatusCode == 0
+            ? '无法连接账户服务'
+            : result.message.isEmpty
+            ? '操作失败'
+            : result.message,
+      );
+    }
+    return true;
+  }
+
+  Future<void> _changeAvatar(AppController app) => _run(() async {
+    final bridge = ref.read(platformBridgeProvider);
+    final picked = await FilePicker.platform.pickFiles(type: FileType.image);
+    final path = picked?.files.single.path;
+    if (path == null || !mounted) return;
+    final file = File(path);
+    if (await file.length() > 20 * 1024 * 1024) {
+      throw const FormatException('图片不得超过 20 MB');
+    }
+    final avatar = await bridge.compressAvatar(await file.readAsBytes());
+    if (!mounted) return;
+    if (avatar == null) throw const FormatException('无法读取图片');
+    await _verify(app, await app.updateAccountProfile(avatarData: avatar));
+  });
+
+  Future<void> _twoFa(AppController app, AccountSessionData account) =>
+      _run(() async {
+        final password = await showOsmiumTextInput(
+          context,
+          title: '确认账户密码',
+          obscure: true,
+          trim: false,
+        );
+        if (password == null || password.isEmpty || !mounted) return;
+        final service = app.accountService;
+        if (account.twoFaEnabled) {
+          if (!await showOsmiumConfirm(
+                context,
+                title: '关闭两步验证？',
+                destructive: true,
+              ) ||
+              !mounted) {
+            return;
+          }
+          if (await _verify(app, await service.removeTwoFa(password))) {
+            await app.refreshAccountProfile();
+          }
+          return;
+        }
+        final result = await service.startTwoFaSetup(password);
+        if (!await _verify(app, result) || !mounted) return;
+        final data = result.data;
+        final token = data?['setup_token'];
+        final secret = data?['secret'];
+        final uri = data?['otpauth_uri'];
+        if (token is! String || secret is! String || uri is! String) {
+          throw const FormatException('无法获取两步验证密钥');
+        }
+        await showMacosSheet<void>(
+          context: context,
+          builder: (ctx) => OsmiumSheet(
+            title: '设置两步验证',
+            width: 400,
+            actions: [
+              OsmiumButton(
+                controlSize: ControlSize.large,
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('继续'),
+              ),
+            ],
+            child: Column(
+              spacing: 12,
+              children: [
+                ColoredBox(
+                  color: const Color(0xFFFFFFFF),
+                  child: QrImageView(data: uri, size: 200),
+                ),
+                OsmiumButton(
+                  controlSize: ControlSize.regular,
+                  secondary: true,
+                  child: const Text('复制设定密钥'),
+                  onPressed: () =>
+                      Clipboard.setData(ClipboardData(text: secret)),
+                ),
+              ],
+            ),
+          ),
+        );
+        if (!mounted) return;
+        final code = await showOsmiumTextInput(
+          context,
+          title: '输入验证器中显示的验证码',
+          maxLength: 6,
+        );
+        if (code != null &&
+            code.isNotEmpty &&
+            mounted &&
+            await _verify(app, await service.finishTwoFaSetup(token, code))) {
+          await app.refreshAccountProfile();
+        }
+      });
+
+  Future<void> _email(
+    AppController app,
+    AccountSessionData account, {
+    bool recovery = false,
+  }) => _run(() async {
+    final address = await showOsmiumTextInput(
+      context,
+      title: recovery ? '设置恢复邮箱' : '设置邮箱',
+      placeholder: '邮箱',
+    );
+    if (!mounted || address == null) return;
+    if (!address.contains('@')) throw const FormatException('请输入有效的邮箱');
+    String? password;
+    if (account.hasPassword) {
+      password = await showOsmiumTextInput(
+        context,
+        title: '确认账户密码',
+        obscure: true,
+        trim: false,
+      );
+      if (!mounted || password == null || password.isEmpty) return;
+    }
+    final sent = recovery
+        ? await app.startBindRecoveryEmailSendCode(
+            password: password ?? '',
+            currentEmail: account.email,
+            recoveryEmail: address,
+          )
+        : await app.startChangeEmailSendCode(
+            password: password,
+            currentEmail: account.email,
+            newEmail: address,
+          );
+    if (!await _verify(app, sent) || !mounted) return;
+    final code = await showOsmiumTextInput(
+      context,
+      title: '邮箱验证码',
+      placeholder: address,
+    );
+    if (!mounted || code == null || code.isEmpty) return;
+    final result = recovery
+        ? await app.confirmBindRecoveryEmail(
+            password: password ?? '',
+            recoveryEmail: address,
+            code: code,
+          )
+        : await app.confirmChangeEmail(
+            password: password,
+            newEmail: address,
+            code: code,
+          );
+    if (await _verify(app, result)) await app.refreshAccountProfile();
+  });
+
+  Future<void> _removeRecovery(AppController app, AccountSessionData account) =>
+      _run(() async {
+        if (!await showOsmiumConfirm(
+              context,
+              title: '移除恢复邮箱？',
+              destructive: true,
+            ) ||
+            !mounted) {
+          return;
+        }
+        final password = await showOsmiumTextInput(
+          context,
+          title: '确认账户密码',
+          obscure: true,
+          trim: false,
+        );
+        if (!mounted || password == null || password.isEmpty) return;
+        final sent = await app.startRemoveRecoveryEmailSendCode(
+          password: password,
+          confirmEmail: account.recoveryEmail,
+        );
+        if (!await _verify(app, sent) || !mounted) return;
+        final code = await showOsmiumTextInput(context, title: '恢复邮箱验证码');
+        if (mounted && code != null && code.isNotEmpty) {
+          await _verify(
+            app,
+            await app.confirmRemoveRecoveryEmail(
+              password: password,
+              code: code,
+            ),
+          );
+        }
+      });
+
+  Future<void> _lock(AppController app, AccountSessionData account) =>
+      _run(() async {
+        final unlock = account.locked;
+        final action = unlock ? '解锁' : '锁定';
+        if (!await showOsmiumConfirm(
+              context,
+              title: '$action账户？',
+              confirmLabel: action,
+              destructive: !unlock,
+            ) ||
+            !mounted) {
+          return;
+        }
+        final service = app.accountService;
+        if (!await _verify(
+              app,
+              await service.sendAccountLockCode(account.email, unlock: unlock),
+            ) ||
+            !mounted) {
+          return;
+        }
+        final code = await showOsmiumTextInput(
+          context,
+          title: '邮箱验证码',
+          placeholder: account.email,
+        );
+        if (mounted &&
+            code != null &&
+            code.isNotEmpty &&
+            await _verify(
+              app,
+              await service.confirmAccountLock(code, unlock: unlock),
+            )) {
+          await app.refreshAccountProfile();
+        }
+      });
+
+  Future<void> _blacklist(AppController app) => _run(() async {
+    while (mounted) {
+      final service = app.accountService;
+      final result = await service.fetchBlacklist();
+      if (!await _verify(app, result) || !mounted) return;
+      final raw = result.data?['items'];
+      final items = raw is List
+          ? raw.whereType<Map<String, dynamic>>()
+          : const <Map<String, dynamic>>[];
+      final id = await showMacosSheet<String>(
+        context: context,
+        builder: (ctx) => OsmiumSheet(
+          title: '黑名单',
+          actions: [
+            OsmiumButton(
+              controlSize: ControlSize.regular,
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('关闭'),
+            ),
+          ],
+          child: Column(
+            children: [
+              if (items.isEmpty) const Text('黑名单为空'),
+              for (final item in items)
+                SettingsRow(
+                  title:
+                      '${item['blocked_username'] ?? item['blocked_user_id'] ?? '—'}',
+                  trailing: OsmiumButton(
+                    controlSize: ControlSize.regular,
+                    secondary: true,
+                    onPressed: item['blocked_user_id'] is String
+                        ? () => Navigator.of(ctx).pop(item['blocked_user_id'])
+                        : null,
+                    child: const Text('移除'),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+      if (id == null || id.isEmpty || !mounted) return;
+      if (await showOsmiumConfirm(context, title: '从黑名单中移除？') && mounted) {
+        await _verify(app, await service.removeBlacklistUser(id));
+      }
+    }
+  });
+
+  Future<void> _manageBinding(
+    AppController app,
+    String provider,
+    String label,
+    bool bound,
+  ) => _run(() async {
+    if (bound) {
+      if (await showOsmiumConfirm(context, title: '解除 $label 绑定？') && mounted) {
+        await _verify(app, await app.unbindOAuthProvider(provider));
+      }
+      return;
+    }
+    final bridge = ref.read(platformBridgeProvider);
+    final started = await app.startOAuthBind(provider);
+    if (!await _verify(app, started) || !mounted) return;
+    final data = started.data;
+    if (data == null) throw const FormatException('无法发起绑定');
+    final service = app.accountService;
+    var completed = false;
+    try {
+      if (!await bridge.openExternalUrl(data.authorizeUrl)) {
+        throw const FormatException('无法打开浏览器');
+      }
+      final deadline = DateTime.now().add(
+        Duration(seconds: data.expiresIn.clamp(15, 600)),
+      );
+      while (mounted && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(
+          Duration(milliseconds: data.pollIntervalMs.clamp(1000, 5000)),
+        );
+        if (!mounted) return;
+        final result = await service.pollOAuthStatus(
+          pollUrl: data.pollUrl,
+          pollSecret: data.pollSecret,
+        );
+        if (!mounted) return;
+        if (result.ok && result.data?.state == 'completed') {
+          completed = true;
+          await app.refreshOAuthBindings();
+          return;
+        }
+        if (result.isPending ||
+            result.httpStatusCode == 0 ||
+            result.data?.state == 'pending') {
+          continue;
+        }
+        throw FormatException(
+          result.message.isEmpty ? '绑定未完成' : result.message,
+        );
+      }
+      if (mounted) throw const FormatException('授权已过期');
+    } finally {
+      if (!completed) {
+        unawaited(
+          service.cancelOAuthLogin(
+            state: data.state,
+            pollSecret: data.pollSecret,
+          ),
+        );
+      }
+    }
+  });
+
+  Future<void> _setPassword(AppController app, AccountSessionData account) =>
+      _run(() async {
+        if (!await _verify(
+              app,
+              await app.startSetPasswordSendCode(confirmEmail: account.email),
+            ) ||
+            !mounted) {
+          return;
+        }
+        final code = await showOsmiumTextInput(context, title: '邮箱验证码');
+        if (code == null || code.isEmpty || !mounted) return;
+        final password = await showOsmiumTextInput(
+          context,
+          title: '设置密码',
+          obscure: true,
+          trim: false,
+        );
+        if (password == null || password.isEmpty || !mounted) return;
+        final confirm = await showOsmiumTextInput(
+          context,
+          title: '确认密码',
+          obscure: true,
+          trim: false,
+        );
+        if (confirm == null || !mounted) return;
+        if (password != confirm) throw const FormatException('两次密码输入不一致');
+        if (await _verify(
+          app,
+          await app.confirmSetPassword(code: code, newPassword: password),
+        )) {
+          await app.refreshAccountProfile();
+        }
+      });
+
+  Future<void> _keys(
+    AppController app,
+    AccountSessionData account,
+  ) => _run(() async {
+    final service = app.accountService;
+    while (mounted) {
+      final result = await service.fetchLoginKeys();
+      if (!await _verify(app, result) || !mounted) return;
+      final action = await showMacosSheet<String>(
+        context: context,
+        builder: (ctx) => OsmiumSheet(
+          title: '登录密钥',
+          actions: [
+            OsmiumButton(
+              controlSize: ControlSize.regular,
+              secondary: true,
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('关闭'),
+            ),
+            OsmiumButton(
+              controlSize: ControlSize.regular,
+              onPressed: account.hasEmail
+                  ? () => Navigator.of(ctx).pop('')
+                  : null,
+              child: const Text('新建'),
+            ),
+          ],
+          child: Column(
+            children: [
+              if (result.data?.keys.isEmpty != false) const Text('暂无登录密钥'),
+              for (final key in result.data?.keys ?? const <LoginKeyItemDto>[])
+                SettingsRow(
+                  title: key.name,
+                  caption: key.keyPrefix,
+                  trailing: OsmiumButton(
+                    controlSize: ControlSize.regular,
+                    secondary: true,
+                    onPressed: () => Navigator.of(ctx).pop(key.id),
+                    child: const Text('撤销'),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
+      if (action == null || !mounted) return;
+      if (action.isNotEmpty) {
+        if (await showOsmiumConfirm(
+          context,
+          title: '撤销登录密钥？',
+          destructive: true,
+        )) {
+          await _verify(app, await service.deleteLoginKey(action));
+        }
+        continue;
+      }
+      final name = await showOsmiumTextInput(
+        context,
+        title: '新建登录密钥',
+        placeholder: '名称',
+      );
+      if (name == null || !mounted) continue;
+      if (!await _verify(
+            app,
+            await service.startCreateLoginKeySendCode(
+              confirmEmail: account.email,
+            ),
+          ) ||
+          !mounted) {
+        continue;
+      }
+      final code = await showOsmiumTextInput(context, title: '邮箱验证码');
+      if (code == null || code.isEmpty || !mounted) continue;
+      final key = await service.createLoginKey(code: code, name: name);
+      if (!await _verify(app, key) || !mounted || key.data == null) continue;
+      await showMacosSheet<void>(
+        context: context,
+        builder: (ctx) => OsmiumSheet(
+          title: '保存登录密钥',
+          actions: [
+            OsmiumButton(
+              controlSize: ControlSize.regular,
+              onPressed: () async {
+                await Clipboard.setData(
+                  ClipboardData(text: key.data!.loginKey),
+                );
+                if (ctx.mounted) Navigator.of(ctx).pop();
+              },
+              child: const Text('复制并关闭'),
+            ),
+          ],
+          child: Text(key.data!.loginKey),
+        ),
+      );
+    }
+  });
+
+  Future<void> _saveName(AppController app) => _run(() async {
+    final name = _name.text.trim();
+    if (name.isEmpty) throw const FormatException('请输入有效的用户名称');
+    if (await _verify(app, await app.updateAccountProfile(username: name)) &&
+        mounted) {
+      OsmiumToast.show(context, '个人资料已更新');
+    }
+  });
+
+  Future<void> _power(
+    AppController app,
+    AccountDeviceDto device,
+    String action,
+    String label,
+  ) => _run(() async {
+    if (action != 'wake' &&
+        !await showOsmiumConfirm(
+          context,
+          title: '$label「${device.displayName}」？',
+          confirmLabel: label,
+          destructive: true,
+        )) {
+      return;
+    }
+    final res = await app.executeRemotePowerAction(device, action);
+    if (mounted) {
+      OsmiumToast.show(context, res.ok ? '已发送$label指令' : res.message);
+    }
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final app = ref.watch(appControllerProvider);
+    final account = app.account;
+    if (!app.isLoggedIn || account == null) {
+      return const OsmiumPage(title: _pageTitle, children: [AccountAuthView()]);
+    }
+    ref.listen(
+      appControllerProvider.select((a) => a.account?.username),
+      (_, name) => _name.text = name ?? '',
+    );
+    return OsmiumPage(
+      title: _pageTitle,
+      spacing: 14,
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: GlassSegmentedControl<int>(
+            value: _tab,
+            onChanged: _select,
+            segments: [
+              for (var i = 0; i < _tabs.length; i++)
+                GlassSegment(value: i, label: _tabs[i]),
+            ],
+          ),
+        ),
+        switch (_tab) {
+          0 => _profile(app, account),
+          1 => _devices(app),
+          _ => _history(app, remote: _tab == 3),
+        },
+      ],
+    );
+  }
+
+  Widget _panel(List<Widget> children) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: 10,
+    children: children,
+  );
+
+  Widget _avatar(AccountSessionData account) {
+    final data = account.avatarData ?? '';
+    final bytes = data.length < 96000 ? Uri.tryParse(data)?.data : null;
+    final fallback = MacosIcon(
+      CupertinoIcons.person_fill,
+      size: 18,
+      color: OsmiumMacTheme.secondaryText(context),
+    );
+    return Container(
+      width: kOsmiumControlHeight,
+      height: kOsmiumControlHeight,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: OsmiumMacTheme.divider(context),
+        border: Border.all(color: OsmiumMacTheme.cardStroke(context)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      alignment: Alignment.center,
+      child: bytes == null
+          ? fallback
+          : Image.memory(
+              bytes.contentAsBytes(),
+              width: kOsmiumControlHeight,
+              height: kOsmiumControlHeight,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => fallback,
+            ),
+    );
+  }
+
+  Widget _profile(AppController app, AccountSessionData account) {
+    final host = app.host.streaming;
+    final locked = account.locked;
+    final complete = account.isProfileComplete;
+    final canEdit = !host && !locked && complete;
+    final hasRecovery =
+        account.hasRecoveryEmail && account.recoveryEmail.isNotEmpty;
+    VoidCallback? when(bool ok, VoidCallback action) => ok ? action : null;
+
+    return _panel([
+      if (!complete)
+        OsmiumCard(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          child: Row(
+            spacing: 12,
+            children: [
+              const MacosIcon(
+                CupertinoIcons.exclamationmark_triangle_fill,
+                size: 17,
+                color: OsmiumMacTheme.warning,
+              ),
+              Text(
+                '请完善账号安全信息',
+                style: MacosTheme.of(context).typography.body
+                    .copyWith(fontWeight: FontWeight.w600),
+              ),
+            ],
+          ),
+        ),
+      SettingsGroup(
+        children: [
+          AccountRow(
+            icon: CupertinoIcons.person_crop_circle,
+            title: '用户头像',
+            trailing: AccountTrailing(spacing: 12, [
+              _avatar(account),
+              _button('更换头像', when(canEdit, () => _changeAvatar(app))),
+            ]),
+          ),
+          AccountRow(
+            indent: true,
+            title: '用户名称',
+            trailing: AccountTrailing([
+              SizedBox(
+                width: 170,
+                child: OsmiumField(
+                  controller: _name,
+                  enabled: canEdit && !_busy,
+                  inputFormatters: [LengthLimitingTextInputFormatter(32)],
+                  onSubmitted: (_) => _saveName(app),
+                ),
+              ),
+              _button(
+                '随机生成',
+                when(canEdit, () => _name.text = randomAccountUsername()),
+              ),
+              _button('保存', when(canEdit, () => _saveName(app)), primary: true),
+            ]),
+          ),
+          AccountRow(
+            indent: true,
+            title: '电子邮箱',
+            trailing: AccountTrailing(spacing: 10, [
+              AccountStatus(account.hasEmail ? account.email : '未绑定邮箱'),
+              _button(
+                account.hasEmail ? '更换邮箱' : '绑定邮箱',
+                when(
+                  !host && !locked && (!account.hasEmail || complete),
+                  () => _email(app, account),
+                ),
+              ),
+            ]),
+          ),
+          AccountRow(
+            indent: true,
+            title: '保密邮箱',
+            trailing: AccountTrailing(spacing: 10, [
+              AccountStatus(hasRecovery ? account.recoveryEmail : '未设置'),
+              _button(
+                hasRecovery ? '更改' : '添加',
+                when(canEdit, () => _email(app, account, recovery: true)),
+              ),
+              if (hasRecovery)
+                _button(
+                  '移除',
+                  when(canEdit, () => _removeRecovery(app, account)),
+                  danger: true,
+                ),
+            ]),
+          ),
+          if (!account.hasPassword)
+            AccountRow(
+              indent: true,
+              title: '登录密码',
+              trailing: _button(
+                '设置密码',
+                when(
+                  !host && !locked && account.hasEmail,
+                  () => _setPassword(app, account),
+                ),
+                primary: true,
+              ),
+            ),
+        ],
+      ),
+      ?_bindings(app, account, host),
+      SettingsGroup(
+        children: [
+          AccountRow(
+            icon: CupertinoIcons.lock_shield,
+            title: '账户安全锁',
+            trailing: AccountTrailing(spacing: 10, [
+              AccountStatus(locked ? '已锁定' : '状态正常'),
+              _button('刷新', when(!host, () => _run(app.refreshAccountProfile))),
+              _button(
+                locked ? '解锁账户' : '锁定账户',
+                when(!host && account.hasEmail, () => _lock(app, account)),
+              ),
+            ]),
+          ),
+          AccountRow(
+            indent: true,
+            title: '两步验证（2FA）',
+            trailing: AccountTrailing(spacing: 10, [
+              AccountStatus(account.twoFaEnabled ? '已开启' : '未开启'),
+              _button(
+                account.twoFaEnabled ? '移除2FA' : '开启2FA',
+                when(
+                  !host && !locked && account.hasPassword,
+                  () => _twoFa(app, account),
+                ),
+              ),
+            ]),
+          ),
+          AccountRow(
+            indent: true,
+            title: '登录密钥',
+            trailing: _button(
+              '管理密钥',
+              when(!host && !locked, () => _keys(app, account)),
+            ),
+          ),
+          AccountRow(
+            indent: true,
+            title: '远控黑名单',
+            trailing: _button('管理黑名单', when(!host, () => _blacklist(app))),
+          ),
+          AccountRow(
+            indent: true,
+            title: '登录与账号',
+            trailing: AccountTrailing([
+              _button(
+                '退出登录',
+                when(
+                  !host,
+                  () => _run(() async {
+                    if (await showOsmiumConfirm(context, title: '退出当前账户？')) {
+                      await app.logout();
+                    }
+                  }),
+                ),
+              ),
+              _button(
+                '注销账户',
+                when(
+                  !host && !locked && account.hasPassword,
+                  () => _deleteAccount(app),
+                ),
+                danger: true,
+              ),
+            ]),
+          ),
+        ],
+      ),
+    ]);
+  }
+
+  Future<void> _deleteAccount(AppController app) => _run(() async {
+    if (!await showOsmiumConfirm(
+          context,
+          title: '永久注销账户？',
+          message: '此操作无法撤销。',
+          confirmLabel: '注销账户',
+          destructive: true,
+        ) ||
+        !mounted) {
+      return;
+    }
+    final password = await showOsmiumTextInput(
+      context,
+      title: '确认账户密码',
+      obscure: true,
+      trim: false,
+    );
+    if (password != null && password.isNotEmpty && mounted) {
+      await _verify(app, await app.accountService.deleteAccount(password));
+    }
+  });
+
+  /// "第三方平台绑定": hidden until bindings are loading, failed or known.
+  Widget? _bindings(AppController app, AccountSessionData account, bool host) {
+    final bindings = app.oauthBindings;
+    final loading = app.oauthBindingsLoading;
+    final failed = app.oauthBindingsFailed;
+    if (bindings == null && !loading && !failed) return null;
+    if (bindings != null && !bindings.hasAnyVisible) return null;
+    return SettingsGroup(
+      children: [
+        const AccountCardHeader('第三方平台绑定'),
+        if (bindings == null)
+          AccountRow(
+            title: failed ? '暂未能获取第三方平台绑定状态，请稍后重试' : '正在获取第三方平台绑定状态…',
+            trailing: failed
+                ? _button(
+                    '重试',
+                    loading ? null : () => app.refreshOAuthBindings(),
+                  )
+                : const ProgressCircle(radius: 8),
+          )
+        else
+          for (final (id, label) in [
+            ('google', 'Google'),
+            ('qq', 'QQ'),
+            ('wechat', '微信'),
+          ])
+            if (bindings.isVisible(id))
+              AccountRow(
+                leading: AccountGlyphIcon(AccountGlyph.provider(id)!),
+                title: label,
+                caption: bindings.isBound(id) ? '已绑定' : '未绑定',
+                trailing: ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 72),
+                  child: _button(
+                    bindings.isBound(id) ? '解绑' : '绑定',
+                    !host &&
+                            !account.locked &&
+                            (bindings.isBound(id) || bindings.isAvailable(id))
+                        ? () => _manageBinding(
+                            app,
+                            id,
+                            label,
+                            bindings.isBound(id),
+                          )
+                        : null,
+                  ),
+                ),
+              ),
+      ],
+    );
+  }
+
+  Widget _devices(AppController app) {
+    final host = app.host.streaming;
+    final complete = app.account?.isProfileComplete ?? false;
+    return _panel([
+      AccountRowCard(
+        row: AccountRow(
+          icon: CupertinoIcons.desktopcomputer,
+          title: '已登录设备',
+          trailing: AccountTrailing(spacing: 10, [
+            Text(
+              '${app.accountDevices.length} / 1000',
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                fontFeatures: OsmiumMacTheme.tabular,
+              ),
+            ),
+            _button(
+              '刷新',
+              app.refreshingDevices ? null : () => app.refreshAccountDevices(),
+            ),
+          ]),
+        ),
+      ),
+      for (final d in app.accountDevices) _deviceCard(app, d, host, complete),
+    ]);
+  }
+
+  Widget _deviceCard(
+    AppController app,
+    AccountDeviceDto d,
+    bool host,
+    bool complete,
+  ) {
+    final local = d.deviceId == app.identity.deviceId;
+    final status = d.isBeingControlled
+        ? '被控中'
+        : d.isOnline
+        ? '在线'
+        : '离线';
+    final inSidebar =
+        app.settings.showSidebarDevices &&
+        !app.settings.hiddenSidebarDeviceIds.contains(d.deviceId);
+    final power = !local && d.isComputerDevice && d.allowRemotePower;
+    final canPower = !host && complete;
+    return AccountRowCard(
+      onTap: inSidebar && !local
+          ? () =>
+                ShellScope.of(context)
+                    .navigate(ShellDestination.peer(d.deviceId))
+          : null,
+      row: AccountRow(
+        icon: CupertinoIcons.desktopcomputer,
+        title:
+            '${d.displayName} · ${DeviceIdentity.formatDeviceId(d.deviceId)}',
+        caption: [
+          status,
+          if (d.osVersion.isNotEmpty) d.osVersion,
+          d.lastIp.isEmpty ? '-' : d.lastIp,
+        ].join(' · '),
+        trailing: AccountTrailing([
+          if (power && !d.isOnline)
+            _button(
+              '远程开机',
+              canPower && d.wolMacs.isNotEmpty
+                  ? () => _power(app, d, 'wake', '远程开机')
+                  : null,
+            ),
+          if (power && d.isOnline) ...[
+            _button(
+              '远程重启',
+              canPower ? () => _power(app, d, 'restart', '远程重启') : null,
+            ),
+            _button(
+              '远程关机',
+              canPower ? () => _power(app, d, 'shutdown', '远程关机') : null,
+              danger: true,
+            ),
+          ],
+          _button('重命名', host ? null : () => _rename(app, d)),
+          _button('移除设备', host ? null : () => _remove(app, d)),
+        ]),
+      ),
+    );
+  }
+
+  Future<void> _rename(AppController app, AccountDeviceDto d) => _run(() async {
+    final name = await showOsmiumTextInput(
+      context,
+      title: '重命名设备',
+      initial: d.displayName,
+      maxLength: 32,
+    );
+    if (name == null || name.isEmpty || !mounted) return;
+    if (!await app.renameRemoteDevice(d.deviceId, name)) {
+      throw const FormatException('重命名失败');
+    }
+    if (mounted) OsmiumToast.show(context, '设备名称已更新');
+  });
+
+  Future<void> _remove(AppController app, AccountDeviceDto d) => _run(() async {
+    if (await showOsmiumConfirm(
+          context,
+          title: '移除「${d.displayName}」？',
+          confirmLabel: '移除设备',
+          destructive: true,
+        ) &&
+        !await app.removeRemoteDevice(d.deviceId)) {
+      throw const FormatException('移除失败');
+    }
+  });
+
+  Widget _history(AppController app, {required bool remote}) {
+    final future = remote ? _remoteHistory : _loginHistory;
+    return _panel([
+      AccountRowCard(
+        row: AccountRow(
+          icon: remote
+              ? CupertinoIcons.arrow_right_arrow_left
+              : CupertinoIcons.clock,
+          title: _tabs[remote ? 3 : 2],
+          trailing: _button('刷新', () => _loadHistory(remote: remote)),
+        ),
+      ),
+      FutureBuilder(
+        key: ValueKey(future),
+        future: future,
+        builder: (context, snap) {
+          if (snap.connectionState != ConnectionState.done) {
+            return const Padding(
+              padding: EdgeInsets.all(24),
+              child: Center(child: ProgressCircle()),
+            );
+          }
+          final result = snap.data;
+          final raw = result?.data?['records'];
+          final rows = raw is List
+              ? raw.whereType<Map<String, dynamic>>().toList()
+              : const <Map<String, dynamic>>[];
+          if (result?.ok != true || rows.isEmpty) {
+            return EmptyState(
+              icon: remote
+                  ? CupertinoIcons.arrow_right_arrow_left
+                  : CupertinoIcons.clock,
+              title: result?.ok != true
+                  ? '无法获取记录'
+                  : remote
+                  ? '最近30天内暂无远控记录'
+                  : '最近30天内暂无登录记录',
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 8,
+            children: [
+              for (final r in rows)
+                remote ? _remoteRecord(app, r) : _loginRecord(app, r),
+            ],
+          );
+        },
+      ),
+    ]);
+  }
+
+  String _deviceName(AppController app, Object? id, Object? name) {
+    final known = app.findAccountDevice('${id ?? ''}')?.displayName;
+    if (known != null && known.isNotEmpty) return known;
+    final raw = '${name ?? ''}'.trim();
+    return raw.isEmpty ? DeviceIdentity.formatDeviceId('${id ?? ''}') : raw;
+  }
+
+  static const _timeWidth = 136.0;
+
+  Widget _loginRecord(AppController app, Map<String, dynamic> r) {
+    final tag = switch (r['event_type']) {
+      'qr_login' => ' · 扫码',
+      'qr_login_external' => ' · 外部扫码',
+      'oauth_google' => ' · Google',
+      'oauth_qq' => ' · QQ',
+      'oauth_wechat' => ' · 微信',
+      _ => '',
+    };
+    final ip = '${r['ip'] ?? ''}';
+    final os = '${r['os_version'] ?? ''}';
+    return AccountRowCard(
+      row: AccountRow(
+        indent: true,
+        title:
+            '${_deviceName(app, r['device_id'], r['device_name'])} · '
+            '${DeviceIdentity.formatDeviceId('${r['device_id'] ?? ''}')}',
+        trailing: AccountTrailing(spacing: 16, [
+          AccountStatus(
+            [if (ip.isNotEmpty) ip, if (os.isNotEmpty) os].join(' · ') + tag,
+          ),
+          AccountStatus(formatAccountTime(r['created_at']), width: _timeWidth),
+        ]),
+      ),
+    );
+  }
+
+  Widget _remoteRecord(AppController app, Map<String, dynamic> r) {
+    final host = '${r['role']}'.toLowerCase() == 'host';
+    final same = r['same_account'] == true;
+    final local = _deviceName(
+      app,
+      r['local_device_id'],
+      r['local_device_name'],
+    );
+    final peerBase = same
+        ? _deviceName(app, r['peer_device_id'], r['peer_device_name'])
+        : '${r['peer_device_name'] ?? ''}';
+    final peerUser = '${r['peer_user_name'] ?? ''}'.trim();
+    final peer = !same && peerUser.isNotEmpty
+        ? '$peerUser · $peerBase'
+        : peerBase;
+    final localId = DeviceIdentity.formatDeviceId(
+      '${r['local_device_id'] ?? ''}',
+    );
+    final peerId = DeviceIdentity.formatDeviceId(
+      '${r['peer_device_id'] ?? ''}',
+    );
+    final role = same
+        ? '同账号'
+        : host
+        ? '被控'
+        : '主控';
+    final inProgress = r['in_progress'] == true;
+    final ended = '${r['ended_at'] ?? ''}'.isNotEmpty;
+    return AccountRowCard(
+      row: AccountRow(
+        indent: true,
+        title: host ? '$peer → $local' : '$local → $peer',
+        caption: [
+          role,
+          if (r['view_only'] == true) '仅查看',
+          host ? '$peerId → $localId' : '$localId → $peerId',
+        ].join(' · '),
+        trailing: AccountTrailing(spacing: 16, [
+          if (inProgress)
+            AccountStatus('进行中', color: OsmiumMacTheme.brand(context))
+          else if (ended)
+            AccountStatus(
+              formatAccountDuration((r['duration_sec'] as num?)?.toInt() ?? 0),
+            ),
+          AccountStatus(formatAccountTime(r['started_at']), width: _timeWidth),
+        ]),
+      ),
+    );
+  }
+}

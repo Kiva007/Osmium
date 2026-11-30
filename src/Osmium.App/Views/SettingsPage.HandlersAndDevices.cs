@@ -422,6 +422,30 @@ public sealed partial class SettingsPage : Page
         }
     }
 
+    private void SignalingServerBox_LostFocus(object sender, RoutedEventArgs e) => ApplySignalingServerOverride();
+
+    private void SignalingServerBox_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Enter) return;
+        e.Handled = true;
+        ApplySignalingServerOverride();
+    }
+
+    private void ApplySignalingServerOverride()
+    {
+        if (_loading) return;
+        var service = App.Engine.SettingsService;
+        string raw = SignalingServerBox.Text.Trim();
+        string normalized = raw.Length == 0 ? string.Empty : SignalingClient.NormalizeServerUrl(raw);
+        if (normalized == OsmiumSettings.FixedSignalingServerUrl) normalized = string.Empty;
+        bool changed = !string.Equals(service.Settings.SignalingServerOverride, normalized, StringComparison.Ordinal);
+        SignalingServerBox.Text = normalized;
+        if (!changed) return;
+        service.Settings.SignalingServerOverride = normalized;
+        service.SaveSettings();
+        App.Engine.ConnectSignaling();
+    }
+
     private void BypassProxySwitch_Toggled(object sender, RoutedEventArgs e)
     {
         if (_loading) return;

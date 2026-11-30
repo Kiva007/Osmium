@@ -2,6 +2,7 @@
 
 #include "OsmiumCommon.h"
 #include "OsmiumKcp.h"
+#include "OsmiumNatPunch.h"
 #include "OsmiumProtocol.h"
 
 #include <bcrypt.h>
@@ -127,6 +128,7 @@ namespace osmium
 
     private:
         bool ResolveIPv4(const char* host, uint16_t port, sockaddr_in& outAddr);
+        void CloseExtraSockets(SOCKET keep = INVALID_SOCKET);
         std::vector<CandidateEndpoint> ParseCandidatesJson(const char* jsonStr);
         std::string BuildCandidatesJson(const std::vector<CandidateEndpoint>& list);
         bool RawSendTo(SOCKET sock, const sockaddr_storage& target, int addrLen, const void* data, size_t len);
@@ -158,6 +160,9 @@ namespace osmium
         sockaddr_in m_StunKeepaliveAddr{};
         bool m_HasStunKeepaliveAddr = false;
         int32_t m_PunchAttemptCount = 0;
+        natpunch::NatInfo m_LocalNat;
+        std::vector<SOCKET> m_ExtraSocks; // symmetric-NAT punch sockets, kept across attempts
+        std::unique_ptr<natpunch::PortSweep> m_PortSweep;
 
         uint8_t m_SessionToken[16]{};
         proto::PeerRole m_LocalRole = proto::PeerRole::Client;
