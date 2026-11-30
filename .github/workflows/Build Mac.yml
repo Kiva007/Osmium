@@ -2,18 +2,6 @@ name: Build Mac
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - master
-      - 'macos/**'
-    paths:
-      - '.github/workflows/Build Mac.yml'
-      - '.gitmodules'
-      - 'mac/**'
-      - 'mobile/android/app/src/main/cpp/**'
-      - 'mobile/third_party/mbedtls'
-      - 'native/deps/opus/**'
-      - 'native/osmium-engine/include/**'
 
 permissions:
   contents: read
