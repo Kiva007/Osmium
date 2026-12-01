@@ -427,6 +427,58 @@ namespace osmium
             in.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
             SendInput(1, &in, sizeof(INPUT));
         }
+
+        // GDI grab of the Winlogon desktop into dst (top-down BGRA, src-sized). Runs in the agent.
+        bool CaptureSecureDesktopGdi(const RECT& src, bool drawCursor, uint8_t* dst, HDESK* desk)
+        {
+            HostSystemAgent::SyncThreadDesktopToInput(desk);
+            if (!HostSystemAgent::IsInputDesktopSecure()) return false;
+
+            const int w = src.right - src.left;
+            const int h = src.bottom - src.top;
+            HDC screen = GetDC(nullptr);
+            if (!screen) return false;
+            HDC mem = CreateCompatibleDC(screen);
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            HBITMAP bmp = mem ? CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+            bool ok = false;
+            if (bmp && bits)
+            {
+                HGDIOBJ old = SelectObject(mem, bmp);
+                ok = BitBlt(mem, 0, 0, w, h, screen, src.left, src.top, SRCCOPY | CAPTUREBLT) != FALSE;
+                CURSORINFO ci{};
+                ci.cbSize = sizeof(ci);
+                if (ok && drawCursor && GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor)
+                {
+                    ICONINFO ii{};
+                    if (GetIconInfo(ci.hCursor, &ii))
+                    {
+                        DrawIconEx(mem, ci.ptScreenPos.x - src.left - static_cast<int>(ii.xHotspot),
+                                   ci.ptScreenPos.y - src.top - static_cast<int>(ii.yHotspot), ci.hCursor, 0, 0, 0,
+                                   nullptr, DI_NORMAL);
+                        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                    }
+                }
+                if (ok)
+                {
+                    GdiFlush();
+                    memcpy(dst, bits, static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+                }
+                SelectObject(mem, old);
+            }
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
+            ReleaseDC(nullptr, screen);
+            return ok;
+        }
     }
 
     HostSystemAgent::~HostSystemAgent()
@@ -508,6 +560,18 @@ namespace osmium
             }
         }
         return false;
+    }
+
+    bool HostSystemAgent::IsInputDesktopSecure()
+    {
+        HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        // Outside SYSTEM the Winlogon desktop can't even be opened.
+        if (!hDesk) return GetLastError() == ERROR_ACCESS_DENIED;
+        wchar_t name[128]{};
+        DWORD needed = 0;
+        BOOL ok = GetUserObjectInformationW(hDesk, UOI_NAME, name, sizeof(name), &needed);
+        CloseDesktop(hDesk);
+        return ok && _wcsicmp(name, L"Winlogon") == 0;
     }
 
     bool HostSystemAgent::IsSmartFullscreenOrCursorLocked(RECT targetDisplayRect)
@@ -1187,8 +1251,11 @@ namespace osmium
             // between Default and Winlogon (UAC / Lock Screen) desktops.
             HostInputInjector injector(/*allowAgentForwarding=*/false);
             std::vector<uint8_t> msgBuf(sizeof(AgentInputMsgHeader) + 65536);
+            std::vector<uint8_t> frameBuf;
+            HDESK captureDesk = nullptr;
+            bool clientAlive = true;
 
-            while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
+            while (clientAlive && WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
             {
                 DWORD bytesRead = 0;
                 if (!ReadPipeWithStop(pipe, msgBuf.data(), static_cast<DWORD>(msgBuf.size()), &bytesRead, stopEvent))
@@ -1231,11 +1298,42 @@ namespace osmium
                 case AgentInputOp::ReleaseAllInputs:
                     injector.ReleaseAllInputs();
                     break;
+                case AgentInputOp::CaptureSecureDesktop:
+                    if (hdr->payloadLen == sizeof(AgentCaptureRequest))
+                    {
+                        AgentCaptureRequest req{};
+                        memcpy(&req, payload, sizeof(req));
+                        const LONG w = req.src.right - req.src.left;
+                        const LONG h = req.src.bottom - req.src.top;
+                        AgentCaptureReply reply{kAgentInputMagic, 0, 0, 0};
+                        DWORD replyLen = sizeof(reply);
+                        if (w > 0 && h > 0 && w <= 16384 && h <= 16384)
+                        {
+                            const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+                            frameBuf.resize(sizeof(reply) + bytes);
+                            if (CaptureSecureDesktopGdi(req.src, req.drawCursor != 0, frameBuf.data() + sizeof(reply),
+                                                        &captureDesk))
+                            {
+                                reply.width = w;
+                                reply.height = h;
+                                reply.bytes = static_cast<uint32_t>(bytes);
+                                replyLen += reply.bytes;
+                            }
+                        }
+                        else
+                        {
+                            frameBuf.resize(sizeof(reply));
+                        }
+                        memcpy(frameBuf.data(), &reply, sizeof(reply));
+                        clientAlive = WritePipeWithTimeout(pipe, frameBuf.data(), replyLen, 3000);
+                    }
+                    break;
                 default:
                     break;
                 }
             }
 
+            if (captureDesk) CloseDesktop(captureDesk);
             injector.ReleaseAllInputs();
             DisconnectNamedPipe(pipe);
             CloseHandle(pipe);
@@ -1277,6 +1375,136 @@ namespace osmium
         }
         CloseHandle(hPipe);
         return ok && rd >= 2 && strncmp(reply, "OK", 2) == 0;
+    }
+
+    AgentSecureDesktopCapture::~AgentSecureDesktopCapture()
+    {
+        Close();
+        if (m_Event) CloseHandle(m_Event);
+    }
+
+    void AgentSecureDesktopCapture::Close()
+    {
+        if (m_Pipe != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(m_Pipe);
+            m_Pipe = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    bool AgentSecureDesktopCapture::Connect()
+    {
+        if (m_Pipe != INVALID_HANDLE_VALUE) return true;
+        const uint64_t nowMs = NowMillis();
+        if (m_LastConnectMs != 0 && nowMs - m_LastConnectMs < 3000) return false;
+        m_LastConnectMs = nowMs;
+
+        DWORD sid = 0;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &sid)) return false;
+        const std::wstring name = HostSystemAgent::GetInputAgentPipeName(sid);
+        auto open = [&]
+        {
+            return CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OVERLAPPED, nullptr);
+        };
+        HANDLE h = open();
+        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY && WaitNamedPipeW(name.c_str(), 150))
+        {
+            h = open();
+        }
+        if (h == INVALID_HANDLE_VALUE && HostSystemAgent::RequestServiceEnsureInputAgent(1500))
+        {
+            h = open();
+        }
+        if (h == INVALID_HANDLE_VALUE) return false;
+
+        DWORD mode = PIPE_READMODE_MESSAGE;
+        SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
+        if (!m_Event) m_Event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!m_Event)
+        {
+            CloseHandle(h);
+            return false;
+        }
+        m_Pipe = h;
+        OSM_LOG_INFO("Secure desktop capture connected to SYSTEM input agent (session=%lu)", sid);
+        return true;
+    }
+
+    bool AgentSecureDesktopCapture::Transfer(void* buf, DWORD len, bool write, DWORD* outDone, bool* outMore)
+    {
+        *outDone = 0;
+        *outMore = false;
+        OVERLAPPED ov{};
+        ov.hEvent = m_Event;
+        ResetEvent(m_Event);
+        DWORD done = 0;
+        BOOL ok = write ? WriteFile(m_Pipe, buf, len, &done, &ov) : ReadFile(m_Pipe, buf, len, &done, &ov);
+        if (!ok)
+        {
+            DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING && WaitForSingleObject(m_Event, 2000) != WAIT_OBJECT_0)
+            {
+                CancelIo(m_Pipe);
+                GetOverlappedResult(m_Pipe, &ov, &done, TRUE);
+                return false;
+            }
+            if (err != ERROR_IO_PENDING && err != ERROR_MORE_DATA) return false;
+            ok = GetOverlappedResult(m_Pipe, &ov, &done, FALSE);
+            if (!ok && GetLastError() != ERROR_MORE_DATA) return false;
+            *outMore = !ok;
+        }
+        *outDone = done;
+        return true;
+    }
+
+    bool AgentSecureDesktopCapture::Capture(RECT src, bool drawCursor, std::vector<uint8_t>& outPixels)
+    {
+        if (!Connect()) return false;
+
+        struct
+        {
+            AgentInputMsgHeader hdr;
+            AgentCaptureRequest req;
+        } msg{};
+        msg.hdr.magic = kAgentInputMagic;
+        msg.hdr.op = static_cast<uint8_t>(AgentInputOp::CaptureSecureDesktop);
+        msg.hdr.payloadLen = sizeof(msg.req);
+        msg.req.src = src;
+        msg.req.drawCursor = drawCursor ? 1 : 0;
+
+        DWORD done = 0;
+        bool more = false;
+        AgentCaptureReply reply{};
+        if (!Transfer(&msg, sizeof(msg), true, &done, &more) || done != sizeof(msg) ||
+            !Transfer(&reply, sizeof(reply), false, &done, &more) || done != sizeof(reply) ||
+            reply.magic != kAgentInputMagic)
+        {
+            Close();
+            return false;
+        }
+        if (!more) return false; // Winlogon isn't the input desktop.
+
+        const uint64_t expected = static_cast<uint64_t>(src.right - src.left) *
+            static_cast<uint64_t>(src.bottom - src.top) * 4;
+        if (reply.width != src.right - src.left || reply.height != src.bottom - src.top || reply.bytes != expected)
+        {
+            Close();
+            return false;
+        }
+        outPixels.resize(reply.bytes);
+        DWORD total = 0;
+        while (more)
+        {
+            if (total >= reply.bytes ||
+                !Transfer(outPixels.data() + total, reply.bytes - total, false, &done, &more))
+            {
+                Close();
+                return false;
+            }
+            total += done;
+        }
+        return total == reply.bytes;
     }
 
     int HostSystemAgent::RunInputAgentMain()

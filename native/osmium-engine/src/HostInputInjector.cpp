@@ -733,10 +733,36 @@ namespace osmium
         std::wstring wide(static_cast<size_t>(wlen), L'\0');
         MultiByteToWideChar(CP_UTF8, 0, utf8, utf8Len, wide.data(), wlen);
 
+        // The logon/lock-screen credential box drops VK_PACKET; type ASCII as real keys there.
+        const bool secureDesktop = HostSystemAgent::IsInputDesktopSecure();
+        const HKL layout = GetKeyboardLayout(0);
         std::vector<INPUT> inputs;
-        inputs.reserve(wide.size() * 2);
+        inputs.reserve(wide.size() * 4);
+        auto pushKey = [&](WORD vk, bool up)
+        {
+            INPUT in{};
+            in.type = INPUT_KEYBOARD;
+            in.ki.wVk = vk;
+            in.ki.wScan = static_cast<WORD>(MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout));
+            in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+            inputs.push_back(in);
+        };
+
         for (wchar_t ch : wide)
         {
+            const SHORT mapped = (secureDesktop && ch >= 0x20 && ch < 0x7F) ? VkKeyScanExW(ch, layout) : -1;
+            // Only plain or Shift combinations; Ctrl/Alt variants would trigger shortcuts.
+            if (mapped != -1 && (HIBYTE(mapped) & ~1) == 0)
+            {
+                const WORD vk = LOBYTE(mapped);
+                const bool shift = (HIBYTE(mapped) & 1) != 0;
+                if (shift) pushKey(VK_LSHIFT, false);
+                pushKey(vk, false);
+                pushKey(vk, true);
+                if (shift) pushKey(VK_LSHIFT, true);
+                continue;
+            }
+
             INPUT down{};
             down.type = INPUT_KEYBOARD;
             down.ki.wScan = ch;

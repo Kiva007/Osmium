@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OsmiumCommon.h"
+#include "HostSystemAgent.h"
 #include <d3d11_1.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -75,6 +76,7 @@ namespace osmium
         bool RefreshCachedNv12Cursor(bool keepOnGpu, bool captureCursor);
         bool RefreshMonitorBoundsForGdi();
         bool CaptureViaGdi(CapturedFrame& outFrame, bool captureCursor);
+        bool CaptureSecureDesktop(CapturedFrame& outFrame, bool captureCursor);
         void OverlayCursor(CapturedFrame& frame);
         bool EnsureHdrTonemapPipeline(UINT width, UINT height, DXGI_FORMAT srcFmt, DXGI_FORMAT dstFmt);
         bool ConvertAcquiredTexture(ID3D11Texture2D* srcTex, const D3D11_TEXTURE2D_DESC& srcDesc, bool outputPqHdr,
@@ -110,6 +112,12 @@ namespace osmium
         uint64_t m_DiagLastLogMs = 0;
         int m_DiagLastWaitMs = 0;
         DXGI_FORMAT m_LastLoggedAcqFmt = DXGI_FORMAT_UNKNOWN;
+
+        AgentSecureDesktopCapture m_SecureCapture;
+        std::vector<uint8_t> m_SecureFrame;
+        bool m_OnSecureDesktop = false;
+        uint64_t m_LastSecureCheckMs = 0;
+        uint64_t m_LastSecureFrameMs = 0;
 
         Microsoft::WRL::ComPtr<ID3D11Device> m_Device;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_Context;

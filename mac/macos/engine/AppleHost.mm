@@ -24,6 +24,16 @@ using namespace osmium::mobile;
 namespace proto = osmium::proto;
 namespace {
 constexpr int64_t kRemoteInputTag = 0x4f534d49554d;
+
+bool ScreenIsLocked() {
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) return false;
+    const auto value = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+    const bool locked = value && CFGetTypeID(value) == CFBooleanGetTypeID() &&
+        CFBooleanGetValue(static_cast<CFBooleanRef>(value));
+    CFRelease(session);
+    return locked;
+}
 }
 
 @interface OsmiumPrivacyScreen : NSObject
@@ -312,6 +322,8 @@ struct Host {
     bool reconfigure = false;
     bool trackTextFocus = false;
     uint64_t lastFocusCheck = 0;
+    std::atomic<bool> screenLocked{ScreenIsLocked()};
+    uint64_t lastLockCheck = 0;
     uint16_t focusSerial = 0;
     AXUIElementRef focusedText = nullptr;
     const bool allowCursor;
@@ -415,7 +427,8 @@ struct Host {
         }
         CGEventSetFlags(event, flags);
         CGEventSetIntegerValueField(event, kCGEventSourceUserData, kRemoteInputTag);
-        CGEventPost(kCGSessionEventTap, event);
+        // The lock screen's password field ignores session-level events; inject at the HID level there.
+        CGEventPost(screenLocked.load() ? kCGHIDEventTap : kCGSessionEventTap, event);
         CFRelease(event);
     }
     CGPoint Cursor() const {
@@ -616,6 +629,11 @@ void Host::RunCapture() {
                     if (trackTextFocus && now - lastFocusCheck >= 300) {
                         lastFocusCheck = now;
                         SendTextFocus();
+                    }
+                    if (now - lastLockCheck >= 500) {
+                        lastLockCheck = now;
+                        const bool locked = ScreenIsLocked();
+                        if (locked != screenLocked.exchange(locked)) SendStatus();
                     }
                     if (!reconfigure && now >= nextStatus) {
                         if (!CGPreflightScreenCaptureAccess() || (!viewOnly && !CGPreflightPostEventAccess())) {
@@ -902,6 +920,7 @@ void Host::SendStatus() {
         @"micPlayback": @(!viewOnly && audioTransport.load() != nullptr),
         @"speakerMuteSupported": @(speakerMute.supported()), @"virtualSpeakerActive": @(speakerMute.active()),
         @"allowPrivacyScreen": @(allowPrivacyScreen), @"privacyScreenActive": @(privacyScreen != nil),
+        @"screenLocked": @(screenLocked.load()),
     } options:0 error:nullptr];
     if (!json.length) return;
     std::vector<uint8_t> packet(sizeof(proto::AppPacketHeader) + json.length);

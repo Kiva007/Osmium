@@ -1,5 +1,6 @@
 #include "HostCapture.h"
 #include "HostSystemAgent.h"
+#include "DriverSetupHelper.h"
 
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -1855,6 +1856,10 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         outFrame.isHdr10Pq = false;
         outFrame.isNv12 = false;
         outFrame.nv12Texture.Reset();
+        if (CaptureSecureDesktop(outFrame, captureCursor))
+        {
+            return true;
+        }
         if (preferPqHdr || m_OutputIsHdr)
         {
             RefreshOutputHdrState();
@@ -2234,6 +2239,43 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         DeleteObject(hBmp);
         DeleteDC(hMem);
         ReleaseDC(nullptr, hScreen);
+        return true;
+    }
+
+    bool HostCapture::CaptureSecureDesktop(CapturedFrame& outFrame, bool captureCursor)
+    {
+        // A SYSTEM host (service-host mode) reaches the Winlogon desktop on its own.
+        static const bool s_RunningAsSystem = DriverSetupHelper::IsRunningAsSystem();
+        if (s_RunningAsSystem) return false;
+
+        const uint64_t nowMs = NowMillis();
+        if (nowMs - m_LastSecureCheckMs >= 250)
+        {
+            m_LastSecureCheckMs = nowMs;
+            const bool secure = HostSystemAgent::IsInputDesktopSecure() || HostSystemAgent::IsSessionLocked();
+            if (secure && !m_OnSecureDesktop) RefreshMonitorBoundsForGdi();
+            if (!secure) m_SecureFrame.clear();
+            m_OnSecureDesktop = secure;
+        }
+        if (!m_OnSecureDesktop) return false;
+
+        // The lock screen is nearly static; ~15 fps keeps the pipe traffic small.
+        const bool fresh = m_SecureFrame.empty() || nowMs - m_LastSecureFrameMs >= 66;
+        if (fresh)
+        {
+            if (!m_SecureCapture.Capture(m_DesktopRect, captureCursor, m_SecureFrame))
+            {
+                m_SecureFrame.clear();
+                return false;
+            }
+            m_LastSecureFrameMs = nowMs;
+        }
+        outFrame.pixels = m_SecureFrame;
+        outFrame.width = m_Width;
+        outFrame.height = m_Height;
+        outFrame.stride = m_Width * 4;
+        outFrame.pixelRevision = 0;
+        outFrame.updated = fresh;
         return true;
     }
 

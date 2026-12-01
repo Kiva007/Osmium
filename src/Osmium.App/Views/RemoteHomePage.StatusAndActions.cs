@@ -49,8 +49,7 @@ public sealed partial class RemoteHomePage : Page
 
         bool streaming = App.Engine.Coordinator.IsHostStreaming;
         bool shouldShow = !_systemServiceBarDismissed
-                          && !SystemServiceHelper.IsServiceReady()
-                          && !SystemServiceHelper.IsCurrentProcessElevated();
+                          && !SystemServiceHelper.IsServiceReady();
 
         SystemServiceBar.Visibility = shouldShow ? Visibility.Visible : Visibility.Collapsed;
         SystemServiceBar.IsOpen = shouldShow;
