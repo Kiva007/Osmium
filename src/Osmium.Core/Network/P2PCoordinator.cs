@@ -1505,23 +1505,27 @@ public sealed partial class P2PCoordinator : IDisposable
                     (bridge.KcpEnabled && transportRoute != 4) ? 1 : 0);
 
                 var s = _settings.Settings;
+                var profile = _settings.GetSessionProfile(normalizedTarget);
+                int fps = profile?.Fps > 0 ? profile.Fps : s.Fps;
+                int bitrateKbps = profile?.BitrateKbps > 0 ? profile.BitrateKbps : s.BitrateKbps;
+                string micId = profile?.LocalMicDeviceId ?? s.PreferredLocalMicDeviceId;
                 var clientCfg = new OsmiumClientConfig
                 {
                     WindowTitle = $"Osmium - {challenge.HostName} ({DeviceIdentity.FormatDeviceId(normalizedTarget)})",
-                    TargetWidth = s.TargetWidth,
-                    TargetHeight = s.TargetHeight,
-                    Fps = Math.Clamp(s.Fps > 0 ? s.Fps : 60, OsmiumSettings.MinStreamFps, OsmiumSettings.MaxStreamFps),
-                    BitrateKbps = transportRoute == 4 ? Math.Min(s.BitrateKbps, 16000) : s.BitrateKbps,
+                    TargetWidth = profile?.TargetWidth ?? s.TargetWidth,
+                    TargetHeight = profile?.TargetHeight ?? s.TargetHeight,
+                    Fps = Math.Clamp(fps > 0 ? fps : 60, OsmiumSettings.MinStreamFps, OsmiumSettings.MaxStreamFps),
+                    BitrateKbps = transportRoute == 4 ? Math.Min(bitrateKbps, 16000) : bitrateKbps,
                     WindowMode = (int)s.WindowMode,
                     CodecPreference = (int)s.VideoCodec,
                     DecoderPreference = (int)s.VideoDecoderMode,
                     CaptureSysKeysMode = (int)s.CaptureSysKeys,
-                    EnableVsync = s.EnableVsync ? 1 : 0,
-                    EnableHdr = s.EnableHdr ? 1 : 0,
-                    EnableYuv444 = s.EnableYuv444 ? 1 : 0,
+                    EnableVsync = (profile?.EnableVsync ?? s.EnableVsync) ? 1 : 0,
+                    EnableHdr = (profile?.EnableHdr ?? s.EnableHdr) ? 1 : 0,
+                    EnableYuv444 = (profile?.EnableYuv444 ?? s.EnableYuv444) ? 1 : 0,
                     ShowPerformanceOverlay = 0,
                     AbsoluteMouseMode = s.AbsoluteMouseMode ? 1 : 0,
-                    MouseMode = (int)s.PreferredMouseMode,
+                    MouseMode = (int)(profile?.MouseMode ?? s.PreferredMouseMode),
                     AbsoluteTouchMode = s.AbsoluteTouchMode ? 1 : 0,
                     SwapMouseButtons = s.SwapMouseButtons ? 1 : 0,
                     ReverseScrollDirection = s.ReverseScrollDirection ? 1 : 0,
@@ -1531,11 +1535,9 @@ public sealed partial class P2PCoordinator : IDisposable
                     BackgroundGamepad = s.BackgroundGamepad ? 1 : 0,
                     MuteOnFocusLoss = s.MuteOnFocusLoss ? 1 : 0,
                     KeepAwake = s.KeepAwake ? 1 : 0,
-                    EnableVirtualSpeaker = s.MuteHostSpeakers ? 1 : 0,
-                    EnableVirtualMic = 0,
-                    LocalMicDeviceId = string.IsNullOrWhiteSpace(s.PreferredLocalMicDeviceId)
-                        ? null
-                        : s.PreferredLocalMicDeviceId,
+                    EnableVirtualSpeaker = (profile?.VirtualSpeaker ?? s.MuteHostSpeakers) ? 1 : 0,
+                    EnableVirtualMic = profile?.VirtualMic == true ? 1 : 0,
+                    LocalMicDeviceId = string.IsNullOrWhiteSpace(micId) ? null : micId,
                     PreferredDecoderGpuId = string.IsNullOrWhiteSpace(s.PreferredDecoderGpuId)
                         ? null
                         : s.PreferredDecoderGpuId.Trim()

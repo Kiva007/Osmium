@@ -38,8 +38,8 @@ public sealed partial class RemoteSessionWindow : Window
     private void InitializeClipboardAndTransferDefaults()
     {
         var s = App.Engine.SettingsService.Settings;
-        _sharedClipboardEnabled = s.EnableSharedClipboard;
-        _fileTransferEnabled = s.EnableFileTransfer;
+        _sharedClipboardEnabled = _savedProfile?.SharedClipboard ?? s.EnableSharedClipboard;
+        _fileTransferEnabled = _savedProfile?.FileTransfer ?? s.EnableFileTransfer;
 
         SharedClipboardMenuItem.IsChecked = _sharedClipboardEnabled;
         FileTransferMenuItem.IsChecked = _fileTransferEnabled;
@@ -218,7 +218,7 @@ public sealed partial class RemoteSessionWindow : Window
 
         var s = App.Engine.SettingsService.Settings;
         s.EnableSharedClipboard = _sharedClipboardEnabled;
-        App.Engine.SettingsService.SaveSettings();
+        SaveSessionProfile();
 
         SendAuxFeatureConfig();
         UpdateTransferStatusHintUi();
@@ -242,7 +242,7 @@ public sealed partial class RemoteSessionWindow : Window
 
         var s = App.Engine.SettingsService.Settings;
         s.EnableFileTransfer = _fileTransferEnabled;
-        App.Engine.SettingsService.SaveSettings();
+        SaveSessionProfile();
 
         SendAuxFeatureConfig();
         UpdateTransferStatusHintUi();

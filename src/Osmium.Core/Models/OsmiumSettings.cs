@@ -96,6 +96,28 @@ public sealed class RecentSessionRecord
     public string FormattedId => DeviceIdentity.FormatDeviceId(DeviceId);
 }
 
+/// <summary>Controller-side session choices remembered per host device.</summary>
+public sealed class RemoteSessionProfile
+{
+    public int TargetWidth { get; set; }
+    public int TargetHeight { get; set; }
+    public int ScalePercent { get; set; } = 100;
+    public int Fps { get; set; }
+    public bool AutoAdjustBitrate { get; set; }
+    public int BitrateKbps { get; set; }
+    public bool EnableHdr { get; set; }
+    public bool EnableYuv444 { get; set; }
+    public bool EnableVsync { get; set; }
+    public RemoteMouseMode MouseMode { get; set; }
+    public bool VirtualSpeaker { get; set; }
+    public bool VirtualMic { get; set; }
+    public string LocalMicDeviceId { get; set; } = string.Empty;
+    public bool SharedClipboard { get; set; }
+    public bool FileTransfer { get; set; }
+    public int DisplayIndex { get; set; } = -1;
+    public bool PrivacyScreen { get; set; }
+}
+
 public sealed class OsmiumSettings
 {
     public const string FixedSignalingServerUrl = "wss://osmium.fufu.skin";
@@ -212,7 +234,7 @@ public sealed class OsmiumSettings
     {
         get;
         set;
-    }
+    } = true;
 
     public bool HostUsePrivacyWallpaper
     {
@@ -585,6 +607,12 @@ public sealed class OsmiumSettings
         get;
         set;
     } = [];
+
+    public Dictionary<string, RemoteSessionProfile> RemoteSessionProfiles
+    {
+        get;
+        set;
+    } = new(StringComparer.Ordinal);
 
     public static int GetDefaultBitrateKbps(int width, int height, int fps, bool yuv444 = false)
     {

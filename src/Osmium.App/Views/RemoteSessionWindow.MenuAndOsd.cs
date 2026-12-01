@@ -508,6 +508,11 @@ public sealed partial class RemoteSessionWindow : Window
         NativeMethods.Osmium_ClientSwitchDisplay(_clientHandle, idx);
         _hostStatus.ActiveDisplayIndex = idx;
         UpdateTabSelectionStyles();
+        if (_displayIndex != idx)
+        {
+            _displayIndex = idx;
+            SaveSessionProfile();
+        }
 
         if (changed)
         {
@@ -548,7 +553,7 @@ public sealed partial class RemoteSessionWindow : Window
             }
 
             App.Engine.SettingsService.Settings.ClientScalePercent = _targetScalePercent;
-            App.Engine.SettingsService.SaveSettings();
+            SaveSessionProfile();
             SendUpdatedVideoParams();
         }
     }
@@ -560,6 +565,7 @@ public sealed partial class RemoteSessionWindow : Window
         {
             _currentFps = fps;
             RefreshTargetMouseSamplingHz();
+            SaveSessionProfile();
             SendUpdatedVideoParams();
         }
     }
@@ -588,6 +594,7 @@ public sealed partial class RemoteSessionWindow : Window
         }
 
         _enableHdr = HdrMenuItem.IsChecked;
+        SaveSessionProfile();
         SendUpdatedVideoParams();
     }
 
@@ -595,6 +602,7 @@ public sealed partial class RemoteSessionWindow : Window
     {
         if (_isUpdatingUi) return;
         _enableYuv444 = Yuv444MenuItem.IsChecked;
+        SaveSessionProfile();
         SendUpdatedVideoParams();
     }
 
@@ -645,9 +653,11 @@ public sealed partial class RemoteSessionWindow : Window
             {
                 if (!double.IsFinite(bitrateBox.Value)) return;
                 _manualBitrateKbps = Math.Clamp((int)Math.Round(bitrateBox.Value * 1000.0), 500, maxKbps);
+                _preferredBitrateKbps = _manualBitrateKbps;
             }
 
             _autoAdjustBitrate = automatic;
+            SaveSessionProfile();
             SendUpdatedVideoParams();
         }
         catch (Exception ex)
@@ -669,6 +679,7 @@ public sealed partial class RemoteSessionWindow : Window
     {
         if (_isUpdatingUi || _clientHandle == IntPtr.Zero) return;
         _enableVsync = VsyncMenuItem.IsChecked;
+        SaveSessionProfile();
         NativeMethods.Osmium_ClientSetVsync(_clientHandle, _enableVsync ? 1 : 0);
     }
 
@@ -685,7 +696,7 @@ public sealed partial class RemoteSessionWindow : Window
         UpdateMouseModeStatusLabel();
 
         App.Engine.SettingsService.Settings.PreferredMouseMode = (RemoteMouseMode)_mouseMode;
-        App.Engine.SettingsService.SaveSettings();
+        SaveSessionProfile();
 
         NativeMethods.Osmium_ClientSetMouseMode(_clientHandle, _mouseMode, _mouseMode == 0 ? 1 : 0);
         DispatcherQueue.TryEnqueue(() =>
@@ -708,6 +719,7 @@ public sealed partial class RemoteSessionWindow : Window
         if (_isUpdatingUi || _clientHandle == IntPtr.Zero) return;
         _virtualSpeakerEnabled = VirtualSpeakerMenuItem.IsChecked;
         _virtualMicEnabled = VirtualMicMenuItem.IsChecked;
+        SaveSessionProfile();
         NativeMethods.Osmium_ClientSetVirtualAudio(
             _clientHandle,
             _virtualSpeakerEnabled ? 1 : 0,
@@ -722,7 +734,7 @@ public sealed partial class RemoteSessionWindow : Window
         {
             _selectedLocalMicId = id;
             App.Engine.SettingsService.Settings.PreferredLocalMicDeviceId = id;
-            App.Engine.SettingsService.SaveSettings();
+            SaveSessionProfile();
 
             if (_virtualMicEnabled && _clientHandle != IntPtr.Zero)
             {
@@ -747,7 +759,9 @@ public sealed partial class RemoteSessionWindow : Window
     private void PrivacyScreenMenuItem_Click(object sender, RoutedEventArgs e)
     {
         if (_clientHandle == IntPtr.Zero || !_hostStatus.AllowPrivacyScreen || !PrivacyScreenMenuItem.IsEnabled) return;
-        NativeMethods.Osmium_ClientSendSystemAction(_clientHandle, _hostStatus.PrivacyScreenActive ? 7 : 6);
+        _privacyScreenWanted = !_hostStatus.PrivacyScreenActive;
+        SaveSessionProfile();
+        NativeMethods.Osmium_ClientSendSystemAction(_clientHandle, _privacyScreenWanted ? 6 : 7);
     }
 
     private void SendCtrlAltDel_Click(object sender, RoutedEventArgs e)

@@ -106,6 +106,12 @@ public sealed class SettingsService
                 Settings.SettingsSchemaVersion = 2;
             }
 
+            if (Settings.SettingsSchemaVersion < 3)
+            {
+                Settings.HostAllowPrivacyScreen = true;
+                Settings.SettingsSchemaVersion = 3;
+            }
+
             DeviceIdentity? loadedIdentity = TryLoadEncryptedIdentity(_identityPath, _isServiceHostMode);
             if (loadedIdentity == null && File.Exists(_legacyIdentityPath))
             {
@@ -344,6 +350,26 @@ public sealed class SettingsService
                 Settings.RecentSessions.RemoveRange(12, Settings.RecentSessions.Count - 12);
             }
 
+            SaveSettings();
+        }
+    }
+
+    public RemoteSessionProfile? GetSessionProfile(string targetDeviceId)
+    {
+        lock (_lock)
+        {
+            string normalized = DeviceIdentity.NormalizeDeviceId(targetDeviceId);
+            return Settings.RemoteSessionProfiles.TryGetValue(normalized, out var profile) ? profile : null;
+        }
+    }
+
+    public void SaveSessionProfile(string targetDeviceId, RemoteSessionProfile profile)
+    {
+        lock (_lock)
+        {
+            string normalized = DeviceIdentity.NormalizeDeviceId(targetDeviceId);
+            if (string.IsNullOrEmpty(normalized)) return;
+            Settings.RemoteSessionProfiles[normalized] = profile;
             SaveSettings();
         }
     }
