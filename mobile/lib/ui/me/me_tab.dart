@@ -13,11 +13,13 @@ import '../../core/models/device_identity.dart';
 import '../../core/models/osmium_settings.dart';
 import '../../core/theme/osmium_motion.dart';
 import '../../core/theme/osmium_theme.dart';
+import '../../services/update/android_update_service.dart';
 import '../../state/app_controller.dart';
 import '../auth/captcha_webview_page.dart';
 import '../auth/login_page.dart';
 import '../auth/qr_scanner_page.dart';
 import '../shared/home_widgets.dart';
+import '../shared/update_dialog.dart';
 import '../widgets/osmium_dock_scope.dart';
 import '../widgets/osmium_motion_widgets.dart';
 import '../widgets/social_brand_icons.dart';
@@ -121,6 +123,7 @@ class _MeTabState extends ConsumerState<MeTab> {
   String? _recEmailError;
 
   bool _copied = false;
+  bool _checkingUpdate = false;
   Timer? _copiedTimer;
   ValueNotifier<bool>? _dockHidden;
 
@@ -233,6 +236,36 @@ class _MeTabState extends ConsumerState<MeTab> {
         return '微信';
       default:
         return provider;
+    }
+  }
+
+  Future<void> _checkForUpdate() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    final bridge = ref.read(platformBridgeProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    void toast(String text) =>
+        messenger.showSnackBar(SnackBar(content: Text(text)));
+    AndroidUpdate? update;
+    try {
+      final installed = await bridge.getAppVersionCode();
+      if (installed == null) throw StateError('Missing installed version');
+      update = await AndroidUpdateService.check(installed);
+    } catch (_) {
+      if (mounted) toast('无法检查更新');
+      return;
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+    if (!mounted) return;
+    if (update == null) {
+      toast('已是最新版本');
+      return;
+    }
+    final download = update.apkUri;
+    if (await showAndroidUpdateDialog(context, update) && download != null) {
+      final opened = await bridge.openExternalUrl(download.toString());
+      if (!opened && mounted) toast('无法打开下载链接');
     }
   }
 
@@ -1715,6 +1748,25 @@ class _MeTabState extends ConsumerState<MeTab> {
                                   },
                                 ),
                               ],
+                            ),
+                          ),
+                          const OsmiumSectionHeader('关于'),
+                          OsmiumSurfaceCard(
+                            child: MiuixArrowPreference(
+                              title: '检查更新',
+                              startAction: const OsmiumPrefIcon(
+                                Icons.system_update_alt_rounded,
+                              ),
+                              endActions: [
+                                if (_checkingUpdate)
+                                  const SizedBox.square(
+                                    dimension: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                              ],
+                              onClick: _checkingUpdate ? null : _checkForUpdate,
                             ),
                           ),
                           if (app.isLoggedIn) ...[

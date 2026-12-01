@@ -14,7 +14,7 @@ class SettingsRepository {
   static const _kSettings = 'osmium_settings_v1';
   static const _kHistory = 'osmium_conn_history_v1';
   static const _kSessionProfiles = 'osmium_session_profiles_v1';
-  static const _kLastAnnouncedUpdate = 'osmium_last_announced_update';
+  static const _kLastAnnouncedUpdate = 'osmium_last_announced_update_version';
 
   SharedPreferences? _prefs;
 
@@ -22,14 +22,14 @@ class SettingsRepository {
     return _prefs ??= await SharedPreferences.getInstance();
   }
 
-  Future<int?> loadLastAnnouncedUpdate() async {
+  Future<String?> loadLastAnnouncedUpdate() async {
     final prefs = await _ensurePrefs();
-    return prefs.getInt(_kLastAnnouncedUpdate);
+    return prefs.getString(_kLastAnnouncedUpdate);
   }
 
-  Future<void> saveLastAnnouncedUpdate(int versionCode) async {
+  Future<void> saveLastAnnouncedUpdate(String version) async {
     final prefs = await _ensurePrefs();
-    await prefs.setInt(_kLastAnnouncedUpdate, versionCode);
+    await prefs.setString(_kLastAnnouncedUpdate, version);
   }
 
   Future<DeviceIdentity> loadOrCreateIdentity({

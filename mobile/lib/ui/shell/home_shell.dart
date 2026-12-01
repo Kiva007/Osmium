@@ -18,6 +18,7 @@ import '../devices/devices_tab.dart';
 import '../me/me_tab.dart';
 import '../quick_launch/quick_launch_tab.dart';
 import '../session/remote_session_page.dart';
+import '../shared/update_dialog.dart';
 import '../widgets/osmium_container_route.dart';
 import '../widgets/osmium_dock_scope.dart';
 import '../widgets/osmium_tab_switcher.dart';
@@ -170,32 +171,14 @@ class _HomeShellState extends ConsumerState<HomeShell>
     final bridge = ref.read(platformBridgeProvider);
     final settings = ref.read(settingsRepositoryProvider);
     final download = update.apkUri;
-    final dialog = showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Osmium ${update.version} 已发布'),
-        content: Text(update.notes.isEmpty ? '有新版本可用。' : update.notes),
-        scrollable: true,
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('关闭'),
-          ),
-          if (download != null)
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: const Text('下载 APK'),
-            ),
-        ],
-      ),
-    );
+    final dialog = showAndroidUpdateDialog(context, update);
     _pendingUpdate = null;
     try {
       await settings.saveLastAnnouncedUpdate(update.versionCode);
     } catch (_) {
       // A preference write failure does not prevent downloading the update.
     }
-    if (await dialog == true &&
+    if (await dialog &&
         download != null &&
         mounted &&
         !_remoteSessionOpen) {

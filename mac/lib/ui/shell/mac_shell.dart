@@ -10,6 +10,7 @@ import 'package:macos_ui/macos_ui.dart';
 
 import '../../core/models/account_models.dart';
 import '../../core/models/device_identity.dart';
+import '../../services/network/mac_update_service.dart';
 import '../../services/session/remote_session_controller.dart';
 import '../../services/signaling/signaling_client.dart';
 import '../../state/app_controller.dart';
@@ -44,6 +45,7 @@ class _MacShellState extends ConsumerState<MacShell>
   bool _sessionOpen = false;
   StreamSubscription<void>? _unreachableSub;
   bool _unreachableShown = false;
+  bool _checkingUpdate = false;
   late final _host = ref.read(appControllerProvider).host;
 
   @override
@@ -56,7 +58,9 @@ class _MacShellState extends ConsumerState<MacShell>
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       await app.initialize();
-      if (mounted) _applyGamepadConfig();
+      if (!mounted) return;
+      _applyGamepadConfig();
+      unawaited(_checkForUpdate());
     });
   }
 
@@ -149,7 +153,48 @@ class _MacShellState extends ConsumerState<MacShell>
       );
     } finally {
       host.endControllerSession();
-      if (mounted) setState(() => _sessionOpen = false);
+      if (mounted) {
+        setState(() => _sessionOpen = false);
+        unawaited(_checkForUpdate());
+      }
+    }
+  }
+
+  /// Startup / post-session update notice; each version is announced once.
+  Future<void> _checkForUpdate() async {
+    if (_checkingUpdate) return;
+    _checkingUpdate = true;
+    try {
+      final app = ref.read(appControllerProvider);
+      final platform = ref.read(platformBridgeProvider);
+      final settings = ref.read(settingsRepositoryProvider);
+      final installed = await platform.getAppVersion();
+      if (installed == null || _sessionOpen) return;
+      final update = await MacUpdate.check(installed, app.signaling.proxy);
+      final download = update?.download;
+      if (update == null ||
+          download == null ||
+          !mounted ||
+          _sessionOpen ||
+          app.host.controllerName != null ||
+          await settings.loadLastAnnouncedUpdate() == update.version) {
+        return;
+      }
+      await settings.saveLastAnnouncedUpdate(update.version);
+      if (!mounted) return;
+      final accepted = await showOsmiumConfirm(
+        context,
+        title: '发现新版本 ${update.version}',
+        message: update.notes,
+        confirmLabel: '下载',
+      );
+      if (!accepted || !mounted) return;
+      final opened = await platform.openExternalUrl(download.toString());
+      if (!opened && mounted) OsmiumToast.show(context, '无法打开下载链接');
+    } catch (_) {
+      // Background check: stay silent; Settings offers a manual check.
+    } finally {
+      _checkingUpdate = false;
     }
   }
 
