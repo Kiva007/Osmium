@@ -48,6 +48,8 @@ class HostSessionStatusDto {
     this.virtualSpeakerActive = false,
     this.virtualMicActive = false,
     this.screenLocked = false,
+    this.allowPrivacyScreen = false,
+    this.privacyScreenActive = false,
     this.touchInput = false,
     this.displays = const [],
   });
@@ -65,6 +67,8 @@ class HostSessionStatusDto {
   final bool virtualSpeakerActive;
   final bool virtualMicActive;
   final bool screenLocked;
+  final bool allowPrivacyScreen;
+  final bool privacyScreenActive;
 
   /// The host injects Windows touch input (protocol `InputTouch`); older
   /// hosts only take mouse events.
@@ -95,6 +99,8 @@ class HostSessionStatusDto {
       virtualSpeakerActive: json['virtualSpeakerActive'] == true,
       virtualMicActive: json['virtualMicActive'] == true,
       screenLocked: json['screenLocked'] == true,
+      allowPrivacyScreen: json['allowPrivacyScreen'] == true,
+      privacyScreenActive: json['privacyScreenActive'] == true,
       touchInput: json['touchInput'] == true,
       displays: displays,
     );

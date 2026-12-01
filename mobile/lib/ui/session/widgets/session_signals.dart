@@ -131,6 +131,9 @@ class SessionSignals {
       _controller.viewOnly,
       nextHost.activeDisplayIndex,
       nextHost.displays.length,
+      nextHost.allowPrivacyScreen,
+      nextHost.privacyScreenActive,
+      nextHost.screenLocked,
     );
     if (misc != _lastMisc) {
       _lastMisc = misc;
@@ -138,7 +141,7 @@ class SessionSignals {
     }
   }
 
-  (bool, bool, bool, bool, int, bool, int, int)? _lastMisc;
+  (bool, bool, bool, bool, int, bool, int, int, bool, bool, bool)? _lastMisc;
 
   bool _disposed = false;
 

@@ -9,6 +9,7 @@ import '../core/constants/osmium_constants.dart';
 import '../core/models/account_models.dart';
 import '../core/models/device_identity.dart';
 import '../core/models/osmium_settings.dart';
+import '../core/models/remote_session_profile.dart';
 import '../services/account/account_service.dart';
 import '../services/engine/osmium_engine.dart';
 import '../services/engine/platform_bridge.dart';
@@ -178,6 +179,7 @@ class AppController extends ChangeNotifier {
   OsmiumSettings get settings => _settings;
 
   List<ConnectionHistoryEntry> _history = const [];
+  Map<String, RemoteSessionProfile> _sessionProfiles = {};
   List<ConnectionHistoryEntry> get history => _history;
 
   AccountSessionData? _account;
@@ -258,6 +260,7 @@ class AppController extends ChangeNotifier {
     await _applyProxyPolicy();
     accountService.useProxyPolicy(signaling.proxy);
     _history = await settingsRepo.loadHistory();
+    _sessionProfiles = await settingsRepo.loadSessionProfiles();
     _deviceWallpapers = Map.unmodifiable(await wallpaperStore.loadAll());
     _account = await accountService.initialize();
 
@@ -675,6 +678,28 @@ class AppController extends ChangeNotifier {
     }
     return res;
   }
+
+  /// Per-host session choices; created on first use and saved by [saveSessionProfile].
+  RemoteSessionProfile sessionProfileFor(String deviceId) =>
+      _sessionProfiles[DeviceIdentity.normalizeDeviceId(deviceId)] ??
+      RemoteSessionProfile();
+
+  Future<void> saveSessionProfile(
+    String deviceId,
+    RemoteSessionProfile profile,
+  ) async {
+    final id = DeviceIdentity.normalizeDeviceId(deviceId);
+    if (id.isEmpty) return;
+    _sessionProfiles[id] = profile;
+    await settingsRepo.saveSessionProfiles(_sessionProfiles);
+  }
+
+  /// Saves only the settings a session changed, so one host's choices
+  /// don't overwrite every other default.
+  Future<void> updateSettingsFromSession(Map<String, dynamic> changed) =>
+      updateSettings(
+        OsmiumSettings.fromJson({..._settings.toJson(), ...changed}),
+      );
 
   Future<void> updateSettings(OsmiumSettings next) async {
     if (_settings.enableEncryption != next.enableEncryption ||

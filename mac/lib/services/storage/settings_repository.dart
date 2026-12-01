@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/models/device_identity.dart';
 import '../../core/models/osmium_settings.dart';
+import '../../core/models/remote_session_profile.dart';
 
 class SettingsRepository {
   static const _kDeviceId = 'osmium_device_id';
@@ -12,6 +13,7 @@ class SettingsRepository {
   static const _kCustomDeviceName = 'osmium_device_name_custom';
   static const _kSettings = 'osmium_settings_v1';
   static const _kHistory = 'osmium_conn_history_v1';
+  static const _kSessionProfiles = 'osmium_session_profiles_v1';
   static const _kLastAnnouncedUpdate = 'osmium_last_announced_update';
 
   SharedPreferences? _prefs;
@@ -91,6 +93,34 @@ class SettingsRepository {
   Future<void> saveSettings(OsmiumSettings settings) async {
     final prefs = await _ensurePrefs();
     await prefs.setString(_kSettings, jsonEncode(settings.toJson()));
+  }
+
+  Future<Map<String, RemoteSessionProfile>> loadSessionProfiles() async {
+    final prefs = await _ensurePrefs();
+    final raw = prefs.getString(_kSessionProfiles);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      return {
+        for (final e in map.entries)
+          if (e.value is Map<String, dynamic>)
+            e.key: RemoteSessionProfile.fromJson(
+              e.value as Map<String, dynamic>,
+            ),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> saveSessionProfiles(
+    Map<String, RemoteSessionProfile> profiles,
+  ) async {
+    final prefs = await _ensurePrefs();
+    await prefs.setString(
+      _kSessionProfiles,
+      jsonEncode(profiles.map((k, v) => MapEntry(k, v.toJson()))),
+    );
   }
 
   Future<List<ConnectionHistoryEntry>> loadHistory() async {
