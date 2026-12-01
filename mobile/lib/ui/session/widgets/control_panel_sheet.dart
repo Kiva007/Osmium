@@ -714,6 +714,18 @@ class _ControlPanelSheetState extends State<ControlPanelSheet>
     return _Group(
       padding: const EdgeInsets.all(8),
       children: [
+        if (ctrl.hostStatus.allowPrivacyScreen) ...[
+          _QuickTile(
+            icon: Icons.privacy_tip_outlined,
+            label: '隐私屏',
+            compact: true,
+            active: ctrl.hostStatus.privacyScreenActive,
+            onTap: ctrl.canTogglePrivacyScreen
+                ? ctrl.togglePrivacyScreen
+                : null,
+          ),
+          const SizedBox(height: 8),
+        ],
         Row(
           children: [
             action(

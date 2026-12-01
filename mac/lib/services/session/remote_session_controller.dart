@@ -14,6 +14,7 @@ import '../../core/models/device_identity.dart';
 import '../../core/models/gamepad_mapping.dart';
 import '../../core/models/host_status.dart';
 import '../../core/models/osmium_settings.dart';
+import '../../core/models/remote_session_profile.dart';
 import '../engine/osmium_engine.dart';
 import '../engine/platform_bridge.dart';
 import 'gamepad_mouse.dart';
@@ -171,6 +172,8 @@ class RemoteSessionController extends ChangeNotifier {
     required this.platformBridge,
     required this.signaling,
     required OsmiumSettings initialSettings,
+    RemoteSessionProfile? profile,
+    this.onProfileChanged,
     this.solveCaptcha,
     this.refreshAuthToken,
     this.onDesktopWallpaperReceived,
@@ -179,6 +182,7 @@ class RemoteSessionController extends ChangeNotifier {
     TransportOpRunner? transportOpRunner,
     EngineOpRunner? engineOpRunner,
   }) : _settings = initialSettings,
+       profile = profile ?? RemoteSessionProfile(),
        _isolateEngineFactory = isolateEngineFactory ?? OsmiumEngine.new,
        _transportOpRunner = transportOpRunner ?? _defaultTransportOpRunner,
        _engineOpRunner = engineOpRunner ?? _defaultEngineOpRunner;
@@ -198,6 +202,13 @@ class RemoteSessionController extends ChangeNotifier {
 
   OsmiumSettings _settings;
   OsmiumSettings get settings => _settings;
+
+  /// Choices from earlier sessions with this host; updated as the user changes them.
+  final RemoteSessionProfile profile;
+  final void Function(RemoteSessionProfile profile)? onProfileChanged;
+  bool _profileRestored = false;
+
+  void _saveProfile() => onProfileChanged?.call(profile);
 
   SessionPhase _phase = SessionPhase.idle;
   SessionPhase get phase => _phase;
@@ -424,6 +435,7 @@ class RemoteSessionController extends ChangeNotifier {
     _errorMessage = null;
     _pendingCaptcha = null;
     _hasReceivedFirstFrame = false;
+    _profileRestored = false;
     _bridgeReached = false;
     _signalingEndSent = false;
     _sessionConfirmed = false;
@@ -1531,13 +1543,20 @@ class RemoteSessionController extends ChangeNotifier {
                 }
               }
               _virtualSpeaker = next.virtualSpeakerActive;
+              final wantSpeaker =
+                  profile.virtualSpeaker ??
+                  (_settings.enableAudio && _settings.muteHostSpeakers
+                      ? true
+                      : null);
               if (!_speakerPreferenceApplied &&
-                  _settings.enableAudio &&
-                  _settings.muteHostSpeakers &&
+                  wantSpeaker != null &&
                   canToggleVirtualSpeaker) {
                 _speakerPreferenceApplied = true;
-                if (!_virtualSpeaker) _setVirtualSpeaker(true);
+                if (_virtualSpeaker != wantSpeaker) {
+                  _setVirtualSpeaker(wantSpeaker);
+                }
               }
+              _restoreProfile();
               if (sizeChanged &&
                   next.streamWidth > 0 &&
                   next.streamHeight > 0) {
@@ -1950,11 +1969,15 @@ class RemoteSessionController extends ChangeNotifier {
   void switchDisplay(int displayIndex) {
     if (_sessionHandle == null) return;
     engine.switchDisplay(_sessionHandle, displayIndex);
+    profile.displayIndex = displayIndex;
+    _saveProfile();
     _emitToast('正在切换显示器${displayIndex + 1}');
   }
 
   void toggleMute() {
     _audioMuted = !_audioMuted;
+    profile.audioMuted = _audioMuted;
+    _saveProfile();
     _updateAudioMute();
     notifyListeners();
   }
@@ -1963,6 +1986,8 @@ class RemoteSessionController extends ChangeNotifier {
     if (!canToggleVirtualSpeaker) return;
     _speakerPreferenceApplied = true;
     _setVirtualSpeaker(!_virtualSpeaker);
+    profile.virtualSpeaker = _virtualSpeaker;
+    _saveProfile();
     notifyListeners();
   }
 
@@ -1988,6 +2013,8 @@ class RemoteSessionController extends ChangeNotifier {
       }
     }
     _setMic(enabled);
+    profile.micEnabled = enabled;
+    _saveProfile();
     notifyListeners();
   }
 
@@ -2043,8 +2070,35 @@ class RemoteSessionController extends ChangeNotifier {
 
   void togglePrivacyScreen() {
     if (!canTogglePrivacyScreen) return;
+    final enable = !hostStatus.privacyScreenActive;
+    profile.privacyScreen = enable;
+    _saveProfile();
     // Wire SystemActionId values shared with the Windows host.
-    sendSystemAction(hostStatus.privacyScreenActive ? 7 : 6);
+    sendSystemAction(enable ? 6 : 7);
+  }
+
+  /// Re-applies the last session's choices once video flows: the host's
+  /// privacy screen needs an active capture.
+  void _restoreProfile() {
+    if (_profileRestored || !_hasReceivedFirstFrame || _sessionHandle == null) {
+      return;
+    }
+    _profileRestored = true;
+    final display = profile.displayIndex;
+    if (display != null &&
+        display != _hostStatus.activeDisplayIndex &&
+        _hostStatus.displays.any((d) => d.index == display)) {
+      switchDisplay(display);
+    }
+    if (profile.privacyScreen == true &&
+        canTogglePrivacyScreen &&
+        !_hostStatus.privacyScreenActive) {
+      sendSystemAction(6);
+    }
+    if (profile.audioMuted == true && !_audioMuted) toggleMute();
+    if (profile.micEnabled == true && !_micEnabled) {
+      unawaited(toggleMicPassthrough());
+    }
   }
 
   void sendSystemAction(int action) {

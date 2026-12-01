@@ -256,6 +256,11 @@ public sealed partial class RemoteSessionWindow : Window
     private bool _virtualSpeakerEnabled;
     private bool _virtualMicEnabled;
     private string _selectedLocalMicId = string.Empty;
+    private readonly RemoteSessionProfile? _savedProfile;
+    private int _preferredBitrateKbps;
+    private int _displayIndex = -1;
+    private bool _privacyScreenWanted;
+    private bool _sessionRestoreDone;
 
     public RemoteSessionWindow(RemoteSessionLaunchArgs launchArgs)
     {
@@ -263,6 +268,7 @@ public sealed partial class RemoteSessionWindow : Window
         InitializeComponent();
 
         var s = App.Engine.SettingsService.Settings;
+        _savedProfile = App.Engine.SettingsService.GetSessionProfile(launchArgs.TargetDeviceId);
         _currentFps = Math.Clamp(launchArgs.InitialConfig.Fps > 0 ? launchArgs.InitialConfig.Fps : 60,
             OsmiumSettings.MinStreamFps, OsmiumSettings.MaxStreamFps);
         RefreshTargetMouseSamplingHz();
@@ -271,7 +277,10 @@ public sealed partial class RemoteSessionWindow : Window
             launchArgs.InitialConfig.BitrateKbps > 0 ? launchArgs.InitialConfig.BitrateKbps : 20000,
             500, GetSessionBitrateLimitKbps());
         _requestedBitrateKbps = _manualBitrateKbps;
-        _autoAdjustBitrate = s.AutoAdjustBitrate;
+        _preferredBitrateKbps = _savedProfile?.BitrateKbps > 0 ? _savedProfile.BitrateKbps : s.BitrateKbps;
+        _autoAdjustBitrate = _savedProfile?.AutoAdjustBitrate ?? s.AutoAdjustBitrate;
+        _displayIndex = _savedProfile?.DisplayIndex ?? -1;
+        _privacyScreenWanted = _savedProfile?.PrivacyScreen == true;
         _enableHdr = launchArgs.InitialConfig.EnableHdr != 0;
         _enableYuv444 = launchArgs.InitialConfig.EnableYuv444 != 0;
         _enableVsync = launchArgs.InitialConfig.EnableVsync != 0;
@@ -279,7 +288,7 @@ public sealed partial class RemoteSessionWindow : Window
         _virtualSpeakerEnabled = launchArgs.InitialConfig.EnableVirtualSpeaker != 0;
         _virtualMicEnabled = launchArgs.InitialConfig.EnableVirtualMic != 0;
         _selectedLocalMicId = launchArgs.InitialConfig.LocalMicDeviceId ?? string.Empty;
-        _targetScalePercent = Math.Clamp(s.ClientScalePercent, 25, 100);
+        _targetScalePercent = Math.Clamp(_savedProfile?.ScalePercent ?? s.ClientScalePercent, 25, 100);
         _targetCustomWidth = launchArgs.InitialConfig.TargetWidth;
         _targetCustomHeight = launchArgs.InitialConfig.TargetHeight;
 
@@ -822,6 +831,7 @@ public sealed partial class RemoteSessionWindow : Window
             }
 
             HostLockedPillBorder.Visibility = dto.ScreenLocked ? Visibility.Visible : Visibility.Collapsed;
+            RestoreSavedSessionState();
             SyncPrivacyScreenMenu();
             SyncHdrAvailabilityFromHostStatus(dto.HostHdrEnabled);
             UpdateHostDriverStatusUi();
@@ -851,6 +861,50 @@ public sealed partial class RemoteSessionWindow : Window
         {
             App.Engine.Logging.Warn($"Parse HostStatusJson failed: {ex.Message}");
         }
+    }
+
+    private void RestoreSavedSessionState()
+    {
+        // Wait for capture to run: the privacy screen needs an active duplication session.
+        if (_sessionRestoreDone || !_firstVideoFrameSeen || _clientHandle == IntPtr.Zero) return;
+        _sessionRestoreDone = true;
+
+        if (_displayIndex >= 0 && _displayIndex != _hostStatus.ActiveDisplayIndex &&
+            _hostStatus.Displays.Any(d => d.Index == _displayIndex))
+        {
+            SwitchToHostDisplay(_displayIndex);
+        }
+
+        if (_privacyScreenWanted && _hostStatus.AllowPrivacyScreen && !_hostStatus.PrivacyScreenActive &&
+            !_hostStatus.ScreenLocked)
+        {
+            NativeMethods.Osmium_ClientSendSystemAction(_clientHandle, 6);
+        }
+    }
+
+    private void SaveSessionProfile()
+    {
+        if (string.IsNullOrWhiteSpace(_launchArgs.TargetDeviceId)) return;
+        App.Engine.SettingsService.SaveSessionProfile(_launchArgs.TargetDeviceId, new RemoteSessionProfile
+        {
+            TargetWidth = _targetCustomWidth,
+            TargetHeight = _targetCustomHeight,
+            ScalePercent = _targetScalePercent,
+            Fps = _currentFps,
+            AutoAdjustBitrate = _autoAdjustBitrate,
+            BitrateKbps = _preferredBitrateKbps,
+            EnableHdr = _enableHdr,
+            EnableYuv444 = _enableYuv444,
+            EnableVsync = _enableVsync,
+            MouseMode = (RemoteMouseMode)_mouseMode,
+            VirtualSpeaker = _virtualSpeakerEnabled,
+            VirtualMic = _virtualMicEnabled,
+            LocalMicDeviceId = _selectedLocalMicId,
+            SharedClipboard = _sharedClipboardEnabled,
+            FileTransfer = _fileTransferEnabled,
+            DisplayIndex = _displayIndex,
+            PrivacyScreen = _privacyScreenWanted
+        });
     }
 
     private void SyncHdrAvailabilityFromHostStatus(bool hostHdrEnabled)

@@ -11,6 +11,7 @@ import 'package:macos_ui/macos_ui.dart';
 
 import '../../core/models/host_status.dart';
 import '../../core/models/osmium_settings.dart';
+import '../../core/models/remote_session_profile.dart';
 import '../../services/session/remote_session_controller.dart';
 import '../../state/app_controller.dart';
 import '../theme/osmium_mac_theme.dart';
@@ -48,13 +49,17 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
   void initState() {
     super.initState();
     final app = ref.read(appControllerProvider);
+    final deviceId = widget.request.targetDeviceId;
+    final profile = app.sessionProfileFor(deviceId);
     _session =
         (widget.controller ??
               RemoteSessionController(
                 engine: ref.read(osmiumEngineProvider),
                 platformBridge: ref.read(platformBridgeProvider),
                 signaling: app.signaling,
-                initialSettings: app.settings,
+                initialSettings: profile.apply(app.settings),
+                profile: profile,
+                onProfileChanged: (p) => app.saveSessionProfile(deviceId, p),
                 refreshAuthToken: app.refreshLtokenForRemoteConnect,
                 onDesktopWallpaperReceived: app.saveDeviceWallpaper,
                 isSessionFocused: () =>
@@ -275,8 +280,15 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
       GlassMenuItem(value: action, label: title, enabled: action != null);
 
   void _settings(OsmiumSettings settings) {
+    final changed = RemoteSessionProfile.diff(_session.settings, settings);
     _session.applySettings(settings, updateVideo: true);
-    unawaited(ref.read(appControllerProvider).updateSettings(settings));
+    if (changed.isEmpty) return;
+    final app = ref.read(appControllerProvider);
+    _session.profile.settings.addAll(changed);
+    unawaited(
+      app.saveSessionProfile(widget.request.targetDeviceId, _session.profile),
+    );
+    unawaited(app.updateSettingsFromSession(changed));
   }
 
   Future<void> _sendFiles({bool directory = false}) async {

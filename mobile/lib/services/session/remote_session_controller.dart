@@ -16,6 +16,7 @@ import '../../core/models/account_models.dart';
 import '../../core/models/device_identity.dart';
 import '../../core/models/host_status.dart';
 import '../../core/models/osmium_settings.dart';
+import '../../core/models/remote_session_profile.dart';
 import '../engine/osmium_engine.dart';
 import '../engine/platform_bridge.dart';
 import '../signaling/signaling_client.dart';
@@ -170,6 +171,8 @@ class RemoteSessionController extends ChangeNotifier {
     required this.platformBridge,
     required this.signaling,
     required OsmiumSettings initialSettings,
+    RemoteSessionProfile? profile,
+    this.onProfileChanged,
     this.solveCaptcha,
     this.refreshAuthToken,
     this.onDesktopWallpaperReceived,
@@ -177,6 +180,7 @@ class RemoteSessionController extends ChangeNotifier {
     TransportOpRunner? transportOpRunner,
     EngineOpRunner? engineOpRunner,
   }) : _settings = initialSettings,
+       profile = profile ?? RemoteSessionProfile(),
        _isolateEngineFactory = isolateEngineFactory ?? OsmiumEngine.new,
        _transportOpRunner = transportOpRunner ?? _defaultTransportOpRunner,
        _engineOpRunner = engineOpRunner ?? _defaultEngineOpRunner;
@@ -195,6 +199,13 @@ class RemoteSessionController extends ChangeNotifier {
 
   OsmiumSettings _settings;
   OsmiumSettings get settings => _settings;
+
+  /// Choices from earlier sessions with this host; updated as the user changes them.
+  final RemoteSessionProfile profile;
+  final void Function(RemoteSessionProfile profile)? onProfileChanged;
+  bool _profileRestored = false;
+
+  void _saveProfile() => onProfileChanged?.call(profile);
 
   SessionPhase _phase = SessionPhase.idle;
   SessionPhase get phase => _phase;
@@ -250,7 +261,8 @@ class RemoteSessionController extends ChangeNotifier {
   /// The host granted this session view-only, so input can't be turned back on.
   bool get viewOnlyLocked => _request?.viewOnly ?? false;
 
-  int _orientationMode = 2; // 0=system, 1=portrait, 2=landscape
+  late int _orientationMode =
+      profile.orientationMode ?? 2; // 0=system, 1=portrait, 2=landscape
   int get orientationMode => _orientationMode;
 
   AuxTransferProgressEvent? _lastTransferProgress;
@@ -374,6 +386,7 @@ class RemoteSessionController extends ChangeNotifier {
     _errorMessage = null;
     _pendingCaptcha = null;
     _hasReceivedFirstFrame = false;
+    _profileRestored = false;
     _bridgeReached = false;
     _signalingEndSent = false;
     _sessionConfirmed = false;
@@ -1452,6 +1465,7 @@ class RemoteSessionController extends ChangeNotifier {
                   next.streamHeight != _hostStatus.streamHeight;
               _hostStatus = next;
               _virtualSpeaker = next.virtualSpeakerActive;
+              _restoreProfile();
               if (sizeChanged &&
                   next.streamWidth > 0 &&
                   next.streamHeight > 0) {
@@ -1730,17 +1744,23 @@ class RemoteSessionController extends ChangeNotifier {
   void switchDisplay(int displayIndex) {
     if (_sessionHandle == null) return;
     engine.switchDisplay(_sessionHandle, displayIndex);
+    profile.displayIndex = displayIndex;
+    _saveProfile();
     _emitToast('正在切换显示器${displayIndex + 1}');
   }
 
   void toggleMute() {
     _audioMuted = !_audioMuted;
+    profile.audioMuted = _audioMuted;
+    _saveProfile();
     engine.setAudioMute(_sessionHandle, _audioMuted);
     notifyListeners();
   }
 
   void toggleVirtualSpeaker() {
     _virtualSpeaker = !_virtualSpeaker;
+    profile.virtualSpeaker = _virtualSpeaker;
+    _saveProfile();
     engine.setVirtualAudio(
       _sessionHandle,
       virtualSpeaker: _virtualSpeaker,
@@ -1758,6 +1778,8 @@ class RemoteSessionController extends ChangeNotifier {
       }
     }
     _micEnabled = !_micEnabled;
+    profile.micEnabled = _micEnabled;
+    _saveProfile();
     engine.setVirtualAudio(
       _sessionHandle,
       virtualSpeaker: _virtualSpeaker,
@@ -1789,8 +1811,52 @@ class RemoteSessionController extends ChangeNotifier {
   Future<void> cycleOrientation() async {
     if (_phase != SessionPhase.streaming || _cancelling) return;
     _orientationMode = (_orientationMode + 1) % 3;
+    profile.orientationMode = _orientationMode;
+    _saveProfile();
     await platformBridge.setOrientationLock(_orientationMode);
     if (!_disposed) notifyListeners();
+  }
+
+  bool get canTogglePrivacyScreen {
+    final status = _hostStatus;
+    return !_viewOnly &&
+        status.allowPrivacyScreen &&
+        (!status.screenLocked || status.privacyScreenActive);
+  }
+
+  void togglePrivacyScreen() {
+    if (!canTogglePrivacyScreen) return;
+    final enable = !_hostStatus.privacyScreenActive;
+    profile.privacyScreen = enable;
+    _saveProfile();
+    // Wire SystemActionId values shared with the Windows host.
+    sendSystemAction(enable ? 6 : 7);
+  }
+
+  /// Re-applies the last session's choices once video flows: the host's
+  /// privacy screen needs an active capture.
+  void _restoreProfile() {
+    if (_profileRestored || !_hasReceivedFirstFrame || _sessionHandle == null) {
+      return;
+    }
+    _profileRestored = true;
+    final display = profile.displayIndex;
+    if (display != null &&
+        display != _hostStatus.activeDisplayIndex &&
+        _hostStatus.displays.any((d) => d.index == display)) {
+      switchDisplay(display);
+    }
+    if (profile.privacyScreen == true &&
+        canTogglePrivacyScreen &&
+        !_hostStatus.privacyScreenActive) {
+      sendSystemAction(6);
+    }
+    if (profile.audioMuted == true && !_audioMuted) toggleMute();
+    final speaker = profile.virtualSpeaker;
+    if (speaker != null && speaker != _virtualSpeaker) toggleVirtualSpeaker();
+    if (profile.micEnabled == true && !_micEnabled) {
+      unawaited(toggleMicPassthrough());
+    }
   }
 
   void sendSystemAction(int action) {

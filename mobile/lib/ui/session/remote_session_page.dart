@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/models/account_models.dart';
 import '../../core/models/osmium_settings.dart';
+import '../../core/models/remote_session_profile.dart';
 import '../../services/session/remote_session_controller.dart';
 import '../../state/app_controller.dart';
 import '../auth/captcha_webview_page.dart';
@@ -31,11 +32,15 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
   void initState() {
     super.initState();
     final app = ref.read(appControllerProvider);
+    final deviceId = widget.request.targetDeviceId;
+    final profile = app.sessionProfileFor(deviceId);
     _session = RemoteSessionController(
       engine: ref.read(osmiumEngineProvider),
       platformBridge: ref.read(platformBridgeProvider),
       signaling: ref.read(signalingClientProvider),
-      initialSettings: app.settings,
+      initialSettings: profile.apply(app.settings),
+      profile: profile,
+      onProfileChanged: (p) => app.saveSessionProfile(deviceId, p),
       solveCaptcha: _solveCaptcha,
       refreshAuthToken: app.refreshLtokenForRemoteConnect,
       onDesktopWallpaperReceived: (deviceId, bytes) {
@@ -103,12 +108,18 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
   }
 
   void _updateSettings(OsmiumSettings next) {
-    ref.read(appControllerProvider).updateSettings(next);
+    final changed = RemoteSessionProfile.diff(_session.settings, next);
     _session.applySettings(next);
+    if (changed.isEmpty) return;
+    final app = ref.read(appControllerProvider);
+    _session.profile.settings.addAll(changed);
+    app.saveSessionProfile(widget.request.targetDeviceId, _session.profile);
+    app.updateSettingsFromSession(changed);
+    setState(() {});
   }
 
   void _toggleControlMode() {
-    final cur = ref.read(appControllerProvider).settings;
+    final cur = _session.settings;
     final nextMode = cur.controlMode == ControlMode.directTouch
         ? ControlMode.precisionMouse
         : ControlMode.directTouch;
@@ -135,9 +146,7 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
 
   @override
   Widget build(BuildContext context) {
-    final settings = ref.watch(
-      appControllerProvider.select((app) => app.settings),
-    );
+    final settings = _session.settings;
 
     return PopScope(
       canPop: false,
