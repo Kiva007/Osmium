@@ -13,6 +13,7 @@ import '../services/account/account_service.dart';
 import '../services/engine/osmium_engine.dart';
 import '../services/engine/platform_bridge.dart';
 import '../services/network/wake_on_lan_service.dart';
+import '../services/signaling/lan_discovery.dart';
 import '../services/signaling/signaling_client.dart';
 import '../services/storage/device_wallpaper_store.dart';
 import '../services/storage/secure_storage_service.dart';
@@ -58,7 +59,9 @@ class AppController extends ChangeNotifier {
     required this.accountService,
     required this.signaling,
     DeviceWallpaperStore? wallpaperStore,
+    LanDiscovery? lanDiscovery,
   }) : wallpaperStore = wallpaperStore ?? DeviceWallpaperStore(),
+       lanDiscovery = lanDiscovery ?? LanDiscovery(),
        _account = accountService.session,
        // A saved sign-in shows device placeholders until the list arrives.
        _refreshingDevices = accountService.isLoggedIn;
@@ -67,6 +70,37 @@ class AppController extends ChangeNotifier {
   final AccountService accountService;
   final SignalingClient signaling;
   final DeviceWallpaperStore wallpaperStore;
+
+  /// 局域网发现（UDP 47801 广播）：只在连接页切到局域网模式时扫描，
+  /// 与账号/云端完全无关.
+  final LanDiscovery lanDiscovery;
+  List<LanHostInfo> _lanHosts = const [];
+  List<LanHostInfo> get lanHosts => _lanHosts;
+  bool _lanDiscovering = false;
+  bool get lanDiscovering => _lanDiscovering;
+  DateTime? _lanLastScanAt;
+  DateTime? get lanLastScanAt => _lanLastScanAt;
+
+  Future<void> refreshLanHosts() async {
+    if (_lanDiscovering) return;
+    _lanDiscovering = true;
+    notifyListeners();
+    try {
+      _lanHosts = await lanDiscovery.scan();
+      _lanLastScanAt = DateTime.now();
+    } catch (_) {
+      // 发现失败就保留旧列表，不打断连接页.
+    } finally {
+      _lanDiscovering = false;
+      notifyListeners();
+    }
+  }
+
+  void clearLanHosts() {
+    if (_lanHosts.isEmpty) return;
+    _lanHosts = const [];
+    notifyListeners();
+  }
 
   bool _initialized = false;
   bool get initialized => _initialized;
@@ -1054,6 +1088,7 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _ltokenRefreshTimer?.cancel();
     _foregroundPresenceTimer?.cancel();
+    lanDiscovery.dispose();
     _sigStateSub?.cancel();
     _sigAccountAuthSub?.cancel();
     _sigDevicesSub?.cancel();

@@ -8,6 +8,7 @@ import '../../core/models/account_models.dart';
 import '../../core/theme/osmium_motion.dart';
 import '../../core/theme/osmium_theme.dart';
 import '../../services/session/remote_session_controller.dart';
+import '../../services/signaling/lan_signaling_client.dart';
 import '../../services/signaling/signaling_client.dart';
 import '../../services/update/android_update_service.dart';
 import '../../state/app_controller.dart';
@@ -123,9 +124,21 @@ class _HomeShellState extends ConsumerState<HomeShell>
   }) async {
     if (_remoteSessionOpen) return;
     OsmiumHaptics.confirm();
+    // 局域网请求：为本次会话建一个直连信令客户端（TCP 现拨在控制器
+    // 握手前完成），会话页负责在退出时释放它；云端请求走原有路径.
+    final lanSignaling = request.isLan
+        ? LanSignalingClient(
+            host: request.lanHost,
+            port: request.lanPort,
+            clientName: ref.read(appControllerProvider).identity.deviceName,
+            clientDeviceId:
+                ref.read(appControllerProvider).identity.deviceId,
+          )
+        : null;
     final route = OsmiumContainerRoute<void>(
       sourceKey: sourceKey,
-      pageBuilder: (_) => RemoteSessionPage(request: request),
+      pageBuilder: (_) =>
+          RemoteSessionPage(request: request, lanSignaling: lanSignaling),
     );
     _remoteSessionOpen = true;
     try {

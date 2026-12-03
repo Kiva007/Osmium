@@ -7,6 +7,7 @@ import '../../core/models/account_models.dart';
 import '../../core/models/osmium_settings.dart';
 import '../../core/models/remote_session_profile.dart';
 import '../../services/session/remote_session_controller.dart';
+import '../../services/signaling/lan_signaling_client.dart';
 import '../../state/app_controller.dart';
 import '../auth/captcha_webview_page.dart';
 import 'widgets/session_signals.dart';
@@ -14,9 +15,13 @@ import 'widgets/session_view.dart';
 import 'widgets/virtual_keyboard_overlay.dart';
 
 class RemoteSessionPage extends ConsumerStatefulWidget {
-  const RemoteSessionPage({super.key, required this.request});
+  const RemoteSessionPage({super.key, required this.request, this.lanSignaling});
 
   final SessionConnectRequest request;
+
+  /// 局域网会话专用的信令客户端（由 home_shell 按请求创建）.
+  /// 为空时用云端信令；非空时本次会话全程走局域网直连.
+  final LanSignalingClient? lanSignaling;
 
   @override
   ConsumerState<RemoteSessionPage> createState() => _RemoteSessionPageState();
@@ -33,16 +38,25 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
     super.initState();
     final app = ref.read(appControllerProvider);
     final deviceId = widget.request.targetDeviceId;
-    final profile = app.sessionProfileFor(deviceId);
+    // 局域网手动输入 IP 时没有设备码：不用历史里的 per-host 配置，
+    // 会话配置也不落盘（避免把 IP 拼成的 key 写进配置）.
+    final hasDeviceId = deviceId.isNotEmpty;
+    final profile = hasDeviceId
+        ? app.sessionProfileFor(deviceId)
+        : RemoteSessionProfile();
     _session = RemoteSessionController(
       engine: ref.read(osmiumEngineProvider),
       platformBridge: ref.read(platformBridgeProvider),
-      signaling: ref.read(signalingClientProvider),
+      signaling: widget.lanSignaling ?? ref.read(signalingClientProvider),
       initialSettings: profile.apply(app.settings),
       profile: profile,
-      onProfileChanged: (p) => app.saveSessionProfile(deviceId, p),
-      solveCaptcha: _solveCaptcha,
-      refreshAuthToken: app.refreshLtokenForRemoteConnect,
+      onProfileChanged: hasDeviceId
+          ? (p) => app.saveSessionProfile(deviceId, p)
+          : null,
+      solveCaptcha: widget.request.isLan ? null : _solveCaptcha,
+      refreshAuthToken: widget.request.isLan
+          ? null
+          : app.refreshLtokenForRemoteConnect,
       onDesktopWallpaperReceived: (deviceId, bytes) {
         app.saveDeviceWallpaper(deviceId, bytes);
       },
@@ -54,6 +68,14 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
 
   Future<void> _startConnect() async {
     final app = ref.read(appControllerProvider);
+    if (widget.request.isLan) {
+      // 局域网模式：不要求登录、不取 ltoken；TCP 由控制器握手前现拨.
+      // 局域网会话不进连接历史：历史行点开永远走云端连接，记进去
+      // 会把局域网会话误路由成云端连接.
+      if (!mounted) return;
+      await _session.connectLan(widget.request);
+      return;
+    }
     app.recordConnectionHistory(
       deviceId: widget.request.targetDeviceId,
       deviceName: widget.request.targetDeviceName,
@@ -99,6 +121,9 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
   void dispose() {
     _signals.dispose();
     _session.dispose();
+    // 控制器 dispose 时已同步发出 session_end（TCP 缓冲内），
+    // 再关 socket；顺序不能反.
+    widget.lanSignaling?.dispose();
     super.dispose();
   }
 
