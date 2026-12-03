@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import '../../core/models/osmium_settings.dart';
 import '../../core/theme/osmium_motion.dart';
 import '../../core/theme/osmium_theme.dart';
 import '../../services/session/remote_session_controller.dart';
+import '../../services/signaling/lan_discovery.dart';
 import '../../state/app_controller.dart';
 import '../shared/home_widgets.dart';
 import '../shared/session_launcher.dart';
@@ -32,6 +34,7 @@ class ConnectTab extends ConsumerStatefulWidget {
 class _ConnectTabState extends ConsumerState<ConnectTab> {
   final _deviceIdCtrl = TextEditingController();
   final _accessCodeCtrl = TextEditingController();
+  final _lanIpCtrl = TextEditingController();
   final _deviceIdShake = GlobalKey<OsmiumShakeState>();
   final _connectButtonKey = GlobalKey();
   final Map<String, GlobalKey> _historyKeys = {};
@@ -43,6 +46,11 @@ class _ConnectTabState extends ConsumerState<ConnectTab> {
   bool _launching = false;
   String? _error;
 
+  /// 局域网模式状态：手动 IP + 发现列表 + 访问码（复用 _accessCodeCtrl）.
+  bool _lanMode = false;
+  LanHostInfo? _selectedLanHost;
+  String? _lanError;
+
   GlobalKey _historyKey(String deviceId) =>
       _historyKeys.putIfAbsent(deviceId, GlobalKey.new);
 
@@ -51,15 +59,93 @@ class _ConnectTabState extends ConsumerState<ConnectTab> {
     super.initState();
     _deviceIdCtrl.addListener(_formatDeviceIdField);
     _accessCodeCtrl.addListener(_normalizeAccessCodeField);
+    _lanIpCtrl.addListener(_onLanIpEdited);
   }
 
   @override
   void dispose() {
     _deviceIdCtrl.removeListener(_formatDeviceIdField);
     _accessCodeCtrl.removeListener(_normalizeAccessCodeField);
+    _lanIpCtrl.removeListener(_onLanIpEdited);
     _deviceIdCtrl.dispose();
     _accessCodeCtrl.dispose();
+    _lanIpCtrl.dispose();
     super.dispose();
+  }
+
+  /// 手动改 IP 后，之前点的发现结果不再对应这台主机，取消选中
+  ///（避免把旧设备码/设备名带进新请求）.
+  void _onLanIpEdited() {
+    if (!mounted) return;
+    setState(() {
+      final selected = _selectedLanHost;
+      if (selected != null && _lanIpCtrl.text.trim() != selected.endpoint) {
+        _selectedLanHost = null;
+      }
+    });
+  }
+
+  void _setLanMode(bool lan) {
+    if (_lanMode == lan) return;
+    setState(() {
+      _lanMode = lan;
+      _error = null;
+      _lanError = null;
+    });
+    if (lan) {
+      final app = ref.read(appControllerProvider);
+      if (app.lanLastScanAt == null && !app.lanDiscovering) {
+        unawaited(app.refreshLanHosts());
+      }
+    }
+  }
+
+  void _selectLanHost(LanHostInfo host) {
+    OsmiumHaptics.selection();
+    setState(() {
+      _selectedLanHost = host;
+      _lanIpCtrl.text = host.endpoint;
+      _lanError = null;
+    });
+  }
+
+  void _connectLanNow() {
+    if (_launching) return;
+    final endpoint = LanAddress.tryParseEndpoint(_lanIpCtrl.text);
+    if (endpoint == null) {
+      setState(
+        () => _lanError = '请输入正确的局域网 IP，如 192.168.1.10（默认端口 47800）',
+      );
+      return;
+    }
+    final invalid = LanAddress.validateEndpoint(endpoint.host, endpoint.port);
+    if (invalid != null) {
+      setState(() => _lanError = invalid);
+      return;
+    }
+    final accessCode = DeviceIdentity.normalizeAccessCode(_accessCodeCtrl.text);
+    if (accessCode.isEmpty) {
+      setState(() => _lanError = '请输入访问码');
+      return;
+    }
+    final selected = _selectedLanHost;
+    final matched =
+        selected != null && selected.host == endpoint.host ? selected : null;
+    setState(() => _lanError = null);
+    _launch(
+      SessionConnectRequest(
+        targetDeviceId: matched?.deviceId ?? '',
+        targetDeviceName:
+            matched?.displayName ?? '局域网主机 (${endpoint.host})',
+        accessCode: accessCode,
+        sameAccount: false,
+        viewOnly: _viewOnly,
+        isLan: true,
+        lanHost: endpoint.host,
+        lanPort: endpoint.port,
+      ),
+      sourceKey: _connectButtonKey,
+    );
   }
 
   void _formatDeviceIdField() {
@@ -164,6 +250,244 @@ class _ConnectTabState extends ConsumerState<ConnectTab> {
     });
   }
 
+  Widget _buildLanCard() {
+    final app = ref.watch(appControllerProvider);
+    final theme = MiuixTheme.of(context);
+    final colors = theme.colors;
+    final isDark = theme.brightness == Brightness.dark;
+    final encryptionOn = app.settings.enableEncryption;
+
+    return OsmiumSurfaceCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          MiuixTextField(
+            cornerRadius: OsmiumFieldDefaults.cornerRadius,
+            controller: _lanIpCtrl,
+            label: '主机 IP（局域网）',
+            singleLine: true,
+            keyboardType: TextInputType.text,
+            textInputAction: TextInputAction.next,
+            insideMargin: const EdgeInsets.symmetric(
+              horizontal: 12,
+              vertical: 11,
+            ),
+            textStyle: OsmiumTheme.monoStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.6,
+              color: colors.onSurface,
+            ),
+            trailingIcon: _lanIpCtrl.text.isNotEmpty
+                ? MiuixIconButton(
+                    onPressed: () {
+                      _lanIpCtrl.clear();
+                      OsmiumHaptics.selection();
+                    },
+                    minWidth: 34,
+                    minHeight: 34,
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: colors.onSurfaceVariantSummary,
+                    ),
+                  )
+                : null,
+          ),
+          const SizedBox(height: 12),
+          MiuixTextField(
+            cornerRadius: OsmiumFieldDefaults.cornerRadius,
+            insideMargin: OsmiumFieldDefaults.floatingMargin,
+            controller: _accessCodeCtrl,
+            label: '访问密码',
+            singleLine: true,
+            obscureText: _obscureAccess,
+            textCapitalization: TextCapitalization.characters,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _connectLanNow(),
+            textStyle: OsmiumTheme.monoStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w500,
+              letterSpacing: 1.2,
+              color: colors.onSurface,
+            ),
+            trailingIcon: MiuixIconButton(
+              onPressed: () {
+                setState(() => _obscureAccess = !_obscureAccess);
+                OsmiumHaptics.selection();
+              },
+              minWidth: 34,
+              minHeight: 34,
+              child: Icon(
+                _obscureAccess
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined,
+                size: 18,
+                color: colors.onSurfaceVariantSummary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              _ViewOnlyChip(
+                selected: _viewOnly,
+                onTap: () {
+                  OsmiumHaptics.selection();
+                  setState(() => _viewOnly = !_viewOnly);
+                },
+              ),
+              const Spacer(),
+              Tooltip(
+                message: encryptionOn ? '端到端加密已开启' : '端到端加密已关闭',
+                child: OsmiumIconTile(
+                  icon: encryptionOn
+                      ? Icons.lock_rounded
+                      : Icons.lock_open_rounded,
+                  size: 34,
+                  radius: 11,
+                  background: encryptionOn
+                      ? colors.tertiaryContainer
+                      : OsmiumColors.warnBg(isDark),
+                  foreground: encryptionOn
+                      ? colors.onTertiaryContainer
+                      : OsmiumColors.warnFg(isDark),
+                ),
+              ),
+            ],
+          ),
+          OsmiumAnimatedReveal(
+            visible: _lanError != null,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: OsmiumColors.dangerBg(isDark),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: MiuixText(
+                  _lanError ?? '',
+                  style: theme.textStyles.body2,
+                  color: OsmiumColors.dangerFg(isDark),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          SizedBox(
+            key: _connectButtonKey,
+            width: double.infinity,
+            child: MiuixButton(
+              onPressed: _connectLanNow,
+              colors: MiuixButtonDefaults.buttonColorsPrimary(context),
+              minWidth: 0,
+              minHeight: 44,
+              child: _launching
+                  ? SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        color: colors.onPrimary,
+                      ),
+                    )
+                  : Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.lan_rounded,
+                          size: 19,
+                          color: colors.onPrimary,
+                        ),
+                        const SizedBox(width: 6),
+                        const Text(
+                          '连接局域网主机',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          MiuixText(
+            '局域网模式无需登录账号，直连主机 47800 端口；仅支持私网地址。',
+            style: theme.textStyles.body2,
+            color: colors.onSurfaceVariantSummary,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLanDiscovery() {
+    final app = ref.watch(appControllerProvider);
+    final theme = MiuixTheme.of(context);
+    final colors = theme.colors;
+    final hosts = app.lanHosts;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        OsmiumSectionHeader(
+          '局域网内发现的主机',
+          trailing: app.lanDiscovering
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : MiuixIconButton(
+                  onPressed: () => unawaited(app.refreshLanHosts()),
+                  minWidth: 34,
+                  minHeight: 34,
+                  child: Icon(
+                    Icons.refresh_rounded,
+                    size: 18,
+                    color: colors.onSurfaceVariantSummary,
+                  ),
+                ),
+        ),
+        OsmiumSurfaceCard(
+          child: hosts.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
+                  child: MiuixText(
+                    app.lanLastScanAt == null
+                        ? '正在扫描局域网内的主机…'
+                        : '未发现主机：请确认主机已开启局域网模式并在同一 Wi-Fi 下，或手动输入 IP。',
+                    style: theme.textStyles.body2,
+                    color: colors.onSurfaceVariantSummary,
+                  ),
+                )
+              : Column(
+                  children: [
+                    for (var i = 0; i < hosts.length; i++) ...[
+                      if (i > 0) const OsmiumCardDivider(),
+                      _LanHostRow(
+                        host: hosts[i],
+                        selected:
+                            _selectedLanHost?.dedupKey == hosts[i].dedupKey,
+                        onTap: () => _selectLanHost(hosts[i]),
+                      ),
+                    ],
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = ref.watch(appControllerProvider);
@@ -217,8 +541,19 @@ class _ConnectTabState extends ConsumerState<ConnectTab> {
                         scrollBottom,
                       ),
                       children: [
-                        OsmiumSurfaceCard(
-                          padding: const EdgeInsets.all(16),
+                        _ModeSwitch(
+                          lanMode: _lanMode,
+                          onChanged: _setLanMode,
+                        ),
+                        const SizedBox(height: 12),
+                        if (_lanMode) ...[
+                          _buildLanCard(),
+                          const SizedBox(height: 16),
+                          _buildLanDiscovery(),
+                        ],
+                        if (!_lanMode)
+                          OsmiumSurfaceCard(
+                            padding: const EdgeInsets.all(16),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
@@ -439,7 +774,7 @@ class _ConnectTabState extends ConsumerState<ConnectTab> {
                             ],
                           ),
                         ),
-                        if (app.history.isNotEmpty) ...[
+                        if (!_lanMode && app.history.isNotEmpty) ...[
                           const OsmiumSectionHeader('最近连接'),
                           OsmiumSurfaceCard(
                             child: Column(
@@ -495,6 +830,160 @@ class _ConnectTabState extends ConsumerState<ConnectTab> {
           ],
         );
       },
+    );
+  }
+}
+
+/// 云端 / 局域网模式切换（只影响本页的连接入口，不动账号状态）.
+class _ModeSwitch extends StatelessWidget {
+  const _ModeSwitch({required this.lanMode, required this.onChanged});
+
+  final bool lanMode;
+  final void Function(bool lan) onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          child: _ModeChip(
+            label: '云端连接',
+            icon: Icons.cloud_rounded,
+            selected: !lanMode,
+            onTap: () => onChanged(false),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: _ModeChip(
+            label: '局域网',
+            icon: Icons.lan_rounded,
+            selected: lanMode,
+            onTap: () => onChanged(true),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ModeChip extends StatelessWidget {
+  const _ModeChip({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = MiuixTheme.of(context).colors;
+    final background = selected ? colors.primary : colors.secondaryContainer;
+    final foreground = selected ? colors.onPrimary : colors.onSecondaryContainer;
+
+    return MiuixPressable(
+      onPressed: onTap,
+      borderRadius: BorderRadius.circular(14),
+      feedbackType: MiuixPressFeedbackType.sink,
+      sinkAmount: 0.96,
+      child: AnimatedContainer(
+        duration: OsmiumMotion.durationOr(context, OsmiumMotion.small),
+        curve: MiuixMotion.standardDecelerate,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        decoration: ShapeDecoration(
+          color: background,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 17, color: foreground),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                fontFamily: OsmiumTheme.fontFamily,
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: foreground,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 发现到的一台局域网主机行：点选后填入 IP 并记住设备码/设备名.
+class _LanHostRow extends StatelessWidget {
+  const _LanHostRow({
+    required this.host,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final LanHostInfo host;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = MiuixTheme.of(context);
+    final colors = theme.colors;
+    return MiuixPressable(
+      onPressed: onTap,
+      child: Container(
+        color: selected
+            ? colors.primary.withValues(alpha: 0.08)
+            : Colors.transparent,
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        child: Row(
+          children: [
+            OsmiumIconTile(
+              icon: Icons.desktop_windows_rounded,
+              size: 40,
+              radius: 12,
+              background: colors.secondaryContainer,
+              foreground: colors.onSecondaryContainer,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  MiuixText(
+                    host.displayName,
+                    style: theme.textStyles.body1,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '${host.endpoint} · 版本 ${host.version.isNotEmpty ? host.version : '未知'}'
+                    '${host.versionSupported ? '' : '（版本可能不兼容）'}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: OsmiumTheme.monoStyle(
+                      fontSize: 12,
+                      color: colors.onSurfaceVariantSummary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (selected)
+              Icon(Icons.check_circle_rounded, size: 20, color: colors.primary),
+          ],
+        ),
+      ),
     );
   }
 }

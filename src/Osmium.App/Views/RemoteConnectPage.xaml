@@ -4,6 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:Osmium.App.Controls"
     xmlns:models="using:Osmium.Core.Models"
+    xmlns:network="using:Osmium.Core.Network"
     NavigationCacheMode="Required">
 
     <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -309,6 +310,113 @@
                             </DataTemplate>
                         </GridView.ItemTemplate>
                     </GridView>
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource OsmiumCardContainerStyle}" Padding="22,18">
+                <StackPanel Spacing="14">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <TextBlock x:Name="LanHeader"
+                                   FontSize="15"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                        <Button x:Name="LanRefreshBtn"
+                                Grid.Column="1"
+                                CornerRadius="6"
+                                Click="LanRefreshButton_Click" />
+                    </Grid>
+
+                    <TextBlock x:Name="LanLocalAddressText"
+                               FontSize="12"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap" />
+
+                    <TextBlock x:Name="LanHintText"
+                               FontSize="12"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                               TextWrapping="Wrap" />
+
+                    <ListView x:Name="LanDevicesList"
+                              SelectionMode="Single"
+                              MaxHeight="180"
+                              SelectionChanged="LanDevicesList_SelectionChanged">
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="network:LanAnnouncement">
+                                <Grid ColumnSpacing="10" Padding="0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <FontIcon FontFamily="{StaticResource FluentIconsFont}"
+                                              Glyph="&#xF35A;"
+                                              FontSize="16"
+                                              Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                              VerticalAlignment="Center" />
+
+                                    <StackPanel Grid.Column="1" Spacing="2">
+                                        <TextBlock Text="{x:Bind DeviceName}" FontSize="13" />
+                                        <TextBlock Text="{x:Bind DeviceId}"
+                                                   FontSize="12"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </StackPanel>
+
+                                    <TextBlock Grid.Column="2"
+                                               Text="{x:Bind Version}"
+                                               FontSize="12"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               VerticalAlignment="Center" />
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+
+                    <TextBlock x:Name="LanNoDevicesText"
+                               FontSize="12"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.15*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Spacing="6">
+                            <TextBlock x:Name="LanManualAddressLabel"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBox x:Name="LanManualAddressBox"
+                                     Height="38"
+                                     CornerRadius="6"
+                                     KeyDown="LanManualAddressBox_KeyDown" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="1" Spacing="6">
+                            <TextBlock x:Name="LanManualCodeLabel"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <controls:TogglePasswordBox x:Name="LanManualAccessCodeBox"
+                                                        Height="38"
+                                                        CornerRadius="6"
+                                                        KeyDown="LanManualAddressBox_KeyDown" />
+                        </StackPanel>
+
+                        <Button x:Name="LanConnectButton"
+                                Grid.Column="2"
+                                Style="{StaticResource AccentButtonStyle}"
+                                Height="38"
+                                MinWidth="106"
+                                CornerRadius="6"
+                                VerticalAlignment="Bottom"
+                                Click="LanConnectButton_Click" />
+                    </Grid>
                 </StackPanel>
             </Border>
         </StackPanel>

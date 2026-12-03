@@ -463,6 +463,37 @@ public sealed partial class SettingsPage : Page
         settings.SaveSettings();
     }
 
+    private void LanEnabledSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var settings = App.Engine.SettingsService;
+        settings.Settings.LanEnabled = LanEnabledSwitch.IsOn;
+        settings.SaveSettings();
+        App.Engine.ApplyLanSettings();
+    }
+
+    private void LanAllowIncomingSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        var settings = App.Engine.SettingsService;
+        settings.Settings.LanAllowIncoming = LanAllowIncomingSwitch.IsOn;
+        settings.SaveSettings();
+        App.Engine.ApplyLanSettings();
+    }
+
+    private void LanPortBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_loading) return;
+        var settings = App.Engine.SettingsService;
+        int port = double.IsNaN(LanPortBox.Value)
+            ? LanNetwork.DefaultSignalingPort
+            : Math.Clamp((int)LanPortBox.Value, 1, 65535);
+        if (settings.Settings.LanPort == port) return;
+        settings.Settings.LanPort = port;
+        settings.SaveSettings();
+        App.Engine.ApplyLanSettings();
+    }
+
     private void SettingSwitch_Toggled(object sender, RoutedEventArgs e)
     {
         if (_loading) return;

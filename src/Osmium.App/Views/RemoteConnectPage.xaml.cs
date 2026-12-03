@@ -94,6 +94,7 @@ public sealed partial class RemoteConnectPage : Page
         RecentSessionsGrid.IsEnabled = canInteractOutgoing;
         ClearHistoryBtn.IsEnabled = !isHostControlled;
         PartnerLoginHintPanel.Visibility = isLoggedIn ? Visibility.Collapsed : Visibility.Visible;
+        UpdateLanConnectButtonState();
 
         if (!isLoggedIn || isHostControlled)
         {
@@ -156,6 +157,7 @@ public sealed partial class RemoteConnectPage : Page
         ApplyLocalization();
         RefreshLocalDeviceCredentials();
         RefreshRecentSessions();
+        StartLanDiscovery();
         _isInitializing = false;
         UpdateConnectButtonState();
     }
@@ -196,6 +198,17 @@ public sealed partial class RemoteConnectPage : Page
         TargetDeviceIdBox.PlaceholderText = LocalizationService.GetString("Assist_PartnerIdPlaceholder");
         TargetAccessCodeBox.PlaceholderText = LocalizationService.GetString("Assist_PartnerCodePlaceholder");
         UpdateConnectButtonState();
+
+        LanHeader.Text = LocalizationService.GetString("Lan_Header");
+        LanRefreshBtn.Content = LocalizationService.GetString("Gamepad_RefreshBtn");
+        LanHintText.Text = LocalizationService.GetString("Lan_FixedCodeHint");
+        LanManualAddressLabel.Text = LocalizationService.GetString("Lan_ManualAddress");
+        LanManualAddressBox.PlaceholderText = LocalizationService.GetString("Lan_ManualAddressPlaceholder");
+        LanManualCodeLabel.Text = LocalizationService.GetString("Assist_PartnerCode");
+        LanManualAccessCodeBox.PlaceholderText = LocalizationService.GetString("Assist_PartnerCodePlaceholder");
+        LanConnectButton.Content = LocalizationService.GetString("Assist_ConnectBtn");
+        RefreshLanLocalAddress();
+        RefreshLanDevicesList();
 
         RecentTitleText.Text = LocalizationService.GetString("Assist_RecentTitle");
         ClearHistoryText.Text = LocalizationService.GetString("Assist_ClearHistory");

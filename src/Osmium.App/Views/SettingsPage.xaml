@@ -880,6 +880,29 @@
                                           Style="{StaticResource OsmiumCompactToggleStyle}"
                                           Toggled="EnableEncryptionSwitch_Toggled" />
                         </controls:SettingsRowCard>
+
+                        <controls:SettingsRowCard x:Name="RowLanEnabled" Glyph="&#xE9A6;">
+                            <ToggleSwitch x:Name="LanEnabledSwitch"
+                                          Style="{StaticResource OsmiumCompactToggleStyle}"
+                                          Toggled="LanEnabledSwitch_Toggled" />
+                        </controls:SettingsRowCard>
+
+                        <controls:SettingsRowCard x:Name="RowLanPort" Glyph="&#xE99A;">
+                            <NumberBox x:Name="LanPortBox" Style="{StaticResource OsmiumRowNumberBoxStyle}"
+                                       Minimum="1" Maximum="65535" ValueChanged="LanPortBox_ValueChanged" />
+                        </controls:SettingsRowCard>
+
+                        <controls:SettingsRowCard x:Name="RowLanAllowIncoming" Glyph="&#xE8AF;">
+                            <ToggleSwitch x:Name="LanAllowIncomingSwitch"
+                                          Style="{StaticResource OsmiumCompactToggleStyle}"
+                                          Toggled="LanAllowIncomingSwitch_Toggled" />
+                        </controls:SettingsRowCard>
+
+                        <TextBlock x:Name="LanFixedCodeHintText"
+                                   FontSize="12"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   TextWrapping="Wrap"
+                                   Margin="4,2,4,0" />
                     </StackPanel>
 
 
