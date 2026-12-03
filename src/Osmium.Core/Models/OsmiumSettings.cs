@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Osmium.Core.Network;
 
 namespace Osmium.Core.Models;
 
@@ -126,6 +127,14 @@ public sealed class OsmiumSettings
 
     /// <summary>Empty means the built-in production server. Lets internal testers point at another deployment.</summary>
     public string SignalingServerOverride { get; set; } = string.Empty;
+    /// <summary>LAN direct mode (TCP 47800 + UDP 47801 discovery). Off by default.</summary>
+    public bool LanEnabled { get; set; } = false;
+
+    /// <summary>TCP port the LAN signaling server listens on. Default 47800.</summary>
+    public int LanPort { get; set; } = LanNetwork.DefaultSignalingPort;
+
+    /// <summary>When false, this machine never accepts inbound LAN connections (it can still connect out).</summary>
+    public bool LanAllowIncoming { get; set; } = true;
 
     [JsonIgnore]
     public string SignalingServerUrl => string.IsNullOrWhiteSpace(SignalingServerOverride)

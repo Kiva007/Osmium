@@ -752,7 +752,7 @@ public sealed class QuickLaunchStartRequestEventArgs : EventArgs
     } = string.Empty;
 }
 
-public sealed partial class SignalingClient : IDisposable
+public sealed partial class SignalingClient : IDisposable, ISessionSignaling
 {
     private const int OfflineFailureThreshold = 3;
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(15);
@@ -825,6 +825,8 @@ public sealed partial class SignalingClient : IDisposable
         get;
         private set;
     } = SignalingConnectionState.Disconnected;
+
+    public bool IsConnected => State == SignalingConnectionState.Connected;
 
     public string AdvertisedStunHost
     {

@@ -458,6 +458,9 @@ public sealed partial class SettingsPage : Page
         BypassProxySwitch.IsOn = s.BypassLocalProxy;
         RelayOnlySwitch.IsOn = s.RelayOnly;
         EnableEncryptionSwitch.IsOn = s.EnableEncryption;
+        LanEnabledSwitch.IsOn = s.LanEnabled;
+        LanPortBox.Value = s.LanPort is >= 1 and <= 65535 ? s.LanPort : LanNetwork.DefaultSignalingPort;
+        LanAllowIncomingSwitch.IsOn = s.LanAllowIncoming;
 
         PopulateResolutionCombo(s.TargetWidth, s.TargetHeight);
         s.Fps = Math.Clamp(s.Fps > 0 ? s.Fps : 60, OsmiumSettings.MinStreamFps, OsmiumSettings.MaxStreamFps);
@@ -725,6 +728,13 @@ public sealed partial class SettingsPage : Page
         RowPacketSize.Title = LocalizationService.GetString("Set_Mtu");
         RowEnableEncryption.Title = LocalizationService.GetString("Set_EnableEncryption");
         RowEnableEncryption.Description = LocalizationService.GetString("Set_EnableEncryptionDesc");
+        RowLanEnabled.Title = LocalizationService.GetString("Set_LanEnabled");
+        RowLanEnabled.Description = LocalizationService.GetString("Set_LanEnabledDesc");
+        RowLanPort.Title = LocalizationService.GetString("Set_LanPort");
+        RowLanPort.Description = LocalizationService.GetString("Set_LanPortDesc");
+        RowLanAllowIncoming.Title = LocalizationService.GetString("Set_LanAllowIncoming");
+        RowLanAllowIncoming.Description = LocalizationService.GetString("Set_LanAllowIncomingDesc");
+        LanFixedCodeHintText.Text = LocalizationService.GetString("Set_LanFixedCodeHint");
 
         RowShowSidebarDevices.Title = LocalizationService.GetString("Set_ShowSidebarDevices");
         RowShowSidebarDevices.Description = LocalizationService.GetString("Set_ShowSidebarDevicesDesc");

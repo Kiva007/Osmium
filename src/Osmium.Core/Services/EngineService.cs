@@ -95,6 +95,18 @@ public sealed class EngineService : IDisposable
         get;
     }
 
+    /// <summary>LAN direct signaling server (TCP 47800). Started when LAN is enabled and incoming is allowed.</summary>
+    public LanSignalingServer LanServer
+    {
+        get;
+    }
+
+    /// <summary>LAN discovery (UDP 47801 announce + peer list). Started when LAN is enabled.</summary>
+    public LanDiscovery LanDiscovery
+    {
+        get;
+    }
+
     public DeviceWallpaperStore DeviceWallpapers
     {
         get;
@@ -136,6 +148,9 @@ public sealed class EngineService : IDisposable
         Signaling = new SignalingClient(Logging);
         AccountService = new AccountService(SettingsService, Logging);
         Coordinator = new P2PCoordinator(SettingsService, Signaling, AccountService, Logging);
+        LanServer = new LanSignalingServer(SettingsService, Logging, Coordinator.HandleLanIncomingConnectAsync);
+        LanDiscovery = new LanDiscovery(SettingsService, Logging);
+        ApplyLanSettings();
         DeviceWallpapers = new DeviceWallpaperStore(SettingsService.DataDirectory, Logging);
         RemotePower = new RemotePowerService(SettingsService, AccountService, Coordinator, Logging);
         QuickLaunch = new QuickLaunchHostService(SettingsService, AccountService, Signaling, Coordinator, Logging);
@@ -306,6 +321,29 @@ public sealed class EngineService : IDisposable
         return WakeOnLanService.CollectLocalPowerProfile(allowRemotePower);
     }
 
+    /// <summary>Starts or stops the LAN server and discovery to match the current settings.</summary>
+    public void ApplyLanSettings()
+    {
+        var s = SettingsService.Settings;
+        if (s.LanEnabled && s.LanAllowIncoming)
+        {
+            LanServer.Start();
+        }
+        else
+        {
+            LanServer.Stop();
+        }
+
+        if (s.LanEnabled)
+        {
+            LanDiscovery.Start();
+        }
+        else
+        {
+            LanDiscovery.Stop();
+        }
+    }
+
     public void ConnectSignaling()
     {
         var id = SettingsService.Identity;
@@ -462,6 +500,8 @@ public sealed class EngineService : IDisposable
 
         _ltokenRefreshTimer.Dispose();
         QuickLaunch.Dispose();
+        LanServer.Dispose();
+        LanDiscovery.Dispose();
         Coordinator.Dispose();
         Signaling.Dispose();
         AccountService.Dispose();

@@ -16,29 +16,40 @@ public sealed partial class P2PCoordinator : IDisposable
         _ = Task.Run(() => HandleIncomingConnectAsync(args));
     }
 
-    private async Task HandleIncomingConnectAsync(IncomingConnectEventArgs args)
+    private async Task HandleIncomingConnectAsync(
+        IncomingConnectEventArgs args,
+        ISessionSignaling? signalingOverride = null,
+        bool lanMode = false)
     {
+        // LAN mode runs the same flow over the accepted TCP channel instead of
+        // the cloud SignalingClient; cloud callers pass nothing and are unaffected.
+        ISessionSignaling sig = signalingOverride ?? _signaling;
+        if (lanMode && signalingOverride != null)
+        {
+            RegisterLanChannel(args.SessionId, signalingOverride);
+        }
+
         try
         {
             if (!EffectiveAllowRemoteControl)
             {
-                await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "REMOTE_DISABLED",
+                await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "REMOTE_DISABLED",
                     "Host disabled remote control");
                 return;
             }
 
             if (HasActiveHostPipeline)
             {
-                await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "HOST_BUSY",
+                await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "HOST_BUSY",
                     "Another remote control session is already active");
                 return;
             }
 
-            bool relayOnly = _settings.Settings.RelayOnly;
+            bool relayOnly = !lanMode && _settings.Settings.RelayOnly;
             bool hostEncrypt = _settings.Settings.EnableEncryption;
             if (args.EnableEncryption != hostEncrypt)
             {
-                await _signaling.SendConnectRejectAsync(
+                await sig.SendConnectRejectAsync(
                     args.SessionId,
                     args.ClientDeviceId,
                     "ENCRYPTION_MISMATCH",
@@ -52,14 +63,14 @@ public sealed partial class P2PCoordinator : IDisposable
                 bool allowed = await ConfirmIncomingConnectionAsync(args);
                 if (!allowed)
                 {
-                    await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "USER_DECLINED",
+                    await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "USER_DECLINED",
                         "Host user declined connection");
                     return;
                 }
 
                 if (!EffectiveAllowRemoteControl)
                 {
-                    await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "REMOTE_DISABLED",
+                    await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "REMOTE_DISABLED",
                         "Host disabled remote control");
                     return;
                 }
@@ -68,7 +79,7 @@ public sealed partial class P2PCoordinator : IDisposable
             byte[] sessionToken = Convert.FromHexString(args.SessionId);
             if (sessionToken.Length != 16)
             {
-                await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "BAD_TOKEN",
+                await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "BAD_TOKEN",
                     "Invalid session token");
                 return;
             }
@@ -165,12 +176,19 @@ public sealed partial class P2PCoordinator : IDisposable
                 rtc.AddRemoteIceCandidate(ice.Candidate, ice.SdpMid, ice.SdpMLineIndex);
             }
 
-            _signaling.ConnectAuthReceived += OnAuth;
-            _signaling.VersionCheckResultReceived += OnVersionResult;
-            _signaling.BridgeReady += OnBridgeReady;
-            _signaling.RelayFallbackReceived += OnRelayFallback;
-            _signaling.WebRtcOfferReceived += OnWebRtcOffer;
-            _signaling.WebRtcIceReceived += OnWebRtcIce;
+            sig.ConnectAuthReceived += OnAuth;
+            sig.VersionCheckResultReceived += OnVersionResult;
+            sig.BridgeReady += OnBridgeReady;
+            sig.RelayFallbackReceived += OnRelayFallback;
+            sig.WebRtcOfferReceived += OnWebRtcOffer;
+            sig.WebRtcIceReceived += OnWebRtcIce;
+
+            if (lanMode)
+            {
+                // Mutual-confirm events arrive over the LAN channel, not the cloud socket.
+                sig.SessionEstablishedReceived += OnSignalingSessionEstablished;
+                sig.SessionEnded += OnSignalingSessionEnded;
+            }
 
             int transportRoute = 0;
             var epSb = new StringBuilder(128);
@@ -178,14 +196,14 @@ public sealed partial class P2PCoordinator : IDisposable
             bool bridgeReadyReached = false;
             try
             {
-                await _signaling.SendConnectChallengeAsync(
+                await sig.SendConnectChallengeAsync(
                     args.SessionId,
                     args.ClientDeviceId,
                     Convert.ToBase64String(hostPubBytes),
                     Convert.ToBase64String(challengeNonce),
                     hostEncrypt);
 
-                var (preStunHost, preStunPort) = relayOnly ? (null, (ushort)0) : GetStunEndpoint();
+                var (preStunHost, preStunPort) = (lanMode || relayOnly) ? (null, (ushort)0) : GetStunEndpoint();
                 preTransportTask = Task.Run(() =>
                 {
                     var sb = new StringBuilder(4096);
@@ -223,7 +241,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 }
                 catch
                 {
-                    await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "INVALID_ACCESS_CODE",
+                    await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "INVALID_ACCESS_CODE",
                         "Invalid remote access code");
                     return;
                 }
@@ -234,12 +252,12 @@ public sealed partial class P2PCoordinator : IDisposable
                 if (!tagMatched)
                 {
                     _log.Warn($"Rejected incoming connection from {args.ClientDeviceId}: invalid access code");
-                    await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "INVALID_ACCESS_CODE",
+                    await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "INVALID_ACCESS_CODE",
                         "Invalid remote access code");
                     return;
                 }
 
-                await _signaling.SendConnectAuthVerifiedAsync(args.SessionId, args.ClientDeviceId,
+                await sig.SendConnectAuthVerifiedAsync(args.SessionId, args.ClientDeviceId,
                     AppVersionInfo.Current);
 
                 VersionCheckResultEventArgs versionRes;
@@ -266,7 +284,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     return;
                 }
 
-                var (stunHost, stunPort) = relayOnly ? (null, (ushort)0) : GetStunEndpoint();
+                var (stunHost, stunPort) = (lanMode || relayOnly) ? (null, (ushort)0) : GetStunEndpoint();
                 string preCandidatesJson = string.Empty;
                 if (preTransportTask != null)
                 {
@@ -306,17 +324,17 @@ public sealed partial class P2PCoordinator : IDisposable
 
                 if (transport == IntPtr.Zero)
                 {
-                    await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "TRANSPORT_ERROR",
+                    await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "TRANSPORT_ERROR",
                         "Host failed to bind UDP socket");
                     return;
                 }
 
                 bool reliableUnderlying = false;
-                if (args.WebRtcRequested || versionRes.WebRtc)
+                if (!lanMode && (args.WebRtcRequested || versionRes.WebRtc))
                 {
                     if (relayOnly)
                     {
-                        await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId,
+                        await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId,
                             "TRANSPORT_ERROR", "Cloud relay only mode does not support WebRTC clients");
                         return;
                     }
@@ -350,7 +368,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     if (!rtc.InitializePeerConnection(rtcStunHost, rtcStunPort, sessionToken, audioSessionToken))
                     {
                         rtc.Dispose();
-                        await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "TRANSPORT_ERROR",
+                        await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "TRANSPORT_ERROR",
                             "Host failed to initialize WebRTC transport");
                         return;
                     }
@@ -388,12 +406,12 @@ public sealed partial class P2PCoordinator : IDisposable
                     string? answerSdp = await rtc.HandleRemoteOfferAndCreateAnswerAsync(offer.Sdp);
                     if (string.IsNullOrWhiteSpace(answerSdp))
                     {
-                        await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "TRANSPORT_ERROR",
+                        await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "TRANSPORT_ERROR",
                             "Host failed to generate WebRTC answer");
                         return;
                     }
 
-                    await _signaling.SendWebRtcAnswerAsync(args.SessionId, answerSdp);
+                    await sig.SendWebRtcAnswerAsync(args.SessionId, answerSdp);
 
                     bool rtcReady = await rtc.WaitForChannelsReadyAsync(18000, CancellationToken.None);
                     if (!rtcReady)
@@ -430,7 +448,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     {
                         _log.Warn(
                             $"Rejected incoming WebRTC connection from {args.ClientDeviceId}: tunnel auth failed or timed out");
-                        await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId,
+                        await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId,
                             "INVALID_ACCESS_CODE",
                             "Tunnel access code verification failed");
                         return;
@@ -440,7 +458,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 {
                     string localCandidatesJson = preCandidatesJson;
                     string localAudioCandidatesJson = preAudioCandidatesJson;
-                    await _signaling.SendBridgeCandidatesAsync(args.SessionId, localCandidatesJson,
+                    await sig.SendBridgeCandidatesAsync(args.SessionId, localCandidatesJson,
                         localAudioCandidatesJson);
 
                     BridgeReadyEventArgs bridge;
@@ -463,7 +481,7 @@ public sealed partial class P2PCoordinator : IDisposable
 
                                 if (!bridgeTimeout.IsCancellationRequested)
                                 {
-                                    await _signaling.SendBridgeCandidatesAsync(args.SessionId, localCandidatesJson,
+                                    await sig.SendBridgeCandidatesAsync(args.SessionId, localCandidatesJson,
                                         localAudioCandidatesJson);
                                 }
                             }
@@ -515,7 +533,7 @@ public sealed partial class P2PCoordinator : IDisposable
                                 }
                             }
 
-                            _signaling.RelayFallbackReceived += OnAudioFb;
+                            sig.RelayFallbackReceived += OnAudioFb;
                             try
                             {
                                 int aRoute = 0;
@@ -548,7 +566,7 @@ public sealed partial class P2PCoordinator : IDisposable
                                     {
                                         if (!skipDirectAudio || string.IsNullOrWhiteSpace(bridge.AudioRelayToken))
                                         {
-                                            await _signaling.SendRelayFallbackAsync(sidForAudio, "audio");
+                                            await sig.SendRelayFallbackAsync(sidForAudio, "audio");
                                         }
                                     }
                                     catch
@@ -649,7 +667,7 @@ public sealed partial class P2PCoordinator : IDisposable
                             }
                             finally
                             {
-                                _signaling.RelayFallbackReceived -= OnAudioFb;
+                                sig.RelayFallbackReceived -= OnAudioFb;
                             }
                         }, CancellationToken.None);
                     }
@@ -664,7 +682,7 @@ public sealed partial class P2PCoordinator : IDisposable
                         {
                             try
                             {
-                                await _signaling.SendBridgeCandidatesAsync(args.SessionId, localCandidatesJson,
+                                await sig.SendBridgeCandidatesAsync(args.SessionId, localCandidatesJson,
                                     localAudioCandidatesJson);
                             }
                             catch
@@ -701,7 +719,7 @@ public sealed partial class P2PCoordinator : IDisposable
                         {
                             if (!skipDirectVideo || string.IsNullOrWhiteSpace(bridge.RelayToken))
                             {
-                                await _signaling.SendRelayFallbackAsync(args.SessionId);
+                                await sig.SendRelayFallbackAsync(args.SessionId);
                             }
                         }
                         catch
@@ -799,7 +817,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     {
                         _log.Warn(
                             $"Rejected incoming connection from {args.ClientDeviceId}: tunnel auth failed or timed out");
-                        await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId,
+                        await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId,
                             "INVALID_ACCESS_CODE",
                             "Tunnel access code verification failed");
                         return;
@@ -985,7 +1003,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 if (!EffectiveAllowRemoteControl)
                 {
                     auxChannel.Dispose();
-                    await _signaling.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "REMOTE_DISABLED",
+                    await sig.SendConnectRejectAsync(args.SessionId, args.ClientDeviceId, "REMOTE_DISABLED",
                         "Host disabled remote control");
                     return;
                 }
@@ -1110,7 +1128,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 }
 
                 string confirmSid = args.SessionId;
-                await _signaling.SendSessionConfirmAsync(confirmSid);
+                await sig.SendSessionConfirmAsync(confirmSid);
 
                 _ = Task.Run(async () =>
                 {
@@ -1127,7 +1145,7 @@ public sealed partial class P2PCoordinator : IDisposable
 
                         if (stillPending)
                         {
-                            await _signaling.SendSessionConfirmAsync(confirmSid);
+                            await sig.SendSessionConfirmAsync(confirmSid);
                         }
 
                         await Task.Delay(TimeSpan.FromSeconds(13), confirmWatchdogCts.Token);
@@ -1156,12 +1174,18 @@ public sealed partial class P2PCoordinator : IDisposable
             }
             finally
             {
-                _signaling.ConnectAuthReceived -= OnAuth;
-                _signaling.VersionCheckResultReceived -= OnVersionResult;
-                _signaling.BridgeReady -= OnBridgeReady;
-                _signaling.RelayFallbackReceived -= OnRelayFallback;
-                _signaling.WebRtcOfferReceived -= OnWebRtcOffer;
-                _signaling.WebRtcIceReceived -= OnWebRtcIce;
+                sig.ConnectAuthReceived -= OnAuth;
+                sig.VersionCheckResultReceived -= OnVersionResult;
+                sig.BridgeReady -= OnBridgeReady;
+                sig.RelayFallbackReceived -= OnRelayFallback;
+                sig.WebRtcOfferReceived -= OnWebRtcOffer;
+                sig.WebRtcIceReceived -= OnWebRtcIce;
+                if (lanMode && !startedHost)
+                {
+                    // Session never started: release the channel here. When the
+                    // session did start, StopHostSession releases it instead.
+                    ReleaseLanChannel(args.SessionId);
+                }
                 if (aesKey != null) CryptographicOperations.ZeroMemory(aesKey);
                 CryptographicOperations.ZeroMemory(tempTag);
                 CryptographicOperations.ZeroMemory(fixedTag);
@@ -1169,7 +1193,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 {
                     if (bridgeReadyReached)
                     {
-                        _ = _signaling.SendSessionEndAsync(args.SessionId, args.ClientDeviceId,
+                        _ = SendSessionEndForSessionAsync(args.SessionId, args.ClientDeviceId,
                             "Host failed to establish session", role: "host", failed: true);
                     }
 
@@ -1610,7 +1634,12 @@ public sealed partial class P2PCoordinator : IDisposable
 
         if (notifyPeer && !string.IsNullOrEmpty(sid) && !string.IsNullOrEmpty(peerId))
         {
-            _ = _signaling.SendSessionEndAsync(sid, peerId, notifyEndedReason, role: "host", failed: !wasEstablished);
+            _ = SendSessionEndForSessionAsync(sid, peerId, notifyEndedReason, role: "host", failed: !wasEstablished);
+        }
+
+        if (!string.IsNullOrEmpty(sid))
+        {
+            ReleaseLanChannel(sid);
         }
 
         if (wasEstablished)

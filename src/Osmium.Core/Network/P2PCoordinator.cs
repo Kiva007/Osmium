@@ -489,7 +489,7 @@ public sealed partial class P2PCoordinator : IDisposable
     }
 
     public Task ConfirmClientSessionAsync(string sessionId)
-        => string.IsNullOrWhiteSpace(sessionId) ? Task.CompletedTask : _signaling.SendSessionConfirmAsync(sessionId);
+        => SendSessionConfirmForSessionAsync(sessionId);
 
     public DateTimeOffset? HostSessionStartedAtUtc
     {
@@ -570,6 +570,20 @@ public sealed partial class P2PCoordinator : IDisposable
 
     private async Task SendClientSessionEndAndAwaitCooldownAsync(string sessionId, string targetDeviceId, string reason)
     {
+        // LAN sessions have no server cooldown: just tell the peer and return.
+        if (TryGetLanChannel(sessionId, out var lanChannel))
+        {
+            try
+            {
+                await lanChannel.SendSessionEndAsync(sessionId, targetDeviceId, reason, role: "client");
+            }
+            catch
+            {
+            }
+
+            return;
+        }
+
         if (_signaling.State != SignalingConnectionState.Connected)
         {
             return;
@@ -714,8 +728,14 @@ public sealed partial class P2PCoordinator : IDisposable
         bool sameAccountConnect = false,
         bool viewOnly = false,
         bool captchaRetried = false,
-        bool authRetried = false)
+        bool authRetried = false,
+        ISessionSignaling? signalingOverride = null,
+        bool lanMode = false)
     {
+        // LAN mode runs the same flow over a direct TCP channel instead of the
+        // cloud SignalingClient; cloud callers pass nothing and are unaffected.
+        ISessionSignaling sig = signalingOverride ?? _signaling;
+
         if (IsHostStreaming)
         {
             return (false,
@@ -724,7 +744,7 @@ public sealed partial class P2PCoordinator : IDisposable
         }
 
         string normalizedTarget = DeviceIdentity.NormalizeDeviceId(targetDeviceId);
-        if (normalizedTarget.Length < 6)
+        if (!lanMode && normalizedTarget.Length < 6)
         {
             return (false, Tr("Conn_InvalidId", "Please enter a valid target Device ID"));
         }
@@ -734,43 +754,46 @@ public sealed partial class P2PCoordinator : IDisposable
             return (false, Tr("Conn_EmptyCode", "Please enter an access code"));
         }
 
-        if (_signaling.State != SignalingConnectionState.Connected)
+        if (!sig.IsConnected)
         {
             return (false, Tr("Conn_Offline", "Device is offline; please check network connection or server URL"));
         }
 
-        if (!_account.IsLoggedIn)
+        // LAN mode needs no account: access code only, no ltoken refresh.
+        if (!lanMode && !_account.IsLoggedIn)
         {
             return (false,
                 Tr("Conn_AccountRequired", "Please sign in to an Osmium account before initiating remote control"));
         }
 
-        if (!authRetried && (_account.IsLtokenExpiringSoon || !_signaling.IsAccountAuthenticated))
+        if (!lanMode && !authRetried && (_account.IsLtokenExpiringSoon || !_signaling.IsAccountAuthenticated))
         {
             await RefreshSignalingAuthAsync(ct);
         }
-        else if (!await _account.EnsureAuthenticatedAsync())
+        else if (!lanMode && !await _account.EnsureAuthenticatedAsync())
         {
             return (false,
                 Tr("Conn_AccountRequired", "Please sign in to an Osmium account before initiating remote control"));
         }
 
-        if (!_account.IsLoggedIn || !_account.HasLtoken)
+        if (!lanMode && (!_account.IsLoggedIn || !_account.HasLtoken))
         {
             return (false, Tr("Acc_ErrAuthRequired", "Session expired; please sign in again"));
         }
 
-        if (_signaling.IsDeviceIdRejectedForAuth(_account.BoundDeviceId) && !_signaling.IsAccountAuthenticated)
+        if (!lanMode && _signaling.IsDeviceIdRejectedForAuth(_account.BoundDeviceId) &&
+            !_signaling.IsAccountAuthenticated)
         {
             return (false, Tr("Acc_ErrAuthRequired", "Session expired; please sign in again"));
         }
 
-        if (_account.IsLocked)
+        if (!lanMode && _account.IsLocked)
         {
             return (false, Tr("Acc_ErrLocked", "Account is currently locked"));
         }
 
-        int activeCooldownMs = RemainingConnectCooldownMs;
+        // The server-granted connect cooldown does not apply to LAN sessions.
+        int activeCooldownMs = lanMode ? 0 : RemainingConnectCooldownMs;
         if (activeCooldownMs > 0)
         {
             int waitSeconds = Math.Max(1, (int)Math.Ceiling(activeCooldownMs / 1000.0));
@@ -780,8 +803,13 @@ public sealed partial class P2PCoordinator : IDisposable
         byte[] sessionToken = RandomNumberGenerator.GetBytes(16);
         byte[] audioSessionToken = DeriveAudioSessionToken(sessionToken);
         string sessionId = Convert.ToHexString(sessionToken);
-        bool relayOnly = _settings.Settings.RelayOnly;
-        var (stunHost, stunPort) = relayOnly ? (null, (ushort)0) : GetStunEndpoint();
+        if (lanMode && signalingOverride != null)
+        {
+            RegisterLanChannel(sessionId, signalingOverride);
+        }
+        // LAN mode never uses relay or STUN: direct KCP over LAN candidates only.
+        bool relayOnly = !lanMode && _settings.Settings.RelayOnly;
+        var (stunHost, stunPort) = (lanMode || relayOnly) ? (null, (ushort)0) : GetStunEndpoint();
         IntPtr transport = IntPtr.Zero;
         IntPtr audioTransport = IntPtr.Zero;
         Task<(IntPtr Handle, string CandidatesJson)>? preTransportTask = null;
@@ -798,7 +826,7 @@ public sealed partial class P2PCoordinator : IDisposable
         bool launchedSessionHandledEnd = false;
 
         int activeClientsAfterInc = Interlocked.Increment(ref _activeClientSessionCount);
-        if (activeClientsAfterInc == 1)
+        if (!lanMode && activeClientsAfterInc == 1)
         {
             _ = _signaling.UpdateStatusAsync(false, _settings.Identity.DeviceName);
         }
@@ -859,12 +887,19 @@ public sealed partial class P2PCoordinator : IDisposable
                 if (r.SessionId == sessionId) rejectTcs.TrySetResult(r);
             }
 
-            _signaling.ConnectChallengeReceived += OnChallenge;
-            _signaling.ConnectAuthVerified += OnAuthVerified;
-            _signaling.VersionCheckResultReceived += OnVersionResult;
-            _signaling.BridgeReady += OnBridgeReady;
-            _signaling.RelayFallbackReceived += OnRelayFallback;
-            _signaling.ConnectRejected += OnReject;
+            sig.ConnectChallengeReceived += OnChallenge;
+            sig.ConnectAuthVerified += OnAuthVerified;
+            sig.VersionCheckResultReceived += OnVersionResult;
+            sig.BridgeReady += OnBridgeReady;
+            sig.RelayFallbackReceived += OnRelayFallback;
+            sig.ConnectRejected += OnReject;
+
+            if (lanMode)
+            {
+                // Mutual-confirm events arrive over the LAN channel, not the cloud socket.
+                sig.SessionEstablishedReceived += OnSignalingSessionEstablished;
+                sig.SessionEnded += OnSignalingSessionEnded;
+            }
 
             byte[]? aesKey = null;
             byte[]? authTag = null;
@@ -887,14 +922,14 @@ public sealed partial class P2PCoordinator : IDisposable
                     return ok != 0 && h != IntPtr.Zero ? (h, sb.ToString()) : (IntPtr.Zero, string.Empty);
                 });
 
-                await _signaling.SendConnectRequestAsync(
+                await sig.SendConnectRequestAsync(
                     sessionId,
                     normalizedTarget,
                     clientPubB64,
                     "[]",
                     clientEncrypt,
-                    _account.CurrentLtoken,
-                    sameAccountConnect,
+                    lanMode ? null : _account.CurrentLtoken,
+                    lanMode ? false : sameAccountConnect,
                     viewOnly);
 
                 (bool rejected, string rejectMsg) FormatReject(ConnectRejectEventArgs rej)
@@ -1073,7 +1108,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     hostPubBytes);
 
                 ClientStageUpdated?.Invoke(Tr("Conn_VerifyingAuth", "Verifying access code..."));
-                await _signaling.SendConnectAuthAsync(sessionId, normalizedTarget, Convert.ToBase64String(authTag));
+                await sig.SendConnectAuthAsync(sessionId, normalizedTarget, Convert.ToBase64String(authTag));
 
                 using (var authTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
                 {
@@ -1090,7 +1125,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 }
 
                 ClientStageUpdated?.Invoke(Tr("Conn_CheckingVersion", "Checking version compatibility with server..."));
-                await _signaling.SendVersionReportAsync(sessionId, AppVersionInfo.Current);
+                await sig.SendVersionReportAsync(sessionId, AppVersionInfo.Current);
 
                 VersionCheckResultEventArgs versionRes;
                 using (var verTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -1135,7 +1170,7 @@ public sealed partial class P2PCoordinator : IDisposable
 
                     string chStunHost = !string.IsNullOrWhiteSpace(challenge.StunHost) ? challenge.StunHost : (stunHost ?? string.Empty);
                     ushort chStunPort = challenge.StunPort > 0 ? challenge.StunPort : stunPort;
-                    if (!relayOnly && transport != IntPtr.Zero &&
+                    if (!lanMode && !relayOnly && transport != IntPtr.Zero &&
                         !localCandidatesJson.Contains("\"srflx\"", StringComparison.Ordinal) &&
                         (!string.Equals(chStunHost, stunHost, StringComparison.OrdinalIgnoreCase) ||
                          chStunPort != stunPort))
@@ -1186,7 +1221,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     }
                 }
 
-                await _signaling.SendBridgeCandidatesAsync(sessionId, localCandidatesJson, localAudioCandidatesJson);
+                await sig.SendBridgeCandidatesAsync(sessionId, localCandidatesJson, localAudioCandidatesJson);
 
                 BridgeReadyEventArgs bridge;
                 using (var bridgeTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -1208,7 +1243,7 @@ public sealed partial class P2PCoordinator : IDisposable
 
                         if (!bridgeTimeout.IsCancellationRequested)
                         {
-                            await _signaling.SendBridgeCandidatesAsync(sessionId, localCandidatesJson,
+                            await sig.SendBridgeCandidatesAsync(sessionId, localCandidatesJson,
                                 localAudioCandidatesJson);
                         }
                     }
@@ -1264,7 +1299,7 @@ public sealed partial class P2PCoordinator : IDisposable
                             }
                         }
 
-                        _signaling.RelayFallbackReceived += OnAudioFb;
+                        sig.RelayFallbackReceived += OnAudioFb;
                         try
                         {
                             int audioRoute = 0;
@@ -1297,7 +1332,7 @@ public sealed partial class P2PCoordinator : IDisposable
                                 {
                                     if (!skipDirectAudio || string.IsNullOrWhiteSpace(bridge.AudioRelayToken))
                                     {
-                                        await _signaling.SendRelayFallbackAsync(sessionId, "audio");
+                                        await sig.SendRelayFallbackAsync(sessionId, "audio");
                                     }
                                 }
                                 catch
@@ -1374,7 +1409,7 @@ public sealed partial class P2PCoordinator : IDisposable
                         }
                         finally
                         {
-                            _signaling.RelayFallbackReceived -= OnAudioFb;
+                            sig.RelayFallbackReceived -= OnAudioFb;
                         }
                     }, CancellationToken.None);
                 }
@@ -1397,7 +1432,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     {
                         try
                         {
-                            await _signaling.SendBridgeCandidatesAsync(sessionId, localCandidatesJson,
+                            await sig.SendBridgeCandidatesAsync(sessionId, localCandidatesJson,
                                 localAudioCandidatesJson);
                         }
                         catch
@@ -1437,7 +1472,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     {
                         if (!skipDirectVideo || string.IsNullOrWhiteSpace(bridge.RelayToken))
                         {
-                            await _signaling.SendRelayFallbackAsync(sessionId);
+                            await sig.SendRelayFallbackAsync(sessionId);
                         }
                     }
                     catch
@@ -1505,7 +1540,12 @@ public sealed partial class P2PCoordinator : IDisposable
                     (bridge.KcpEnabled && transportRoute != 4) ? 1 : 0);
 
                 var s = _settings.Settings;
-                var profile = _settings.GetSessionProfile(normalizedTarget);
+                // For manual-IP LAN entries the host's real device id (from the
+                // challenge) is used for recent sessions and per-host profiles.
+                string recordTarget = lanMode && !string.IsNullOrWhiteSpace(challenge.HostDeviceId)
+                    ? challenge.HostDeviceId
+                    : normalizedTarget;
+                var profile = _settings.GetSessionProfile(recordTarget);
                 int fps = profile?.Fps > 0 ? profile.Fps : s.Fps;
                 int bitrateKbps = profile?.BitrateKbps > 0 ? profile.BitrateKbps : s.BitrateKbps;
                 string micId = profile?.LocalMicDeviceId ?? s.PreferredLocalMicDeviceId;
@@ -1594,8 +1634,9 @@ public sealed partial class P2PCoordinator : IDisposable
                     return (false, Tr("Conn_AuthTimeout", "Verification timed out"));
                 }
 
-                bool isSameAccountSession = !string.IsNullOrWhiteSpace(challenge.SameAccountAuthSecret) ||
-                                            _account.FindPeerDevice(normalizedTarget) != null;
+                bool isSameAccountSession = !lanMode &&
+                                            (!string.IsNullOrWhiteSpace(challenge.SameAccountAuthSecret) ||
+                                             _account.FindPeerDevice(normalizedTarget) != null);
                 string hostWhom = isSameAccountSession
                     ? _account.ResolveAccountDeviceName(normalizedTarget, challenge.HostName)
                     : challenge.HostName;
@@ -1609,14 +1650,32 @@ public sealed partial class P2PCoordinator : IDisposable
                     }
                 }
 
-                _settings.RecordRecentSession(normalizedTarget, hostWhom);
+                _settings.RecordRecentSession(recordTarget, hostWhom);
                 ClientStageUpdated?.Invoke(Tr("Conn_Starting", "Starting remote desktop..."));
 
                 if (LaunchRemoteSessionAsync != null)
                 {
-                    string sigUrl = SignalingClient.NormalizeServerUrl(s.SignalingServerUrl);
-                    string sigHost = new Uri(sigUrl).Host;
-                    string sigIp = sigHost;
+                    string sigUrl;
+                    string sigHost;
+                    string sigIp;
+                    if (lanMode && signalingOverride is LanSignalingChannel lanChannel &&
+                        lanChannel.RemoteEndPoint != null)
+                    {
+                        // Debug display only: point at the LAN peer, not the cloud server.
+                        sigHost = lanChannel.RemoteEndPoint.Address.ToString();
+                        sigIp = sigHost;
+                        sigUrl = $"lan://{sigHost}:{lanChannel.RemoteEndPoint.Port}";
+                    }
+                    else
+                    {
+                        sigUrl = SignalingClient.NormalizeServerUrl(s.SignalingServerUrl);
+                        sigHost = new Uri(sigUrl).Host;
+                        sigIp = sigHost;
+                        if (!string.IsNullOrWhiteSpace(_signaling.ResolvedServerIp))
+                        {
+                            sigIp = _signaling.ResolvedServerIp;
+                        }
+                    }
                     string controllerWho = isSameAccountSession
                         ? _account.GetEffectiveLocalDeviceName()
                         : (!string.IsNullOrWhiteSpace(_account.CurrentUsername)
@@ -1626,16 +1685,11 @@ public sealed partial class P2PCoordinator : IDisposable
                                 : _account.GetEffectiveLocalDeviceName()));
                     string displayHeader = Tr("Session_WhoControllingWhomFmt", "{0} is controlling {1}", controllerWho,
                         hostWhom);
-                    if (!string.IsNullOrWhiteSpace(_signaling.ResolvedServerIp))
-                    {
-                        sigIp = _signaling.ResolvedServerIp;
-                    }
-
                     var launchArgs = new RemoteSessionLaunchArgs
                     {
                         Transport = transport,
                         SessionId = sessionId,
-                        TargetDeviceId = normalizedTarget,
+                        TargetDeviceId = recordTarget,
                         HostName = displayHeader,
                         TargetDeviceName = targetDeviceName,
                         TransportRoute = transportRoute,
@@ -1669,7 +1723,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     lock (_clientLock)
                     {
                         _activeClientSessionId = sessionId;
-                        _activeClientTargetId = normalizedTarget;
+                        _activeClientTargetId = recordTarget;
                         _peerEndedClientSession = false;
                         _activeClientSessionEstablished = false;
                         _activeClientDirectRoute = transportRoute != 4;
@@ -1704,7 +1758,7 @@ public sealed partial class P2PCoordinator : IDisposable
                             }
                             else
                             {
-                                await _signaling.SendSessionEndAsync(sessionId, normalizedTarget,
+                                await SendSessionEndForSessionAsync(sessionId, normalizedTarget,
                                     "Client closed before mutual confirmation", role: "client", failed: true);
                             }
                         }
@@ -1745,7 +1799,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 lock (_clientLock)
                 {
                     _activeClientSessionId = sessionId;
-                    _activeClientTargetId = normalizedTarget;
+                    _activeClientTargetId = recordTarget;
                     _peerEndedClientSession = false;
                     _activeClientSessionEstablished = false;
                     _activeClientDirectRoute = transportRoute != 4;
@@ -1776,7 +1830,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     }
                     else
                     {
-                        await _signaling.SendSessionEndAsync(sessionId, normalizedTarget,
+                        await SendSessionEndForSessionAsync(sessionId, normalizedTarget,
                             "Client closed before mutual confirmation", role: "client", failed: true);
                     }
                 }
@@ -1787,12 +1841,17 @@ public sealed partial class P2PCoordinator : IDisposable
             {
                 if (aesKey != null) CryptographicOperations.ZeroMemory(aesKey);
                 if (authTag != null) CryptographicOperations.ZeroMemory(authTag);
-                _signaling.ConnectChallengeReceived -= OnChallenge;
-                _signaling.ConnectAuthVerified -= OnAuthVerified;
-                _signaling.VersionCheckResultReceived -= OnVersionResult;
-                _signaling.BridgeReady -= OnBridgeReady;
-                _signaling.RelayFallbackReceived -= OnRelayFallback;
-                _signaling.ConnectRejected -= OnReject;
+                sig.ConnectChallengeReceived -= OnChallenge;
+                sig.ConnectAuthVerified -= OnAuthVerified;
+                sig.VersionCheckResultReceived -= OnVersionResult;
+                sig.BridgeReady -= OnBridgeReady;
+                sig.RelayFallbackReceived -= OnRelayFallback;
+                sig.ConnectRejected -= OnReject;
+                if (lanMode)
+                {
+                    sig.SessionEstablishedReceived -= OnSignalingSessionEstablished;
+                    sig.SessionEnded -= OnSignalingSessionEnded;
+                }
             }
         }
         catch (OperationCanceledException)
@@ -1808,7 +1867,7 @@ public sealed partial class P2PCoordinator : IDisposable
         {
             if (bridgeReadyReached && !launchedSessionHandledEnd)
             {
-                _ = _signaling.SendSessionEndAsync(sessionId, normalizedTarget,
+                _ = SendSessionEndForSessionAsync(sessionId, normalizedTarget,
                     "Client connection failed before session established", role: "client", failed: true);
             }
 
@@ -1887,9 +1946,14 @@ public sealed partial class P2PCoordinator : IDisposable
             }
 
             int activeClientsAfterDec = Interlocked.Decrement(ref _activeClientSessionCount);
-            if (activeClientsAfterDec == 0)
+            if (!lanMode && activeClientsAfterDec == 0)
             {
                 _ = _signaling.UpdateStatusAsync(_settings.Settings.AllowRemoteControl, _settings.Identity.DeviceName);
+            }
+
+            if (lanMode)
+            {
+                _lanChannels.TryRemove(sessionId, out _);
             }
 
             RemoteSessionStateChanged?.Invoke();
