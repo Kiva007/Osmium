@@ -41,6 +41,9 @@ class SessionConnectRequest {
     this.accessCode = '',
     this.sameAccount = false,
     this.viewOnly = false,
+    this.isLan = false,
+    this.lanHost = '',
+    this.lanPort = 47800,
   });
 
   final String targetDeviceId;
@@ -48,6 +51,13 @@ class SessionConnectRequest {
   final String accessCode;
   final bool sameAccount;
   final bool viewOnly;
+
+  /// 局域网直连请求：直连被控端 `lanHost:lanPort`（TCP 47800），
+  /// 不走云端信令、不要求登录.发现到的主机才有 targetDeviceId；
+  /// 手动输入 IP 时 targetDeviceId 可能为空.
+  final bool isLan;
+  final String lanHost;
+  final int lanPort;
 }
 
 /// Runs one FFI call that owns a native transport. Production defers it to a
@@ -361,11 +371,18 @@ class RemoteSessionController extends ChangeNotifier {
   Future<void> connect(SessionConnectRequest req, {required String ltoken}) =>
       _connect(req, ltoken: ltoken, captchaRetried: false, authRetried: false);
 
+  /// 局域网直连：与 [connect] 同一条握手/媒体路径，只是不要求登录、
+  /// 不等云端信令、不走 STUN/中继.调用方须把信令层换成
+  /// [LanSignalingClient]（构造控制器时传入）；云端流程不受影响.
+  Future<void> connectLan(SessionConnectRequest req) =>
+      _connect(req, ltoken: '', captchaRetried: false, lanMode: true);
+
   Future<void> _connect(
     SessionConnectRequest req, {
     required String ltoken,
     required bool captchaRetried,
     bool authRetried = false,
+    bool lanMode = false,
   }) async {
     if (_phase != SessionPhase.idle ||
         _transportHandle != null ||
@@ -378,7 +395,10 @@ class RemoteSessionController extends ChangeNotifier {
     }
 
     final epoch = ++_connectEpoch;
-    final relayOnly = _settings.relayOnly;
+    // 局域网模式强制直连：relayOnly 设置会被忽略（否则建传输层时
+    // 不绑 UDP 套接字、拿不到本机 LAN 候选，直连无从谈起），
+    // 且全程不切中继.
+    final relayOnly = lanMode ? false : _settings.relayOnly;
     _cancelling = false;
     _request = req;
     _hostName = req.targetDeviceName;
@@ -408,11 +428,16 @@ class RemoteSessionController extends ChangeNotifier {
     );
     if (aborted()) return;
     if (!ready || signaling.state != SignalingConnectionState.connected) {
-      _fail('信令服务未连接，请检查网络后重试');
+      _fail(
+        lanMode
+            ? '无法连接到局域网主机，请确认主机在线且在同一局域网'
+            : '信令服务未连接，请检查网络后重试',
+      );
       return;
     }
 
-    if (ltoken.trim().isEmpty) {
+    // 局域网模式不要求登录：跳过 ltoken 检查（connectLan 传空串）.
+    if (!lanMode && ltoken.trim().isEmpty) {
       if (!authRetried && refreshAuthToken != null) {
         await _retryAfterAuthRefresh(req, captchaRetried, epoch);
         return;
@@ -844,6 +869,13 @@ class RemoteSessionController extends ChangeNotifier {
 
       var usedRelay = false;
       if (!p2p.$1) {
+        if (lanMode) {
+          // 局域网没有中继可切：直连失败即本次连接失败.
+          if (!aborted()) {
+            _fail('局域网直连失败：未收到主机直连候选或打洞失败，请确认主机在线且在同一局域网');
+          }
+          return;
+        }
         if (!await switchToRelay()) {
           if (!aborted()) {
             _fail(skipDirectVideo ? '云端中继连接失败' : '直连与云端中继均失败');
@@ -890,7 +922,10 @@ class RemoteSessionController extends ChangeNotifier {
       var authOutcome = await authenticate(relay: usedRelay);
       if (aborted()) return;
 
-      if (authOutcome.$1 == 0 && !usedRelay && _relayAttempts == 0) {
+      if (!lanMode &&
+          authOutcome.$1 == 0 &&
+          !usedRelay &&
+          _relayAttempts == 0) {
         if (await switchToRelay()) {
           usedRelay = true;
           if (!aborted()) authOutcome = await authenticate(relay: true);
