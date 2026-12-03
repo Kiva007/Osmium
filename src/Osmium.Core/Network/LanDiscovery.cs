@@ -71,7 +71,7 @@ public sealed class LanDiscovery : IDisposable
     public void Start()
     {
         if (_disposed != 0 || _udp != null) return;
-        UdpClient udp;
+        UdpClient? udp = null;
         try
         {
             udp = new UdpClient();
@@ -83,7 +83,7 @@ public sealed class LanDiscovery : IDisposable
         {
             try
             {
-                udp.Dispose();
+                udp?.Dispose();
             }
             catch
             {

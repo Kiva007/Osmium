@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import '../core/constants/osmium_constants.dart';
+import '../../core/constants/osmium_constants.dart';
 
 /// 局域网直连的网络常量（与 Windows 端约定一致）.
 const int lanSignalingTcpPort = 47800;
@@ -188,7 +188,9 @@ class LanDiscovery {
             continue;
           }
           if (json['type'] != 'lan_host_announce' &&
-              json['type'] != 'lan_announce') continue;
+              json['type'] != 'lan_announce') {
+            continue;
+          }
           final info = LanHostInfo.fromJson(json, d.address);
           if (!info.allowRemote) continue;
           if (info.port < 1 || info.port > 65535) continue;
