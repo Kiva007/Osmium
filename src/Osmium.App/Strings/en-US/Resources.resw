@@ -987,4 +987,21 @@
   <data name="RemoteLock_DisconnectBtn" xml:space="preserve"><value>Disconnect</value></data>
   <data name="RemoteLock_ModeFull" xml:space="preserve"><value>Full Control</value></data>
   <data name="RemoteLock_ModeViewOnly" xml:space="preserve"><value>View Only</value></data>
+  <data name="Lan_Header" xml:space="preserve"><value>LAN Direct</value></data>
+  <data name="Lan_FixedCodeHint" xml:space="preserve"><value>LAN connections use only the access code (temporary or fixed code), never account login. For unattended use, enable the fixed code and make it strong.</value></data>
+  <data name="Lan_ManualAddress" xml:space="preserve"><value>Target address (IP:port)</value></data>
+  <data name="Lan_ManualAddressPlaceholder" xml:space="preserve"><value>e.g. 192.168.1.10:47800</value></data>
+  <data name="Lan_InvalidAddress" xml:space="preserve"><value>Enter a valid LAN address, e.g. 192.168.1.10:47800 (private addresses only)</value></data>
+  <data name="Lan_NoLocalAddress" xml:space="preserve"><value>No LAN address available on this computer</value></data>
+  <data name="Lan_LocalAddressFmt" xml:space="preserve"><value>This computer's LAN address: {0}</value></data>
+  <data name="Lan_NoDevices" xml:space="preserve"><value>No LAN devices found. Tap refresh or enter an IP:port directly.</value></data>
+  <data name="Lan_DisabledHint" xml:space="preserve"><value>LAN direct is disabled. Enable it in Settings &gt; Network first.</value></data>
+  <data name="Lan_TargetLabel" xml:space="preserve"><value>LAN target: {0}</value></data>
+  <data name="Set_LanEnabled" xml:space="preserve"><value>LAN direct</value></data>
+  <data name="Set_LanEnabledDesc" xml:space="preserve"><value>Connect directly to devices on your LAN without the cloud server</value></data>
+  <data name="Set_LanPort" xml:space="preserve"><value>LAN port</value></data>
+  <data name="Set_LanPortDesc" xml:space="preserve"><value>TCP port the LAN signaling server listens on, default 47800</value></data>
+  <data name="Set_LanAllowIncoming" xml:space="preserve"><value>Allow LAN connections</value></data>
+  <data name="Set_LanAllowIncomingDesc" xml:space="preserve"><value>When off, this computer rejects inbound LAN connections but can still connect out</value></data>
+  <data name="Set_LanFixedCodeHint" xml:space="preserve"><value>LAN uses only the access code (temporary or fixed code). For unattended use, enable the fixed code and make it strong; repeated failed attempts temporarily block the source IP.</value></data>
 </root>
