@@ -997,6 +997,8 @@
   <data name="Lan_NoDevices" xml:space="preserve"><value>No LAN devices found. Tap refresh or enter an IP:port directly.</value></data>
   <data name="Lan_DisabledHint" xml:space="preserve"><value>LAN direct is disabled. Enable it in Settings &gt; Network first.</value></data>
   <data name="Lan_TargetLabel" xml:space="preserve"><value>LAN target: {0}</value></data>
+  <data name="Lan_RememberCode" xml:space="preserve"><value>Remember access code</value></data>
+  <data name="Lan_DirectFailed" xml:space="preserve"><value>LAN direct connection failed: the two devices could not establish a direct channel. Check that Windows Firewall allows Osmium's UDP traffic.</value></data>
   <data name="Set_LanEnabled" xml:space="preserve"><value>LAN direct</value></data>
   <data name="Set_LanEnabledDesc" xml:space="preserve"><value>Connect directly to devices on your LAN without the cloud server</value></data>
   <data name="Set_LanPort" xml:space="preserve"><value>LAN port</value></data>

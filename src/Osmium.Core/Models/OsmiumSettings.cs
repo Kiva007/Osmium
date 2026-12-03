@@ -117,6 +117,7 @@ public sealed class RemoteSessionProfile
     public bool FileTransfer { get; set; }
     public int DisplayIndex { get; set; } = -1;
     public bool PrivacyScreen { get; set; }
+    public string LanAccessCode { get; set; } = string.Empty;
 }
 
 public sealed class OsmiumSettings

@@ -650,6 +650,17 @@ compatible = IsVersionSupported(clientVersion)
 - 局域网模式：**不传 STUN 地址**，调用时 `stunHost = null`、`stunPort = 0`
   （与云端 `RelayOnly` 模式下 `GetStunEndpoint` 返回 `(null, 0)` 的做法一致，
   见 `HostSession.cs:188-190`）；传输只绑定本地 UDP 端口、只产生 `host` 候选。
+- **实测发现的原生层 bug（2026-12-04，已修）**：旧版 `Osmium_CreateTransport`
+  在 `stunHost == null && stunPort == 0` 时直接返回 `candidates = "[]"`，
+  根本不绑 socket、不枚举本机地址。后果是双方 `bridge_candidates` 都是 `"[]"`，
+  控制端 `skipDirectVideo` 为真、打洞整个跳过，进而 fallback 云端中继失败
+  （局域网无 relay token，报错“云端中继连接失败”）。
+  修复：删掉该特判，任何情况下都走 `InitializeAndProbeStun`；
+  该函数在无 STUN 时只绑 socket、枚举本机网卡产出 `lan4`（tier 1）与
+  `loopback` 候选，跳过全部 STUN 探测（包括三个 fallback STUN，不做 DNS、不发包、
+  不等待）；有 STUN 时（云端路径）行为与原来完全一致。
+  `ConnectPeer` 不用改：它对所有 tier 的候选从 t=0 就一起打洞，`lan4` 候选
+  会被优先尝试。
 - `EnableEncryption` 与云端一致：默认 `true`（`OsmiumSettings.cs:149-153`）；
   双方不一致即 `ENCRYPTION_MISMATCH`，不得在 LAN 下放宽。
 
@@ -680,6 +691,14 @@ compatible = IsVersionSupported(clientVersion)
 - **局域网模式禁止该路径**：直连失败（`punchOk == 0` 且 2 次尝试用完）
   即返回失败，不得发送 `relay_fallback`，不得连接任何中继；
   控制端提示“局域网直连失败”，被控端释放会话位。
+- 鉴权阶段同样禁止中继重试：视频鉴权失败后局域网下不再切中继重验，
+  直接按鉴权失败返回。
+- 局域网直连失败的提示文案为 `Lan_DirectFailed`：
+  “局域网直连失败：双方没能建立直连通道，请检查 Windows 防火墙是否放行
+  Osmium 的 UDP 流量”——媒体 UDP 走原生传输绑的临时端口，安装包目前没有
+  放行防火墙的规则（`Osmium.Installer/`、`scripts/`、`.github/workflows/`
+  中无 `firewall`/`netsh` 相关内容，2026-12-04 核实），防火墙默认拦入站
+  UDP 时打洞仍可能被拦，实测前须手动放行。
 - 同理，音频直连失败时 LAN 下不发 `relay_fallback`（`channel="audio"`），
   音频失败不影响视频（云端已有“音频失败视频不受影响”的隔离逻辑，
   `P2PCoordinator.cs:1260` 注释）。

@@ -560,7 +560,11 @@ public sealed partial class P2PCoordinator : IDisposable
                                 }
 
                                 bool aReady = aPunchOk != 0;
-                                if (!aReady && !audioCt.IsCancellationRequested)
+                                if (lanMode && !aReady && !audioCt.IsCancellationRequested)
+                                {
+                                    _log.Warn("LAN mode: independent audio direct connection failed, skipping Cloud Relay fallback (video unaffected)");
+                                }
+                                else if (!aReady && !audioCt.IsCancellationRequested)
                                 {
                                     try
                                     {
@@ -767,6 +771,12 @@ public sealed partial class P2PCoordinator : IDisposable
 
                     if (punchOk == 0)
                     {
+                        if (lanMode)
+                        {
+                            _log.Warn($"LAN mode: direct connection failed for {args.ClientDeviceId}, skipping Cloud Relay fallback");
+                            return;
+                        }
+
                         if (!await SwitchHostToCloudRelayAsync())
                         {
                             _log.Warn(skipDirectVideo
@@ -796,7 +806,7 @@ public sealed partial class P2PCoordinator : IDisposable
                         hostAuthTimeoutMs,
                         out negotiatedProfile);
 
-                    if (authOk != 1 && transportRoute != 4)
+                    if (authOk != 1 && transportRoute != 4 && !lanMode)
                     {
                         if (await SwitchHostToCloudRelayAsync())
                         {

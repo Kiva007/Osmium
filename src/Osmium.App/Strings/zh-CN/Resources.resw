@@ -997,6 +997,8 @@
   <data name="Lan_NoDevices" xml:space="preserve"><value>未发现局域网内的设备，点击刷新重试，或直接输入 IP:端口</value></data>
   <data name="Lan_DisabledHint" xml:space="preserve"><value>局域网直连未开启，请先在“设置 &gt; 网络”中开启</value></data>
   <data name="Lan_TargetLabel" xml:space="preserve"><value>局域网目标：{0}</value></data>
+  <data name="Lan_RememberCode" xml:space="preserve"><value>记住访问码</value></data>
+  <data name="Lan_DirectFailed" xml:space="preserve"><value>局域网直连失败：双方没能建立直连通道，请检查 Windows 防火墙是否放行 Osmium 的 UDP 流量</value></data>
   <data name="Set_LanEnabled" xml:space="preserve"><value>局域网直连</value></data>
   <data name="Set_LanEnabledDesc" xml:space="preserve"><value>开启后可在局域网内直连其他设备，无需云端服务器</value></data>
   <data name="Set_LanPort" xml:space="preserve"><value>局域网端口</value></data>

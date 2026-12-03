@@ -885,6 +885,10 @@ public sealed partial class RemoteSessionWindow : Window
     private void SaveSessionProfile()
     {
         if (string.IsNullOrWhiteSpace(_launchArgs.TargetDeviceId)) return;
+        // Preserve the saved LAN access code: a fresh profile would otherwise
+        // wipe the code remembered from the connect page.
+        string savedLanCode = App.Engine.SettingsService.GetSessionProfile(_launchArgs.TargetDeviceId)?.LanAccessCode
+            ?? string.Empty;
         App.Engine.SettingsService.SaveSessionProfile(_launchArgs.TargetDeviceId, new RemoteSessionProfile
         {
             TargetWidth = _targetCustomWidth,
@@ -903,7 +907,8 @@ public sealed partial class RemoteSessionWindow : Window
             SharedClipboard = _sharedClipboardEnabled,
             FileTransfer = _fileTransferEnabled,
             DisplayIndex = _displayIndex,
-            PrivacyScreen = _privacyScreenWanted
+            PrivacyScreen = _privacyScreenWanted,
+            LanAccessCode = savedLanCode
         });
     }
 

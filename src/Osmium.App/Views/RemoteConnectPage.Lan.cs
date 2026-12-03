@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Osmium.App.Services;
+using Osmium.Core.Models;
 using Osmium.Core.Network;
 using Windows.System;
 
@@ -72,16 +73,97 @@ public sealed partial class RemoteConnectPage : Page
     {
         if (LanDevicesList.SelectedItem is LanAnnouncement ann)
         {
-            _selectedLanDevice = ann;
-            var local = LanNetwork.GetLocalLanAddresses();
-            string address = ann.BestAddress(local) ?? ann.IpAddresses.FirstOrDefault() ?? string.Empty;
-            if (!string.IsNullOrEmpty(address))
-            {
-                LanManualAddressBox.Text = $"{address}:{ann.Port}";
-            }
-
+            FillLanDeviceTarget(ann);
             LanManualAccessCodeBox.Focus(FocusState.Programmatic);
         }
+    }
+
+    private void LanDevicesList_ItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (_isConnecting)
+        {
+            return;
+        }
+
+        // Use the clicked item from the event args, not SelectedItem: refreshing
+        // the list re-sets ItemsSource and may clear the selection first.
+        if (e.ClickedItem is not LanAnnouncement ann)
+        {
+            return;
+        }
+
+        string savedCode = FillLanDeviceTarget(ann);
+        if (!string.IsNullOrEmpty(savedCode))
+        {
+            _ = StartLanConnectAsync();
+        }
+        else
+        {
+            LanManualAccessCodeBox.Focus(FocusState.Programmatic);
+        }
+    }
+
+    /// <summary>
+    /// Fills the target address for a discovered host and refills its remembered
+    /// access code, if any. Returns the remembered code (empty when none is stored).
+    /// </summary>
+    private string FillLanDeviceTarget(LanAnnouncement ann)
+    {
+        _selectedLanDevice = ann;
+        var local = LanNetwork.GetLocalLanAddresses();
+        string address = ann.BestAddress(local) ?? ann.IpAddresses.FirstOrDefault() ?? string.Empty;
+        if (!string.IsNullOrEmpty(address))
+        {
+            LanManualAddressBox.Text = $"{address}:{ann.Port}";
+        }
+
+        string savedCode = App.Engine.SettingsService.GetSessionProfile(ann.DeviceId)?.LanAccessCode ?? string.Empty;
+        if (!string.IsNullOrEmpty(savedCode))
+        {
+            LanManualAccessCodeBox.Password = savedCode;
+        }
+
+        return savedCode;
+    }
+
+    /// <summary>
+    /// Persists (or clears) the remembered LAN access code for the connected host.
+    /// Only hosts picked from discovery carry a deviceId; manual-IP entries are
+    /// never stored because there is no host key to attach the code to.
+    /// </summary>
+    private void SaveLanAccessCodeIfNeeded(string? deviceId, string code)
+    {
+        if (string.IsNullOrEmpty(deviceId))
+        {
+            return;
+        }
+
+        var settings = App.Engine.SettingsService;
+        var profile = settings.GetSessionProfile(deviceId);
+        string newCode = LanRememberCodeCheckBox.IsChecked == true ? code : string.Empty;
+        if (profile != null && profile.LanAccessCode == newCode)
+        {
+            return;
+        }
+
+        profile ??= new RemoteSessionProfile
+        {
+            // Seed from the global settings so a code-only profile does not change
+            // what P2PCoordinator reads from it on the next connect: it falls back
+            // to globals only when the profile is null (or a numeric field is 0),
+            // while a stored 0/false would otherwise override the global value.
+            TargetWidth = settings.Settings.TargetWidth,
+            TargetHeight = settings.Settings.TargetHeight,
+            Fps = settings.Settings.Fps,
+            BitrateKbps = settings.Settings.BitrateKbps,
+            EnableHdr = settings.Settings.EnableHdr,
+            EnableYuv444 = settings.Settings.EnableYuv444,
+            EnableVsync = settings.Settings.EnableVsync,
+            MouseMode = settings.Settings.PreferredMouseMode,
+            LocalMicDeviceId = settings.Settings.PreferredLocalMicDeviceId
+        };
+        profile.LanAccessCode = newCode;
+        settings.SaveSessionProfile(deviceId, profile);
     }
 
     private async void LanRefreshButton_Click(object sender, RoutedEventArgs e)
@@ -156,6 +238,10 @@ public sealed partial class RemoteConnectPage : Page
                 if (!okImmediate)
                 {
                     await ShowErrorDialogAsync(msgImmediate);
+                }
+                else
+                {
+                    SaveLanAccessCodeIfNeeded(deviceId, code);
                 }
 
                 return;
@@ -277,6 +363,11 @@ public sealed partial class RemoteConnectPage : Page
                 }
                 else
                 {
+                    if (ok)
+                    {
+                        SaveLanAccessCodeIfNeeded(deviceId, code);
+                    }
+
                     closedForStream = true;
                     dlg.Hide();
                     await dialogTask;
@@ -290,6 +381,10 @@ public sealed partial class RemoteConnectPage : Page
                 if (!ok && !userCanceled)
                 {
                     await ShowErrorDialogAsync(msg);
+                }
+                else if (ok)
+                {
+                    SaveLanAccessCodeIfNeeded(deviceId, code);
                 }
             }
         }

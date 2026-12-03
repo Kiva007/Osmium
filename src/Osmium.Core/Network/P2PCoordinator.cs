@@ -1326,7 +1326,11 @@ public sealed partial class P2PCoordinator : IDisposable
                             }
 
                             bool audioReady = audioPunchOk != 0;
-                            if (!audioReady && !audioCt.IsCancellationRequested)
+                            if (lanMode && !audioReady && !audioCt.IsCancellationRequested)
+                            {
+                                _log.Info("LAN mode: independent audio direct connection failed, skipping Cloud Relay fallback (video unaffected)");
+                            }
+                            else if (!audioReady && !audioCt.IsCancellationRequested)
                             {
                                 try
                                 {
@@ -1522,6 +1526,11 @@ public sealed partial class P2PCoordinator : IDisposable
 
                 if (punchOk == 0)
                 {
+                    if (lanMode)
+                    {
+                        return (false, Tr("Lan_DirectFailed", "LAN direct connection failed: the two devices could not establish a direct channel. Check that Windows Firewall allows Osmium's UDP traffic."));
+                    }
+
                     if (!await SwitchToCloudRelayAsync())
                     {
                         return (false, skipDirectVideo
@@ -1596,7 +1605,7 @@ public sealed partial class P2PCoordinator : IDisposable
                         () => NativeMethods.Osmium_AuthenticateClient(transport, authTag, in clientCfg, authTimeoutMs),
                         ct);
 
-                    if (authRes == 0 && transportRoute != 4)
+                    if (authRes == 0 && transportRoute != 4 && !lanMode)
                     {
                         if (await SwitchToCloudRelayAsync())
                         {

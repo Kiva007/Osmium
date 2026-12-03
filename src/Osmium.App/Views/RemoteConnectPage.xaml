@@ -343,7 +343,9 @@
 
                     <ListView x:Name="LanDevicesList"
                               SelectionMode="Single"
+                              IsItemClickEnabled="True"
                               MaxHeight="180"
+                              ItemClick="LanDevicesList_ItemClick"
                               SelectionChanged="LanDevicesList_SelectionChanged">
                         <ListView.ItemTemplate>
                             <DataTemplate x:DataType="network:LanAnnouncement">
@@ -417,6 +419,10 @@
                                 VerticalAlignment="Bottom"
                                 Click="LanConnectButton_Click" />
                     </Grid>
+
+                    <CheckBox x:Name="LanRememberCodeCheckBox"
+                              IsChecked="True"
+                              FontSize="12" />
                 </StackPanel>
             </Border>
         </StackPanel>

@@ -436,9 +436,15 @@ namespace osmium
             }
             stunTargets.push_back({h, p, false});
         };
-        addFallbackStun("stun.miwifi.com", 3478);
-        addFallbackStun("stun.qq.com", 3478);
-        addFallbackStun("stun.l.google.com", 19302);
+        // Fallback STUN servers only make sense when a primary STUN was given.
+        // With no STUN (LAN / relay-only mode) stunTargets stays empty and the
+        // probe section below is skipped entirely: no DNS, no STUN packets.
+        if (stunHost && *stunHost && stunPort > 0)
+        {
+            addFallbackStun("stun.miwifi.com", 3478);
+            addFallbackStun("stun.qq.com", 3478);
+            addFallbackStun("stun.l.google.com", 19302);
+        }
 
         uint8_t osmReq[16]{};
         uint64_t reqId = NowMicros();
@@ -614,6 +620,11 @@ namespace osmium
             }
         };
 
+        // With no STUN targets (LAN / relay-only mode) skip the whole probe:
+        // no DNS resolution, no STUN packets, no waiting on waitStunReply.
+        // Local lan4 / loopback candidates are still emitted below.
+        if (!stunTargets.empty())
+        {
         const uint64_t stunStartMs = NowMillis();
         const uint64_t totalStunDeadline = stunStartMs + 950ULL;
         if (!stunTargets.empty() && ResolveIPv4(stunTargets[0].host.c_str(), stunTargets[0].port, stunTargets[0].addr4))
@@ -693,6 +704,7 @@ namespace osmium
                          natpunch::NatKindName(m_LocalNat.kind), m_LocalNat.delta, m_LocalNat.basePort,
                          natObs.size());
         }
+        } // if (!stunTargets.empty())
 
         {
             CandidateEndpoint loopback;

@@ -207,6 +207,7 @@ public sealed partial class RemoteConnectPage : Page
         LanManualCodeLabel.Text = LocalizationService.GetString("Assist_PartnerCode");
         LanManualAccessCodeBox.PlaceholderText = LocalizationService.GetString("Assist_PartnerCodePlaceholder");
         LanConnectButton.Content = LocalizationService.GetString("Assist_ConnectBtn");
+        LanRememberCodeCheckBox.Content = LocalizationService.GetString("Lan_RememberCode");
         RefreshLanLocalAddress();
         RefreshLanDevicesList();
 
