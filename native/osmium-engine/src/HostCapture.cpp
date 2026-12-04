@@ -757,6 +757,11 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         m_InitialHdrTimeouts = 0;
         m_ConsecutiveDuplFailures = 0;
         m_GdiFallbackUntilMs = 0;
+        // [FIXES-V5-LOCKSCREEN] Drop the last attempt's verdict with the session.
+        m_DuplicateOutput1Attempted.store(false, std::memory_order_relaxed);
+        m_DuplicateOutput1Hr.store(0, std::memory_order_relaxed);
+        m_DuplicateOutputAttempted.store(false, std::memory_order_relaxed);
+        m_DuplicateOutputHr.store(0, std::memory_order_relaxed);
         // [COMMIT-1] A later Initialize() starts from a clean recovery baseline.
         DxgiRecoveryReset();
         // [FIXES-V5] A later Initialize() starts from a clean timing baseline
@@ -1393,6 +1398,12 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
     {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         ReleaseD3DResources();
+        // [FIXES-V5-LOCKSCREEN] Fresh attempt, fresh verdict: a previous
+        // attempt's HRESULTs must not survive into this one.
+        m_DuplicateOutput1Attempted.store(false, std::memory_order_relaxed);
+        m_DuplicateOutput1Hr.store(0, std::memory_order_relaxed);
+        m_DuplicateOutputAttempted.store(false, std::memory_order_relaxed);
+        m_DuplicateOutputHr.store(0, std::memory_order_relaxed);
 
         ComPtr<IDXGIFactory1> factory;
         // [COMMIT-1] Level 1: every InitDuplication failure now logs why, so the
@@ -1535,6 +1546,10 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                 hr = output5->DuplicateOutput1(m_Device.Get(), 0, ARRAYSIZE(kSdrCaptureFormats), kSdrCaptureFormats,
                                                &m_Duplication);
             }
+            // [FIXES-V5-LOCKSCREEN] Record this interface's verdict, success or
+            // failure, for IsDesktopAccessDenied().
+            m_DuplicateOutput1Attempted.store(true, std::memory_order_relaxed);
+            m_DuplicateOutput1Hr.store(static_cast<int32_t>(hr), std::memory_order_relaxed);
             // [COMMIT-1] Level 1: DuplicateOutput1 failed (hr). This alone does NOT
             // mean "already on GDI" -- the legacy DXGI DuplicateOutput below is tried
             // next, and the confirmed switch to GDI is logged separately (level 2)
@@ -1570,6 +1585,10 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                 return false;
             }
             hr = output1->DuplicateOutput(m_Device.Get(), &m_Duplication);
+            // [FIXES-V5-LOCKSCREEN] Record this interface's verdict, success or
+            // failure, for IsDesktopAccessDenied().
+            m_DuplicateOutputAttempted.store(true, std::memory_order_relaxed);
+            m_DuplicateOutputHr.store(static_cast<int32_t>(hr), std::memory_order_relaxed);
             if (FAILED(hr))
             {
                 char adapterText[96];
@@ -1582,6 +1601,20 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                 OSM_LOG_WARN("legacy DXGI DuplicateOutput failed (hr=0x%08X); DXGI duplication unavailable for this attempt (%s, %s)",
                              hr, adapterText, modeText);
             }
+        }
+        // [FIXES-V5-LOCKSCREEN] Both duplication entry points refused access:
+        // Windows reports exactly this when the session is locked (or the
+        // secure desktop is showing). Log it once, explicitly, so the host
+        // log names the lock instead of leaving two bare HRESULT lines for
+        // the reader to correlate. Capture keeps falling back to GDI below
+        // (the caller's backoff/retry behaviour is unchanged); the verdict
+        // itself is only consumed by IsDesktopAccessDenied().
+        if (m_DuplicateOutput1Attempted.load(std::memory_order_relaxed) &&
+            m_DuplicateOutput1Hr.load(std::memory_order_relaxed) == static_cast<int32_t>(E_ACCESSDENIED) &&
+            m_DuplicateOutputAttempted.load(std::memory_order_relaxed) &&
+            m_DuplicateOutputHr.load(std::memory_order_relaxed) == static_cast<int32_t>(E_ACCESSDENIED))
+        {
+            OSM_LOG_WARN("DXGI duplication denied on both interfaces (DuplicateOutput1 hr=0x80070005, legacy DuplicateOutput hr=0x80070005); desktop access denied, likely locked -- no DXGI frames until unlocked");
         }
         if (FAILED(hr))
         {
@@ -1634,6 +1667,31 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                      m_Width, m_Height, static_cast<int>(m_OutputColorSpace), m_OutputIsHdr ? 1 : 0, m_SdrWhiteScale,
                      adapterText);
         return true;
+    }
+
+    bool HostCapture::IsDesktopAccessDenied() const
+    {
+        // Both interfaces must have been attempted in the latest
+        // InitDuplication() run and both must have refused with
+        // E_ACCESSDENIED. Any other combination -- one interface never
+        // attempted, one succeeded, a different HRESULT (driver failure,
+        // mode change, D3D device loss) -- is not a lock verdict.
+        // The session-locked check is the third conjunct: it keeps a
+        // non-locked denial from being reported as a locked host.
+        // Residual gap, see MANIFEST: IsSessionLocked() also reports
+        // true while a UAC consent prompt is showing (Winlogon
+        // fallback), so that case still reads as "locked" here; the
+        // user-visible text stays valid in the sense that the desktop
+        // cannot be captured until the prompt is gone, but the word
+        // "locked" is imprecise for it.
+        if (!m_DuplicateOutput1Attempted.load(std::memory_order_relaxed) ||
+            m_DuplicateOutput1Hr.load(std::memory_order_relaxed) != static_cast<int32_t>(E_ACCESSDENIED) ||
+            !m_DuplicateOutputAttempted.load(std::memory_order_relaxed) ||
+            m_DuplicateOutputHr.load(std::memory_order_relaxed) != static_cast<int32_t>(E_ACCESSDENIED))
+        {
+            return false;
+        }
+        return HostSystemAgent::IsSessionLocked();
     }
 
     bool HostCapture::PrepareNv12Conversion(int sourceWidth, int sourceHeight)

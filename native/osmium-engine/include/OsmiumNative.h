@@ -301,6 +301,10 @@ OSMIUM_API int32_t Osmium_StartHostSession(
     void** outHostHandle);
 
 OSMIUM_API void Osmium_StopHostSession(void* hostHandle);
+// [FIXES-V5-LOCKSCREEN] 1 when the host's latest DXGI duplication attempt was
+// refused with E_ACCESSDENIED on both interfaces while the session is locked,
+// else 0. See HostCapture::IsDesktopAccessDenied.
+OSMIUM_API int32_t Osmium_HostCaptureDesktopAccessDenied(void* hostHandle);
 OSMIUM_API int32_t Osmium_AttachHostAudioTransport(void* hostHandle, void* audioTransport);
 OSMIUM_API void Osmium_HostAllowPrivacyScreen(void* hostHandle, const wchar_t* wallpaperPath);
 OSMIUM_API int32_t Osmium_HostSendAuxData(void* hostHandle, const uint8_t* data, int32_t length);

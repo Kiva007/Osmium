@@ -50,6 +50,17 @@ namespace osmium
         bool CaptureNextFrame(CapturedFrame& outFrame, int initialWaitMs, bool preferPqHdr = false,
                               const std::atomic<bool>* privacyScreenActive = nullptr);
         bool HasDesktopDuplication() const { return m_Duplication != nullptr; }
+        // [FIXES-V5-LOCKSCREEN] True when the desktop cannot be captured
+        // because access is denied: both DXGI duplication entry points
+        // (DuplicateOutput1 and legacy DuplicateOutput) failed with
+        // E_ACCESSDENIED in the latest InitDuplication() attempt AND the
+        // session is locked. The two HRESULTs are recorded per attempt by
+        // InitDuplication() (see HostCapture.cpp); a single failed interface,
+        // a different HRESULT, or an unlocked session never yields true, so
+        // other capture failures are not misreported as a locked host.
+        // Thread-safe: the fields are atomics, written by the capture thread
+        // and read by the confirm watchdog via Osmium_HostCaptureDesktopAccessDenied.
+        bool IsDesktopAccessDenied() const;
         void RefreshOutputHdrState();
 
         int GetDisplayIndex() const { return m_DisplayIndex; }
@@ -102,6 +113,16 @@ namespace osmium
         uint64_t m_LastDxgiFrameOrGdiProbeMs = 0;
         uint32_t m_InitialHdrTimeouts = 0;
         uint32_t m_ConsecutiveDuplFailures = 0;
+        // [FIXES-V5-LOCKSCREEN] Last DuplicateOutput attempt, per interface.
+        // Reset at the start of every InitDuplication() attempt; "attempted"
+        // stays false when the interface was never reached (e.g. no
+        // IDXGIOutput5, or an earlier factory/D3D failure), so a stale
+        // E_ACCESSDENIED from an older attempt can never leak into a later
+        // session state.
+        std::atomic<bool> m_DuplicateOutput1Attempted{false};
+        std::atomic<int32_t> m_DuplicateOutput1Hr{0};
+        std::atomic<bool> m_DuplicateOutputAttempted{false};
+        std::atomic<int32_t> m_DuplicateOutputHr{0};
         // [PATCH] 连续多少次 AcquireNextFrame 没等到新帧；用来把等待窗口自适应放大。
         uint32_t m_TimeoutsSinceFrame = 0;
         // [PATCH] 诊断计数：每 2 秒打一次，用来判断 duplication 到底是"没帧"还是"被判成没变化"。

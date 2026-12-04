@@ -284,6 +284,7 @@
   <data name="Conn_AuthTimeout" xml:space="preserve"><value>Verification timed out</value></data>
   <data name="Conn_Starting" xml:space="preserve"><value>Verified, starting remote desktop...</value></data>
   <data name="Conn_SessionEnded" xml:space="preserve"><value>Session ended</value></data>
+  <data name="Conn_HostLockedNoCapture" xml:space="preserve"><value>The host is locked, so nothing can be captured right now. Please unlock it and reconnect.</value></data>
   <data name="Conn_Timeout" xml:space="preserve"><value>Connection timed out or canceled</value></data>
   <data name="Tab_CaptureSecurity" xml:space="preserve"><value>Capture &amp; Security</value></data>
   <data name="Assist_ConnectingTitle" xml:space="preserve"><value>Connecting to Remote Device</value></data>

@@ -4761,6 +4761,19 @@ OSMIUM_API void Osmium_StopHostSession(void* hostHandle)
     }
 }
 
+// [FIXES-V5-LOCKSCREEN] Lock verdict for the host confirm watchdog: 1 when
+// the latest DXGI duplication attempt was refused with E_ACCESSDENIED on
+// both interfaces while the session is locked (see
+// HostCapture::IsDesktopAccessDenied), else 0. Read-only query: it never
+// touches the video/encode pipeline, the session lifetime, or any
+// transport. Returns 0 for a null handle.
+OSMIUM_API int32_t Osmium_HostCaptureDesktopAccessDenied(void* hostHandle)
+{
+    if (!hostHandle) return 0;
+    auto* ctx = static_cast<HostSessionContext*>(hostHandle);
+    return ctx->capture.IsDesktopAccessDenied() ? 1 : 0;
+}
+
 OSMIUM_API void Osmium_HostAllowPrivacyScreen(void* hostHandle, const wchar_t* wallpaperPath)
 {
     if (!hostHandle) return;

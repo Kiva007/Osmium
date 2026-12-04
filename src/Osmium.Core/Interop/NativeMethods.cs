@@ -499,6 +499,13 @@ public static class NativeMethods
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void Osmium_StopHostSession(IntPtr hostHandle);
 
+    // [FIXES-V5-LOCKSCREEN] 1 when the host's latest DXGI duplication attempt
+    // was refused with E_ACCESSDENIED on both interfaces while the session
+    // is locked, else 0. New in the native engine alongside this fix; callers
+    // must tolerate EntryPointNotFoundException from an older engine DLL.
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int Osmium_HostCaptureDesktopAccessDenied(IntPtr hostHandle);
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int Osmium_AttachHostAudioTransport(IntPtr hostHandle, IntPtr audioTransport);
 

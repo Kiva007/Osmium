@@ -1210,12 +1210,67 @@ public sealed partial class P2PCoordinator : IDisposable
                             double waitedSeconds =
                                 (Environment.TickCount64 - hostStartedTickMs) / 1000.0;
                             long encodedFrames = Interlocked.Read(ref _lastHostEncodedFrames);
+                            // [FIXES-V5-LOCKSCREEN] Locked host, zero frames: ask the
+                            // native capture layer whether both DXGI interfaces
+                            // were refused with E_ACCESSDENIED while the session
+                            // is locked. Zero encoded frames alone proves
+                            // nothing (encoder / display failures look the
+                            // same from here), so the native verdict is the
+                            // whole discriminator. The query runs before
+                            // StopHostSession destroys the native handle, and
+                            // only on the zero-frame branch. The read lock
+                            // below is the same barrier StopHostSession uses
+                            // (it takes the write lock before destroying the
+                            // handle): while this read lock is held the
+                            // handle cannot be freed, and the re-check
+                            // inside it drops the query if another path
+                            // already stopped the session. An older engine
+                            // DLL without the export falls back to the
+                            // generic timeout reason, exactly as before.
+                            bool hostLockedNoCapture = false;
+                            if (encodedFrames == 0)
+                            {
+                                _hostNativeHandleLock.EnterReadLock();
+                                try
+                                {
+                                    bool stillActive;
+                                    lock (_hostLock)
+                                    {
+                                        stillActive = hostHandle != IntPtr.Zero &&
+                                            _activeHostHandle == hostHandle;
+                                    }
+
+                                    if (stillActive)
+                                    {
+                                        try
+                                        {
+                                            hostLockedNoCapture =
+                                                NativeMethods.Osmium_HostCaptureDesktopAccessDenied(hostHandle) != 0;
+                                        }
+                                        catch (EntryPointNotFoundException)
+                                        {
+                                            _log.Warn("Host capture lock query unavailable in the installed native engine; using generic timeout reason");
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    _hostNativeHandleLock.ExitReadLock();
+                                }
+                            }
+
+                            string endReason = hostLockedNoCapture
+                                ? HostLockedNoCaptureReason
+                                : "Mutual confirmation timed out";
                             _log.Warn(
                                 $"Host session {confirmSid} [{confirmBranch}] timed out waiting for controller mutual confirmation " +
                                 $"after {waitedSeconds:F1}s (encoded frames: {encodedFrames}, " +
                                 $"route: {activeInfo.TransportRoute}, endpoint: {activeInfo.ActiveEndpoint}, " +
-                                $"peer: {args.ClientDeviceId})");
-                            StopHostSession(notifyPeer: true, notifyEndedReason: "Mutual confirmation timed out");
+                                $"peer: {args.ClientDeviceId})" +
+                                (hostLockedNoCapture
+                                    ? " -- host desktop locked, no frames captured (both DXGI interfaces E_ACCESSDENIED)"
+                                    : string.Empty));
+                            StopHostSession(notifyPeer: true, notifyEndedReason: endReason);
                         }
                     }
                     catch (OperationCanceledException)
@@ -1469,12 +1524,18 @@ public sealed partial class P2PCoordinator : IDisposable
             if (matchesClient)
             {
                 _peerEndedClientSession = true;
+                // [FIXES-V5-LOCKSCREEN] Raw reason, kept for the connect
+                // return path (see ConnectToRemoteAsync); the display
+                // mapping happens in MapPeerEndedReason.
+                _lastPeerEndedReason = reason;
             }
         }
 
         if (matchesClient)
         {
-            string endReason = string.IsNullOrWhiteSpace(reason) ? "Host ended the session" : reason;
+            // [FIXES-V5-LOCKSCREEN] Hand subscribers the mapped display
+            // text, never the raw HOST_LOCKED_NO_CAPTURE code.
+            string endReason = MapPeerEndedReason(reason);
             _log.Info($"Host signaled session_end ({sessionId}): {endReason}");
             ClientSessionEnded?.Invoke(endReason);
         }

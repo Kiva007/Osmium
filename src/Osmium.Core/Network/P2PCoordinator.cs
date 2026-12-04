@@ -404,11 +404,22 @@ public sealed partial class P2PCoordinator : IDisposable
     // whether the capture pipeline ever produced a frame (commit-3 diagnostics).
     private long _lastHostEncodedFrames;
 
+    // [FIXES-V5-LOCKSCREEN] session_end reason code the host sends when its
+    // 15s confirm watchdog fires with zero encoded frames and the native
+    // capture layer reports both DXGI interfaces E_ACCESSDENIED on a locked
+    // session. A code, not display text: the controller maps it to the
+    // localized message (MapPeerEndedReason) before showing it, so the wire
+    // format never carries user-facing wording. The existing reason channel
+    // (ISessionSignaling.SendSessionEndAsync reason) is reused unchanged --
+    // no new message type, no protocol change.
+    private const string HostLockedNoCaptureReason = "HOST_LOCKED_NO_CAPTURE";
+
     private readonly object _clientLock = new();
     private string? _activeClientSessionId;
     private bool _activeClientLanMode;
     private string? _activeClientTargetId;
     private bool _peerEndedClientSession;
+    private string? _lastPeerEndedReason;
     private bool _activeClientSessionEstablished;
     private bool _activeClientDirectRoute;
     private int _activeClientSessionCount;
@@ -460,6 +471,22 @@ public sealed partial class P2PCoordinator : IDisposable
     {
         get;
         set;
+    }
+
+    // [FIXES-V5-LOCKSCREEN] Maps a peer session_end reason to display text.
+    // Only the lock code is translated; every other reason passes through
+    // verbatim, so established behaviour for all other end reasons is
+    // unchanged. The empty-reason default below is the pre-existing text
+    // from OnSignalingSessionEnded, moved here so both call sites share it.
+    private string MapPeerEndedReason(string? reason)
+    {
+        if (string.Equals(reason, HostLockedNoCaptureReason, StringComparison.Ordinal))
+        {
+            return Tr("Conn_HostLockedNoCapture",
+                "The host is locked, so nothing can be captured right now. Please unlock it and reconnect.");
+        }
+
+        return string.IsNullOrWhiteSpace(reason) ? "Host ended the session" : reason;
     }
 
     private string Tr(string key, string fallback, params object[] args)
@@ -1810,6 +1837,7 @@ public sealed partial class P2PCoordinator : IDisposable
                         _activeClientLanMode = lanMode;
                         _activeClientTargetId = recordTarget;
                         _peerEndedClientSession = false;
+                        _lastPeerEndedReason = null;
                         _activeClientSessionEstablished = false;
                         _activeClientDirectRoute = transportRoute != 4;
                     }
@@ -1823,15 +1851,18 @@ public sealed partial class P2PCoordinator : IDisposable
                     {
                         launchedSessionHandledEnd = true;
                         bool peerEnded;
+                        string? peerEndedReason;
                         bool wasEstablished;
                         lock (_clientLock)
                         {
                             peerEnded = _peerEndedClientSession;
+                            peerEndedReason = _lastPeerEndedReason;
                             wasEstablished = _activeClientSessionEstablished;
                             _activeClientSessionId = null;
                             _activeClientLanMode = false;
                             _activeClientTargetId = null;
                             _peerEndedClientSession = false;
+                            _lastPeerEndedReason = null;
                             _activeClientSessionEstablished = false;
                         }
 
@@ -1852,6 +1883,17 @@ public sealed partial class P2PCoordinator : IDisposable
                                     "Client closed before mutual confirmation", role: "client", failed: true);
                             }
                         }
+                    }
+
+                    // [FIXES-V5-LOCKSCREEN] The host ended the session before
+                    // mutual confirmation because it is locked and produced
+                    // no frames: report failure with the lock message instead
+                    // of the generic "Session ended" success. Any other
+                    // peer-ended reason keeps the old return unchanged.
+                    if (peerEnded && !wasEstablished &&
+                        string.Equals(peerEndedReason, HostLockedNoCaptureReason, StringComparison.Ordinal))
+                    {
+                        return (false, MapPeerEndedReason(peerEndedReason));
                     }
 
                     return (true, Tr("Conn_SessionEnded", "Session ended"));
@@ -1892,6 +1934,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     _activeClientLanMode = lanMode;
                     _activeClientTargetId = recordTarget;
                     _peerEndedClientSession = false;
+                    _lastPeerEndedReason = null;
                     _activeClientSessionEstablished = false;
                     _activeClientDirectRoute = transportRoute != 4;
                 }
@@ -1904,14 +1947,19 @@ public sealed partial class P2PCoordinator : IDisposable
                 finally
                 {
                     launchedSessionHandledEnd = true;
+                    bool peerEnded;
+                    string? peerEndedReason;
                     bool wasEstablished;
                     lock (_clientLock)
                     {
+                        peerEnded = _peerEndedClientSession;
+                        peerEndedReason = _lastPeerEndedReason;
                         wasEstablished = _activeClientSessionEstablished;
                         _activeClientSessionId = null;
                         _activeClientLanMode = false;
                         _activeClientTargetId = null;
                         _peerEndedClientSession = false;
+                        _lastPeerEndedReason = null;
                         _activeClientSessionEstablished = false;
                     }
 
@@ -1928,6 +1976,15 @@ public sealed partial class P2PCoordinator : IDisposable
                         await SendSessionEndForSessionAsync(sessionId, normalizedTarget,
                             "Client closed before mutual confirmation", role: "client", failed: true);
                     }
+                }
+
+                // [FIXES-V5-LOCKSCREEN] Same mapping as the WinUI path above:
+                // a pre-confirm peer end with the lock code is a failure
+                // with the lock message, not a generic "Session ended".
+                if (peerEnded && !wasEstablished &&
+                    string.Equals(peerEndedReason, HostLockedNoCaptureReason, StringComparison.Ordinal))
+                {
+                    return (false, MapPeerEndedReason(peerEndedReason));
                 }
 
                 return (true, Tr("Conn_SessionEnded", "Session ended"));
