@@ -367,6 +367,10 @@ namespace osmium
     void HostVideoEncoder::Shutdown()
     {
         m_ConvertedPixelRevision = 0;
+        // A reopened encoder must not inherit the previous encoder's error.
+        // Initialize() calls Shutdown() first, so this also covers reopen.
+        m_LastEncodeError = 0;
+        m_LastEncodeOutcome = EncodeOutcome::NoPacketYet;
         if (m_SwsCtx)
         {
             sws_freeContext(m_SwsCtx);
@@ -1208,7 +1212,8 @@ namespace osmium
         return av_frame_copy_props(m_HardwareFrame, m_YuvFrame) >= 0;
     }
 
-    bool HostVideoEncoder::EncodeFrame(
+    // Rework-2: tri-state encode result. See EncodeOutcome in the header.
+    HostVideoEncoder::EncodeOutcome HostVideoEncoder::EncodeFrameDetailed(
         const uint8_t* pixels,
         int srcStride,
         AVPixelFormat inputFormat,
@@ -1217,20 +1222,42 @@ namespace osmium
         ID3D11Texture2D* nv12Texture)
     {
         outPackets.clear();
-        if (!m_CodecCtx || !m_YuvFrame || (nv12Texture ? !m_HardwareFrame : !pixels)) return false;
+        m_LastEncodeError = 0;
+        m_LastEncodeOutcome = EncodeOutcome::NoPacketYet;
+        // Every exit path below records the outcome first: fail() for a fatal
+        // error (with the FFmpeg code, or AVERROR(EINVAL) for encoder-side
+        // preparation failures that carry no FFmpeg code), finish() for the
+        // success paths, which classifies by whether a packet was produced.
+        auto fail = [&](int code) -> EncodeOutcome
+        {
+            m_LastEncodeError = code;
+            m_LastEncodeOutcome = EncodeOutcome::FatalError;
+            return EncodeOutcome::FatalError;
+        };
+        auto finish = [&]() -> EncodeOutcome
+        {
+            m_LastEncodeOutcome = outPackets.empty() ? EncodeOutcome::NoPacketYet
+                                                     : EncodeOutcome::ProducedPacket;
+            return m_LastEncodeOutcome;
+        };
+        if (!m_CodecCtx || !m_YuvFrame || (nv12Texture ? !m_HardwareFrame : !pixels)) return fail(AVERROR(EINVAL));
 
         if (pixelRevision == 0 || pixelRevision != m_ConvertedPixelRevision)
         {
             m_ConvertedPixelRevision = 0;
-            if (!nv12Texture && av_frame_make_writable(m_YuvFrame) < 0) return false;
+            if (!nv12Texture)
+            {
+                const int writableErr = av_frame_make_writable(m_YuvFrame);
+                if (writableErr < 0) return fail(writableErr);
+            }
 
             if (nv12Texture)
             {
-                if (!PrepareHardwareFrame(nv12Texture)) return false;
+                if (!PrepareHardwareFrame(nv12Texture)) return fail(AVERROR(EINVAL));
             }
             else if (inputFormat == AV_PIX_FMT_NV12)
             {
-                if (!AcceptsNv12()) return false;
+                if (!AcceptsNv12()) return fail(AVERROR(EINVAL));
                 const uint8_t* plane = pixels;
                 for (int p = 0; p < 2; ++p)
                 {
@@ -1254,20 +1281,20 @@ namespace osmium
             }
             else if (inputFormat == AV_PIX_FMT_X2BGR10LE)
             {
-                if (!FillYuvFromRgb10Pq(pixels, srcStride)) return false;
+                if (!FillYuvFromRgb10Pq(pixels, srcStride)) return fail(AVERROR(EINVAL));
             }
             else
             {
-                if (!EnsureSwsContext(inputFormat)) return false;
+                if (!EnsureSwsContext(inputFormat)) return fail(AVERROR(EINVAL));
                 const uint8_t* srcSlices[4] = {pixels, nullptr, nullptr, nullptr};
                 int srcLinesizes[4] = {srcStride, 0, 0, 0};
                 if (sws_scale(m_SwsCtx, srcSlices, srcLinesizes, 0, m_SrcHeight,
                               m_YuvFrame->data, m_YuvFrame->linesize) != m_OutHeight)
                 {
-                    return false;
+                    return fail(AVERROR(EINVAL));
                 }
             }
-            if (m_HardwareFrame && !nv12Texture && !PrepareHardwareFrame(nullptr)) return false;
+            if (m_HardwareFrame && !nv12Texture && !PrepareHardwareFrame(nullptr)) return fail(AVERROR(EINVAL));
             m_ConvertedPixelRevision = pixelRevision;
         }
 
@@ -1298,6 +1325,7 @@ namespace osmium
                 if (r < 0)
                 {
                     OSM_LOG_WARN("HostVideoEncoder(%s) avcodec_receive_packet failed: %d", m_EncoderName.c_str(), r);
+                    m_LastEncodeError = r;
                     return false;
                 }
 
@@ -1375,7 +1403,7 @@ namespace osmium
             if (!drainPackets())
             {
                 if (forcedIdr) m_ForceIdr.store(true);
-                return false;
+                return fail(m_LastEncodeError);
             }
             err = avcodec_send_frame(m_CodecCtx, submitFrame);
         }
@@ -1384,18 +1412,27 @@ namespace osmium
             if (forcedIdr) m_ForceIdr.store(true);
             if (err == AVERROR(EAGAIN))
             {
-                drainPackets();
-                return !outPackets.empty();
+                // Second EAGAIN even after draining: the encoder is full, not
+                // broken — a normal, transient state. A drain failure here IS
+                // fatal (drainPackets already recorded the receive error
+                // code); otherwise this is NoPacketYet unless draining
+                // produced a packet. The frame itself was never submitted,
+                // so the restored forced-IDR flag above still applies.
+                if (!drainPackets())
+                {
+                    return fail(m_LastEncodeError);
+                }
+                return finish();
             }
             OSM_LOG_WARN("HostVideoEncoder(%s) avcodec_send_frame failed: %d", m_EncoderName.c_str(), err);
-            return false;
+            return fail(err);
         }
 
         if (!drainPackets())
         {
-            return false;
+            return fail(m_LastEncodeError);
         }
 
-        return true;
+        return finish();
     }
 }

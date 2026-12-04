@@ -68,13 +68,52 @@ namespace osmium
         void ExcludeEncoderForSession(const std::string& ffmpegName);
         void ClearExcludedEncoders() { m_ExcludedEncoders.clear(); }
 
-        bool EncodeFrame(
+        // Encode outcome (rework-2 of the QSV freeze recovery): EncodeFrame()
+        // used to return only bool, so the caller could not tell a fatal
+        // encoder error apart from "no packet yet". The three states are:
+        //   ProducedPacket - at least one packet was drained into outPackets.
+        //   NoPacketYet    - no packet was produced by this call, but nothing
+        //                    failed: the frame is queued inside the encoder
+        //                    (hardware / B-frame delay) or the send side was
+        //                    full (EAGAIN) and draining produced nothing yet.
+        //                    The encoder is healthy; do NOT reopen it.
+        //   FatalError     - avcodec_send_frame / avcodec_receive_packet
+        //                    returned a hard error (AVERROR_INVALIDDATA, e.g.
+        //                    QSV rejecting a FrameType:0 frame, or any other
+        //                    negative error that is not EAGAIN/EOF), or an
+        //                    encoder-side preparation step failed. Such errors
+        //                    are sticky: the encoder never recovers on its own
+        //                    and must be reopened.
+        enum class EncodeOutcome : uint8_t
+        {
+            ProducedPacket,
+            NoPacketYet,
+            FatalError
+        };
+
+        EncodeOutcome EncodeFrameDetailed(
             const uint8_t* pixels,
             int srcStride,
             AVPixelFormat inputFormat,
             std::vector<EncodedPacket>& outPackets,
             uint64_t pixelRevision = 0,
             ID3D11Texture2D* nv12Texture = nullptr);
+
+        // Backwards-compatible wrapper: true unless the encoder hit a fatal
+        // error (i.e. true for both ProducedPacket and NoPacketYet, exactly
+        // like the old bool return). New callers should use
+        // EncodeFrameDetailed() so they can tell the two apart.
+        bool EncodeFrame(
+            const uint8_t* pixels,
+            int srcStride,
+            AVPixelFormat inputFormat,
+            std::vector<EncodedPacket>& outPackets,
+            uint64_t pixelRevision = 0,
+            ID3D11Texture2D* nv12Texture = nullptr)
+        {
+            return EncodeFrameDetailed(pixels, srcStride, inputFormat, outPackets,
+                                       pixelRevision, nv12Texture) != EncodeOutcome::FatalError;
+        }
 
         bool EncodeBgra(
             const uint8_t* bgra,
@@ -83,6 +122,15 @@ namespace osmium
         {
             return EncodeFrame(bgra, srcStride, AV_PIX_FMT_BGRA, outPackets);
         }
+
+        // Last fatal FFmpeg error code seen by EncodeFrameDetailed(), or 0 when
+        // the last call did not hit a fatal error. Negative AVERROR value
+        // (e.g. AVERROR_INVALIDDATA); AVERROR(EINVAL) is reported for
+        // encoder-side preparation failures that carry no FFmpeg error code
+        // (null context, pixel conversion / hardware-frame setup failure).
+        // Only meaningful on the video thread that calls EncodeFrameDetailed().
+        int GetLastEncodeError() const { return m_LastEncodeError; }
+        EncodeOutcome GetLastEncodeOutcome() const { return m_LastEncodeOutcome; }
 
         std::string GetEncoderName() const { return m_EncoderName; }
         std::string GetCodecName() const { return m_CodecName; }
@@ -166,6 +214,8 @@ namespace osmium
         uint32_t m_ConsecutiveForcedIdrMisses = 0;
         int64_t m_PendingForcedPts = -1;
         bool m_RuntimeBitrate = false;
+        int m_LastEncodeError = 0;
+        EncodeOutcome m_LastEncodeOutcome = EncodeOutcome::NoPacketYet;
         std::atomic<bool> m_ForceIdr{true};
         std::vector<uint8_t> m_CachedParamSets;
         std::vector<std::string> m_ExcludedEncoders;

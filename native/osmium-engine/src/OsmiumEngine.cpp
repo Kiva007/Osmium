@@ -917,10 +917,14 @@ namespace
         uint64_t lastEncoderRecoverMs = 0;
         uint32_t consecutiveEncodeErrors = 0;
         uint32_t consecutiveEmptyEncodes = 0;
-        // Commit 2 (QSV freeze recovery): consecutive failed encoder-recovery
-        // cycles. A cycle fails when the reopen itself fails, or when the reopened
-        // encoder fails again on the very next frame (encoderJustRecovered). Reset
-        // on any successfully encoded frame. Two consecutive failed cycles end the
+        // Commit 2 (QSV freeze recovery), rework-2: consecutive failed
+        // encoder-recovery cycles. A cycle fails when the reopen itself fails,
+        // when the reopened encoder hits a fatal error on the very next frame
+        // (encoderJustRecovered), or when the reopened encoder produces no
+        // real output for the whole stall window (sustained empty output).
+        // The counters reset ONLY when a real packet is produced and sent —
+        // a merely successful (non-fatal) encode call does not prove the
+        // reopened encoder works. Two consecutive failed cycles end the
         // session explicitly instead of freezing on the last frame forever.
         // (One-line knob: set kMaxEncoderRecoverAttempts to 1 for a literal
         // single-strike policy — fail once and end the session.)
@@ -940,13 +944,15 @@ namespace
         // session so Initialize() picks the next candidate in priority order
         // (hevc_qsv -> hevc_mf -> h264_nvenc -> ... -> software); with a fixed
         // encoder preference the same encoder is reopened, never switched.
-        // NOTE: EncodeFrame() returns only bool, so this layer cannot tell
-        // AVERROR_INVALIDDATA apart from other encoder failures (the FFmpeg error
-        // code is only logged inside HostVideoEncoder::EncodeFrame). Any
-        // EncodeFrame() failure is therefore treated as a fatal encoder failure
-        // and recovered immediately; distinguishing INVALIDDATA specifically would
-        // need a new accessor on HostVideoEncoder (e.g. GetLastEncodeError()),
-        // which is out of scope for this commit (OsmiumEngine.cpp only).
+        // Rework-2: the encode loop now calls EncodeFrameDetailed(), which
+        // classifies each call as ProducedPacket / NoPacketYet / FatalError
+        // (see HostVideoEncoder.h). Only FatalError — a hard send/receive
+        // error such as AVERROR_INVALIDDATA from QSV, or an encoder-side
+        // preparation failure — triggers immediate recovery here. NoPacketYet
+        // (EAGAIN with no packet drained, or a frame still queued inside the
+        // encoder) is healthy and is left to the stall watchdog below, never
+        // to an immediate reopen. GetLastEncodeError() carries the FFmpeg
+        // code when a fatal error occurs.
         auto recoverEncoder = [&](const char* reason) -> bool
         {
             const uint64_t recoverNowMs = NowMillis();
@@ -1461,16 +1467,26 @@ namespace
                     const auto inputFormat = capFrame.isNv12
                                                  ? AV_PIX_FMT_NV12
                                                  : (capFrame.isHdr10Pq ? AV_PIX_FMT_X2BGR10LE : AV_PIX_FMT_BGRA);
-                    const bool encoded = ctx->encoder.EncodeFrame(capFrame.pixels.data(), capFrame.stride,
-                                                                  inputFormat, encodedPackets, capFrame.pixelRevision,
-                                                                  capFrame.nv12Texture.Get());
+                    // Rework-2: three-state encode outcome. Only FatalError
+                    // means the encoder is broken; NoPacketYet (EAGAIN with
+                    // nothing drained, or a frame still queued in the
+                    // encoder) is healthy — it still runs the send loop below
+                    // (which simply sends nothing) and counts toward the
+                    // empty-encode watchdog, but never triggers a reopen.
+                    const HostVideoEncoder::EncodeOutcome encodeOutcome =
+                        ctx->encoder.EncodeFrameDetailed(capFrame.pixels.data(), capFrame.stride,
+                                                         inputFormat, encodedPackets, capFrame.pixelRevision,
+                                                         capFrame.nv12Texture.Get());
                     const uint64_t sendStartUs = NowMicros();
                     encodeTiming.Record(sendStartUs - encStartUs);
-                    if (encoded)
+                    if (encodeOutcome != HostVideoEncoder::EncodeOutcome::FatalError)
                     {
+                        // The encoder is alive: this breaks any streak of
+                        // consecutive fatal errors. The recovery counters
+                        // (encoderRecoverAttempts / encoderJustRecovered) are
+                        // NOT reset here — only real output below proves a
+                        // reopened encoder actually works.
                         consecutiveEncodeErrors = 0;
-                        encoderRecoverAttempts = 0;
-                        encoderJustRecovered = false;
                         double encMs = static_cast<double>(sendStartUs - encStartUs) / 1000.0;
                         avgEncodeMs = (avgEncodeMs * 0.85) + (encMs * 0.15);
 
@@ -1716,7 +1732,13 @@ namespace
                         if (sentAnyPacket)
                         {
                             sendTiming.Record(NowMicros() - sendStartUs);
+                            // Real output: the only proof that a reopened
+                            // encoder actually works. Reset the recovery
+                            // counters (and the empty-encode watchdog) here,
+                            // and only here.
                             consecutiveEmptyEncodes = 0;
+                            encoderRecoverAttempts = 0;
+                            encoderJustRecovered = false;
                             lastEncodedPacketMs = NowMillis();
                         }
                         else
@@ -1726,10 +1748,16 @@ namespace
                     }
                     else
                     {
+                        // FatalError only: EncodeFrameDetailed() saw a hard
+                        // send/receive error (GetLastEncodeError() holds the
+                        // FFmpeg code, e.g. AVERROR_INVALIDDATA when QSV
+                        // rejects a FrameType:0 frame) or an encoder-side
+                        // preparation failure. NoPacketYet never reaches here.
                         ctx->droppedFrames.fetch_add(1);
                         consecutiveEncodeErrors++;
-                        // A reopen that looked fine but fails on the very next frame did
-                        // not actually recover the encoder; count it as a failed cycle.
+                        // A reopen that looked fine but fails fatally on the very
+                        // next frame did not actually recover the encoder; count
+                        // it as a failed cycle.
                         if (encoderJustRecovered)
                         {
                             encoderJustRecovered = false;
@@ -1744,15 +1772,15 @@ namespace
                         // on its own — the old code waited for 8 consecutive errors
                         // before reopening, and a reopen that failed was silently
                         // ignored, so the client froze on the last frame forever.
-                        // Recover on the first failure of a streak instead (throttled
-                        // to one attempt per 1500 ms, same as the stall backstop).
-                        // EncodeFrame() returns only bool, so every failure is
-                        // treated this way; see the note on recoverEncoder.
+                        // Recover on the first fatal error of a streak instead
+                        // (throttled to one attempt per 1500 ms, same as the
+                        // stall backstop). Rework-2: this branch runs only for
+                        // FatalError, never for a merely empty encode.
                         const uint64_t failNowMs = NowMillis();
                         if (consecutiveEncodeErrors == 1 &&
                             (failNowMs - lastEncoderRecoverMs) >= 1500)
                         {
-                            if (!recoverEncoder("immediate") &&
+                            if (!recoverEncoder("immediate-fatal") &&
                                 encoderRecoverAttempts >= kMaxEncoderRecoverAttempts)
                             {
                                 failSessionForEncoder();
@@ -1766,6 +1794,25 @@ namespace
                         (consecutiveEmptyEncodes >= 15 && (encNowMs - lastEncodedPacketMs) >= 1000);
                     if (encoderStalled && (encNowMs - lastEncoderRecoverMs) >= 1500)
                     {
+                        // Rework-2: a reopened encoder that still produces no
+                        // real output for the whole stall window (15+ empty
+                        // encodes, >= 1000 ms since the last sent packet)
+                        // never actually recovered — count one failed recovery
+                        // cycle. At the limit the session ends explicitly
+                        // instead of reopening forever. A stall with no
+                        // recovery pending just reopens as before.
+                        const bool emptyAfterRecover = encoderJustRecovered &&
+                            consecutiveEmptyEncodes >= 15 &&
+                            (encNowMs - lastEncodedPacketMs) >= 1000;
+                        if (emptyAfterRecover)
+                        {
+                            encoderJustRecovered = false;
+                            if (++encoderRecoverAttempts >= kMaxEncoderRecoverAttempts)
+                            {
+                                failSessionForEncoder();
+                                break;
+                            }
+                        }
                         if (!recoverEncoder("stall") &&
                             encoderRecoverAttempts >= kMaxEncoderRecoverAttempts)
                         {
