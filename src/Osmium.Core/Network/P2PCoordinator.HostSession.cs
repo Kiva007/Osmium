@@ -962,7 +962,11 @@ public sealed partial class P2PCoordinator : IDisposable
                     }
                 };
 
-                _hostStatsDelegate = (in OsmiumHostStats stats) => HostStatsUpdated?.Invoke(stats);
+                _hostStatsDelegate = (in OsmiumHostStats stats) =>
+                {
+                    Interlocked.Exchange(ref _lastHostEncodedFrames, stats.EncodedFrames);
+                    HostStatsUpdated?.Invoke(stats);
+                };
                 _hostEndedDelegate = (code, msg) =>
                 {
                     _log.Info($"Host session ended ({code}): {msg}");
@@ -1096,6 +1100,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     _activeHostSessionId = args.SessionId;
                     _activeHostPeerId = args.ClientDeviceId;
                     _hostSessionEstablished = false;
+                    _lastHostEncodedFrames = 0;
                     _pendingHostSessionInfo = activeInfo;
                     _pendingHostRefreshTempCode = !args.SameAccountVerified &&
                                                   _settings.Identity.RefreshPolicy !=
@@ -1137,28 +1142,23 @@ public sealed partial class P2PCoordinator : IDisposable
                     }
                 }
 
+                // Commit-3 first-frame confirm ordering: the host no longer announces
+                // the session (session_confirm) before any video frame exists. The
+                // controller only sends its confirm after its first decoded frame
+                // (RemoteSessionWindow first-frame gate), and the host ACKs that
+                // confirm in OnSignalingSessionEstablished. Announcing early made the
+                // controller mark the session established while still waiting for a
+                // first frame, which also skipped its confirm retry, so a lock-screen
+                // host (0 frames produced) could only die on this watchdog.
+                // Cloud and LAN share this flow; the ordering change applies to both.
                 string confirmSid = args.SessionId;
-                await sig.SendSessionConfirmAsync(confirmSid);
+                long hostStartedTickMs = Environment.TickCount64;
 
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(2), confirmWatchdogCts.Token);
-                        bool stillPending;
-                        lock (_hostLock)
-                        {
-                            stillPending = _activeHostHandle != IntPtr.Zero &&
-                                           !_hostSessionEstablished &&
-                                           string.Equals(_activeHostSessionId, confirmSid, StringComparison.Ordinal);
-                        }
-
-                        if (stillPending)
-                        {
-                            await sig.SendSessionConfirmAsync(confirmSid);
-                        }
-
-                        await Task.Delay(TimeSpan.FromSeconds(13), confirmWatchdogCts.Token);
+                        await Task.Delay(TimeSpan.FromSeconds(15), confirmWatchdogCts.Token);
                         bool timedOut;
                         lock (_hostLock)
                         {
@@ -1169,8 +1169,14 @@ public sealed partial class P2PCoordinator : IDisposable
 
                         if (timedOut)
                         {
+                            double waitedSeconds =
+                                (Environment.TickCount64 - hostStartedTickMs) / 1000.0;
+                            long encodedFrames = Interlocked.Read(ref _lastHostEncodedFrames);
                             _log.Warn(
-                                $"Host session {confirmSid} timed out waiting for controller mutual confirmation");
+                                $"Host session {confirmSid} timed out waiting for controller mutual confirmation " +
+                                $"after {waitedSeconds:F1}s (encoded frames: {encodedFrames}, " +
+                                $"route: {activeInfo.TransportRoute}, endpoint: {activeInfo.ActiveEndpoint}, " +
+                                $"peer: {args.ClientDeviceId})");
                             StopHostSession(notifyPeer: true, notifyEndedReason: "Mutual confirmation timed out");
                         }
                     }
@@ -1292,12 +1298,14 @@ public sealed partial class P2PCoordinator : IDisposable
         bool shouldRefreshTempCode = false;
         AuxTransferChannel? auxCh = null;
         CancellationTokenSource? confirmCts = null;
+        bool hostSessionMatches = false;
 
         lock (_hostLock)
         {
-            if (_activeHostHandle != IntPtr.Zero &&
-                !_hostSessionEstablished &&
-                string.Equals(_activeHostSessionId, args.SessionId, StringComparison.Ordinal))
+            hostSessionMatches = _activeHostHandle != IntPtr.Zero &&
+                                 string.Equals(_activeHostSessionId, args.SessionId, StringComparison.Ordinal);
+            if (hostSessionMatches &&
+                !_hostSessionEstablished)
             {
                 _hostSessionEstablished = true;
                 confirmedHostInfo = _pendingHostSessionInfo;
@@ -1310,6 +1318,16 @@ public sealed partial class P2PCoordinator : IDisposable
                 ActiveHostSessionInfo = confirmedHostInfo;
                 auxCh = Volatile.Read(ref _hostAuxChannel);
             }
+        }
+
+        if (hostSessionMatches)
+        {
+            // ACK the controller's confirm. The controller only sends its confirm
+            // after its first decoded frame, so this ACK is what lets it mark the
+            // session established; the host never announces first (see the confirm
+            // watchdog in HandleIncomingConnectAsync). A retried confirm gets an
+            // ACK too, so a lost ACK cannot leave the controller retrying forever.
+            _ = SendSessionConfirmForSessionAsync(args.SessionId);
         }
 
         if (confirmedHostInfo != null)

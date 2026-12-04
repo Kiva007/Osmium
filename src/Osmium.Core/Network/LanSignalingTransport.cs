@@ -874,7 +874,32 @@ public sealed class LanSignalingServer : IDisposable
 
             channel.IncomingConnect -= OnFirstRequest;
             handedOff = true;
-            _ = _onIncomingConnect(args, channel);
+            // The pending slot is held for the whole handshake (auth, approval,
+            // bridge setup) and released when the coordinator's handler finishes,
+            // whatever the outcome: established, rejected, timed out, or failed.
+            // Previously the slot was never released for handed-off connections,
+            // so every completed LAN handshake leaked one slot and the 9th
+            // connection was rejected with "too many pending connections".
+            // (All handshake waits inside the handler are time-boxed, so the
+            // handler task always completes and the slot cannot leak this way.)
+            try
+            {
+                _ = _onIncomingConnect(args, channel).ContinueWith(
+                    t =>
+                    {
+                        _ = t.Exception; // Observe; the handler already logs its own errors.
+                        Interlocked.Decrement(ref _pendingConnections);
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+            catch
+            {
+                // The handler could not even be started: release the slot here.
+                Interlocked.Decrement(ref _pendingConnections);
+                throw;
+            }
         }
         catch (Exception ex)
         {

@@ -227,6 +227,8 @@ public sealed partial class RemoteSessionWindow : Window
     private bool _isDebugDialogOpen;
     private List<OsmiumAudioDeviceInfo> _localMicDevices = [];
     private bool _firstVideoFrameSeen;
+    private long _clientWaitStartedTickMs;
+    private bool _noFirstFrameLogged;
     private bool _pipelineInitFailed;
     private string? _endedReasonMsg;
     private int _lastScaleNativeW = 1920;
@@ -630,6 +632,9 @@ public sealed partial class RemoteSessionWindow : Window
     private void StartEmbeddedNativeSession()
     {
         if (_clientHandle != IntPtr.Zero || _isClosed) return;
+
+        _clientWaitStartedTickMs = Environment.TickCount64;
+        _noFirstFrameLogged = false;
 
         float scaleX = VideoSwapChainPanel.CompositionScaleX > 0.1f
             ? VideoSwapChainPanel.CompositionScaleX

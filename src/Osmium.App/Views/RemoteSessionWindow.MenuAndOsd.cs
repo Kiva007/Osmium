@@ -316,6 +316,22 @@ public sealed partial class RemoteSessionWindow : Window
             SyncKeyboardHookAndCursorCapture();
         }
 
+        // Commit-3: log once if no first frame arrives for a long time (e.g. the
+        // host is on the lock screen and its secure-desktop capture produces
+        // 0 frames). The host will kill the session on its 15s confirm watchdog;
+        // this line says why from the controller side. Logged once, not per tick.
+        if (!_firstVideoFrameSeen && !_noFirstFrameLogged && !_remoteSessionEnded &&
+            _clientWaitStartedTickMs != 0 &&
+            Environment.TickCount64 - _clientWaitStartedTickMs >= 10_000)
+        {
+            _noFirstFrameLogged = true;
+            double waitedSeconds = (Environment.TickCount64 - _clientWaitStartedTickMs) / 1000.0;
+            App.Engine.Logging.Warn(
+                $"Still waiting for first video frame after {waitedSeconds:F1}s " +
+                $"(route: {_launchArgs.TransportRoute} [{FormatTransportRouteLabel(_launchArgs.TransportRoute)}], " +
+                $"target: {_launchArgs.ActiveEndpoint}, device: {_launchArgs.TargetDeviceId})");
+        }
+
         if (_firstVideoFrameSeen && !_sessionMutuallyEstablished && !_remoteSessionEnded &&
             Environment.TickCount64 - _lastConfirmRetryTickMs >= 2000)
         {

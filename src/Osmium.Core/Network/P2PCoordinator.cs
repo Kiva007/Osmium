@@ -391,6 +391,10 @@ public sealed partial class P2PCoordinator : IDisposable
     private HostSessionActiveInfo? _pendingHostSessionInfo;
     private bool _pendingHostRefreshTempCode;
     private CancellationTokenSource? _hostConfirmTimeoutCts;
+    // Last EncodedFrames value reported by the native host pipeline. Written by
+    // the host stats callback, read by the confirm watchdog so a timeout can say
+    // whether the capture pipeline ever produced a frame (commit-3 diagnostics).
+    private long _lastHostEncodedFrames;
 
     private readonly object _clientLock = new();
     private string? _activeClientSessionId;
