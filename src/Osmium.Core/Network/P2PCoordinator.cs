@@ -579,7 +579,13 @@ public sealed partial class P2PCoordinator : IDisposable
         {
             try
             {
-                await lanChannel.SendSessionEndAsync(sessionId, targetDeviceId, reason, role: "client");
+                // 1s cap, matching the channel's own bound on the send: a
+                // half-dead TCP peer must never stall the window-close path.
+                // The in-flight send keeps running under the channel's cap
+                // and is abandoned there; this wait only stops awaiting it.
+                await Task.WhenAny(
+                    lanChannel.SendSessionEndAsync(sessionId, targetDeviceId, reason, role: "client"),
+                    Task.Delay(TimeSpan.FromSeconds(1)));
             }
             catch
             {
@@ -1766,7 +1772,11 @@ public sealed partial class P2PCoordinator : IDisposable
                         {
                             if (wasEstablished)
                             {
-                                await SendClientSessionEndAndAwaitCooldownAsync(sessionId, normalizedTarget,
+                                // Fire-and-forget (commit 4): the send is
+                                // capped at 1s inside, and the outer finally
+                                // must destroy the native transport without
+                                // waiting for the peer. This call never throws.
+                                _ = SendClientSessionEndAndAwaitCooldownAsync(sessionId, normalizedTarget,
                                     "Client closed session");
                             }
                             else
@@ -1838,7 +1848,10 @@ public sealed partial class P2PCoordinator : IDisposable
 
                     if (wasEstablished)
                     {
-                        await SendClientSessionEndAndAwaitCooldownAsync(sessionId, normalizedTarget,
+                        // Fire-and-forget (commit 4): see the comment at the
+                        // other call site above; do not let the peer delay
+                        // the outer finally's Osmium_DestroyTransport.
+                        _ = SendClientSessionEndAndAwaitCooldownAsync(sessionId, normalizedTarget,
                             "Client closed session");
                     }
                     else

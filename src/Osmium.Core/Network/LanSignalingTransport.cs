@@ -94,6 +94,13 @@ public sealed class LanSignalingChannel : ISessionSignaling, IDisposable
 {
     public const int MaxMessageBytes = 64 * 1024;
 
+    // Bound for session_end sends only (commit 4): the peer may sit on a
+    // half-dead TCP connection where WriteAsync stalls for minutes. The
+    // window-close path must never wait on the peer, so a session_end send
+    // is abandoned after 1s: one log line, no throw, no retry. Every other
+    // send keeps the old behavior (only _receiveCts can interrupt it).
+    private static readonly TimeSpan SessionEndSendTimeout = TimeSpan.FromSeconds(1);
+
     private readonly TcpClient _tcp;
     private readonly NetworkStream _stream;
     private readonly string _localDeviceId;
@@ -335,6 +342,9 @@ public sealed class LanSignalingChannel : ISessionSignaling, IDisposable
     public Task SendSessionEndAsync(string sessionId, string targetDeviceId, string reason, string? role = null,
         bool failed = false)
     {
+        // 1s cap: the peer may be on a half-dead TCP connection and the
+        // close path must never block on it. The cloud WebSocket path is
+        // untouched (this is the LAN channel only).
         return SendJsonAsync(new
         {
             type = "session_end",
@@ -344,7 +354,7 @@ public sealed class LanSignalingChannel : ISessionSignaling, IDisposable
             role,
             failed,
             fromDeviceId = _localDeviceId
-        });
+        }, SessionEndSendTimeout);
     }
 
     // WebRTC is not used on the LAN path (KCP direct is preferred); the
@@ -354,20 +364,51 @@ public sealed class LanSignalingChannel : ISessionSignaling, IDisposable
     public Task SendWebRtcIceAsync(string sessionId, string candidate, string? sdpMid, int sdpMLineIndex)
         => Task.CompletedTask;
 
-    private async Task SendJsonAsync(object payload)
+    private async Task SendJsonAsync(object payload, TimeSpan? timeout = null)
     {
         if (_disposed != 0) throw new InvalidOperationException("LAN signaling channel is closed");
         string json = JsonSerializer.Serialize(payload);
         byte[] bytes = Encoding.UTF8.GetBytes(json + "\n");
-        await _sendLock.WaitAsync(_receiveCts.Token);
+        if (timeout == null)
+        {
+            await _sendLock.WaitAsync(_receiveCts.Token);
+            try
+            {
+                await _stream.WriteAsync(bytes, _receiveCts.Token);
+                await _stream.FlushAsync(_receiveCts.Token);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
+
+            return;
+        }
+
+        // Bounded send (session_end only): a half-dead TCP peer can stall
+        // the lock wait, the write, or the flush for minutes. Cap all three
+        // at the timeout via a token linked to _receiveCts, then give up:
+        // one log line, no throw, no retry. If the channel itself was
+        // disposed, the cancellation is real and still propagates.
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_receiveCts.Token);
+        timeoutCts.CancelAfter(timeout.Value);
         try
         {
-            await _stream.WriteAsync(bytes, _receiveCts.Token);
-            await _stream.FlushAsync(_receiveCts.Token);
+            await _sendLock.WaitAsync(timeoutCts.Token);
+            try
+            {
+                await _stream.WriteAsync(bytes, timeoutCts.Token);
+                await _stream.FlushAsync(timeoutCts.Token);
+            }
+            finally
+            {
+                _sendLock.Release();
+            }
         }
-        finally
+        catch (OperationCanceledException)
         {
-            _sendLock.Release();
+            if (_receiveCts.IsCancellationRequested) throw;
+            _log.Warn($"LAN signaling send timed out after {timeout.Value.TotalSeconds}s; giving up without retry");
         }
     }
 

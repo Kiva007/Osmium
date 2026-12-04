@@ -4830,6 +4830,66 @@ OSMIUM_API void Osmium_StopClientEmbedded(void* clientHandle)
     ctx->queueCv.notify_all();
     ctx->callbackCv.notify_all();
 
+    // 1) Notify the video peer FIRST, before any audio teardown: the host
+    // must learn the session ended even if audio cleanup stalls. Send
+    // behavior is unchanged: 4x Disconnect with 3ms gaps, then Close.
+    if (ctx->transport)
+    {
+        proto::AppPacketHeader bye{};
+        for (int i = 0; i < 4; ++i)
+        {
+            ctx->transport->SendEncrypted(proto::AppPacketType::Disconnect, &bye, sizeof(bye));
+            if (i < 3) Sleep(3);
+        }
+        ctx->transport->Close();
+    }
+
+    // 2) Give the video-side threads (recv/render) a brief shared window to
+    // drain, then give up: a thread wedged in decode/present (frozen-frame
+    // teardown fallback) must not delay audio teardown. Threads that exited
+    // are joined here; any stragglers are joined by the final join block
+    // below. Same-thread calls are never waited on (they detach on join,
+    // as before).
+    auto waitThreadExit = [](std::thread& t, DWORD timeoutMs) -> bool
+    {
+        if (!t.joinable()) return true;
+        if (t.get_id() == std::this_thread::get_id()) return true;
+        return WaitForSingleObject(t.native_handle(), timeoutMs) == WAIT_OBJECT_0;
+    };
+    auto safeJoin = [](std::thread& t)
+    {
+        if (!t.joinable()) return;
+        try
+        {
+            if (t.get_id() == std::this_thread::get_id()) t.detach();
+            else t.join();
+        }
+        catch (const std::exception& ex)
+        {
+            OSM_LOG_WARN("Osmium_StopClientEmbedded thread join warning: %s", ex.what());
+        }
+        catch (...)
+        {
+        }
+    };
+
+    const uint64_t kVideoDrainDeadlineMs = NowMillis() + 500;
+    auto videoDrainRemainingMs = [&]() -> DWORD
+    {
+        uint64_t nowMs = NowMillis();
+        return nowMs >= kVideoDrainDeadlineMs ? 0 : static_cast<DWORD>(kVideoDrainDeadlineMs - nowMs);
+    };
+    bool recvStopped = waitThreadExit(ctx->recvThread, videoDrainRemainingMs());
+    bool renderStopped = waitThreadExit(ctx->renderThread, videoDrainRemainingMs());
+    if (!recvStopped || !renderStopped)
+    {
+        OSM_LOG_WARN("Osmium_StopClientEmbedded: video thread did not stop within 500ms (recv=%d render=%d); continuing with audio teardown",
+            recvStopped ? 1 : 0, renderStopped ? 1 : 0);
+    }
+    if (recvStopped) safeJoin(ctx->recvThread);
+    if (renderStopped) safeJoin(ctx->renderThread);
+
+    // 3) Audio cleanup only after the video peer was notified.
     ctx->micCapture.Stop();
 
     {
@@ -4843,38 +4903,13 @@ OSMIUM_API void Osmium_StopClientEmbedded(void* clientHandle)
         }
     }
 
-    if (ctx->transport)
-    {
-        proto::AppPacketHeader bye{};
-        for (int i = 0; i < 4; ++i)
-        {
-            ctx->transport->SendEncrypted(proto::AppPacketType::Disconnect, &bye, sizeof(bye));
-            if (i < 3) Sleep(3);
-        }
-        ctx->transport->Close();
-    }
-
-    auto curTid = std::this_thread::get_id();
-    if (ctx->recvThread.joinable())
-    {
-        if (ctx->recvThread.get_id() == curTid) ctx->recvThread.detach();
-        else ctx->recvThread.join();
-    }
-    if (ctx->audioRecvThread.joinable())
-    {
-        if (ctx->audioRecvThread.get_id() == curTid) ctx->audioRecvThread.detach();
-        else ctx->audioRecvThread.join();
-    }
-    if (ctx->renderThread.joinable())
-    {
-        if (ctx->renderThread.get_id() == curTid) ctx->renderThread.detach();
-        else ctx->renderThread.join();
-    }
-    if (ctx->callbackThread.joinable())
-    {
-        if (ctx->callbackThread.get_id() == curTid) ctx->callbackThread.detach();
-        else ctx->callbackThread.join();
-    }
+    // 4) Join the rest. Video threads already joined above are no-ops here;
+    // the audio thread is joined last so its join can never delay the video
+    // peer notification (already sent in step 1).
+    safeJoin(ctx->recvThread);
+    safeJoin(ctx->renderThread);
+    safeJoin(ctx->callbackThread);
+    safeJoin(ctx->audioRecvThread);
 
     for (int i = 0; i < 4; ++i)
     {
