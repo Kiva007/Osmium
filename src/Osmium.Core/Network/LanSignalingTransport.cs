@@ -101,6 +101,11 @@ public sealed class LanSignalingChannel : ISessionSignaling, IDisposable
     // send keeps the old behavior (only _receiveCts can interrupt it).
     private static readonly TimeSpan SessionEndSendTimeout = TimeSpan.FromSeconds(1);
 
+    // Bound for Dispose's drain wait below (rework-4): 1s matches
+    // SessionEndSendTimeout, so a session_end send in flight always gets
+    // its full window before Dispose cancels and closes the socket.
+    private static readonly TimeSpan DisposeSendDrainTimeout = TimeSpan.FromSeconds(1);
+
     private readonly TcpClient _tcp;
     private readonly NetworkStream _stream;
     private readonly string _localDeviceId;
@@ -690,9 +695,22 @@ public sealed class LanSignalingChannel : ISessionSignaling, IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        // Drain first, cancel second (rework-4): an in-flight session_end
+        // send holds _sendLock, and its WriteAsync runs under a token
+        // linked to _receiveCts. Cancelling first — the old order —
+        // aborted the write and then closed the socket under it, which
+        // is exactly how a fire-and-forget close step lost the message
+        // the moment the outer finally disposed the channel
+        // (ConnectToLanHostAsync finally on the client, the 300ms
+        // delayed ReleaseLanChannel dispose on the host). Let the send
+        // finish — it is capped at SessionEndSendTimeout inside
+        // SendJsonAsync — before cancelling. A send stuck behind
+        // another sender still gives up on its own 1s cap, and
+        // anything still holding the lock after this wait is cancelled
+        // below, so the wait cannot block Dispose indefinitely.
         try
         {
-            _receiveCts.Cancel();
+            if (_sendLock.Wait(DisposeSendDrainTimeout)) _sendLock.Release();
         }
         catch
         {
@@ -700,8 +718,7 @@ public sealed class LanSignalingChannel : ISessionSignaling, IDisposable
 
         try
         {
-            // Let an in-flight send finish before closing the socket.
-            if (_sendLock.Wait(TimeSpan.FromSeconds(2))) _sendLock.Release();
+            _receiveCts.Cancel();
         }
         catch
         {

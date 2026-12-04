@@ -4950,13 +4950,69 @@ OSMIUM_API void Osmium_StopClientEmbedded(void* clientHandle)
         }
     }
 
-    // 4) Join the rest. Video threads already joined above are no-ops here;
-    // the audio thread is joined last so its join can never delay the video
-    // peer notification (already sent in step 1).
-    safeJoin(ctx->recvThread);
-    safeJoin(ctx->renderThread);
-    safeJoin(ctx->callbackThread);
-    safeJoin(ctx->audioRecvThread);
+    // 4) Join the rest, bounded (rework-4, per Dot review of commit 4).
+    // Video threads already joined above are no-ops here; the audio thread
+    // is joined last so its join can never delay the video peer
+    // notification (already sent in step 1). The C# side only sends the LAN
+    // session_end after this function returns, so an unbounded join here
+    // could swallow session_end entirely if a thread is wedged in
+    // decode/present. Each remaining thread gets a share of one 1000ms
+    // budget (single constant kFinalJoinBudgetMs below); a straggler is
+    // detached and its context is deliberately leaked — never deleted —
+    // so the detached thread cannot use freed memory. The leak is one
+    // EmbeddedClientContext per wedged close, only in the wedged case;
+    // normal closes delete as before.
+    const uint64_t kFinalJoinBudgetMs = 1000;
+    const uint64_t kFinalJoinDeadlineMs = NowMillis() + kFinalJoinBudgetMs;
+    auto finalJoinRemainingMs = [&]() -> DWORD
+    {
+        uint64_t nowMs = NowMillis();
+        return nowMs >= kFinalJoinDeadlineMs ? 0 : static_cast<DWORD>(kFinalJoinDeadlineMs - nowMs);
+    };
+    bool leakedClientContext = false;
+    auto boundedJoin = [&](std::thread& t)
+    {
+        if (!t.joinable()) return;
+        if (t.get_id() == std::this_thread::get_id())
+        {
+            // Same-thread call: detach, exactly as safeJoin does.
+            try
+            {
+                t.detach();
+            }
+            catch (...)
+            {
+            }
+            return;
+        }
+        if (waitThreadExit(t, finalJoinRemainingMs())) safeJoin(t);
+        else
+        {
+            OSM_LOG_WARN("Osmium_StopClientEmbedded: thread did not stop within final join window (%llu ms); detaching and leaking client context",
+                static_cast<unsigned long long>(kFinalJoinBudgetMs));
+            try
+            {
+                t.detach();
+            }
+            catch (...)
+            {
+            }
+            leakedClientContext = true;
+        }
+    };
+    boundedJoin(ctx->recvThread);
+    boundedJoin(ctx->renderThread);
+    boundedJoin(ctx->callbackThread);
+    boundedJoin(ctx->audioRecvThread);
+    if (leakedClientContext)
+    {
+        // Do not shut down the decoder/audio player or delete ctx: a
+        // detached thread may still touch them. The context leaks by
+        // design (one per wedged close); the window close — and the LAN
+        // session_end that follows it — proceed instead of hanging here.
+        OSM_LOG_WARN("Osmium_StopClientEmbedded: client context leaked by design after detaching wedged thread(s)");
+        return;
+    }
 
     for (int i = 0; i < 4; ++i)
     {

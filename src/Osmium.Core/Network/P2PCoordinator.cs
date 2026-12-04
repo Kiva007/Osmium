@@ -572,25 +572,62 @@ public sealed partial class P2PCoordinator : IDisposable
         ConnectCooldownChanged?.Invoke(remainingMs);
     }
 
-    private async Task SendClientSessionEndAndAwaitCooldownAsync(string sessionId, string targetDeviceId, string reason)
+    // Bound for the detached LAN session_end close step below (rework-4):
+    // 1s, matching LanSignalingChannel.SessionEndSendTimeout. The wait only
+    // stops awaiting the send; it never cancels it.
+    private static readonly TimeSpan LanSessionEndCloseWait = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Detached, time-limited LAN session_end close step (rework-4, per Dot
+    /// review of commit 4). The channel is captured by the caller before any
+    /// await, so the outer finally's _lanChannels.TryRemove can never take
+    /// it away mid-send; the send runs on the thread pool with no token, so
+    /// no continuation waits on the UI thread or on a native recv/render
+    /// join, and no outer cancellation can reach it. The send itself is
+    /// capped at 1s inside LanSignalingChannel; this wait only stops
+    /// awaiting it. Never throws: a timeout is a Warn inside the channel,
+    /// any other failure is logged here. The peer is going away anyway.
+    /// </summary>
+    private async Task SendLanSessionEndDetachedAsync(
+        ISessionSignaling lanChannel,
+        string sessionId,
+        string targetDeviceId,
+        string reason,
+        string? role = null,
+        bool failed = false)
     {
-        // LAN sessions have no server cooldown: just tell the peer and return.
-        if (TryGetLanChannel(sessionId, out var lanChannel))
+        var sendTask = Task.Run(async () =>
         {
             try
             {
-                // 1s cap, matching the channel's own bound on the send: a
-                // half-dead TCP peer must never stall the window-close path.
-                // The in-flight send keeps running under the channel's cap
-                // and is abandoned there; this wait only stops awaiting it.
-                await Task.WhenAny(
-                    lanChannel.SendSessionEndAsync(sessionId, targetDeviceId, reason, role: "client"),
-                    Task.Delay(TimeSpan.FromSeconds(1)));
+                await lanChannel.SendSessionEndAsync(sessionId, targetDeviceId, reason, role, failed);
             }
-            catch
+            catch (Exception ex)
             {
+                _log.Warn($"LAN session_end send failed: {ex.Message}");
             }
+        }, CancellationToken.None);
+        try
+        {
+            await Task.WhenAny(sendTask, Task.Delay(LanSessionEndCloseWait));
+        }
+        catch
+        {
+        }
+    }
 
+    private async Task SendClientSessionEndAndAwaitCooldownAsync(string sessionId, string targetDeviceId, string reason)
+    {
+        // LAN sessions have no server cooldown: just tell the peer and return.
+        // The channel is captured here, synchronously, before any await, and
+        // the send runs as the detached close step above: the outer finally
+        // may remove the channel from _lanChannels and dispose it while the
+        // send is in flight, but neither can take the captured reference
+        // away or cancel the pool task (Dispose drains in-flight sends
+        // first — see LanSignalingChannel.Dispose).
+        if (TryGetLanChannel(sessionId, out var lanChannel))
+        {
+            await SendLanSessionEndDetachedAsync(lanChannel, sessionId, targetDeviceId, reason, role: "client");
             return;
         }
 
@@ -1893,8 +1930,22 @@ public sealed partial class P2PCoordinator : IDisposable
         {
             if (bridgeReadyReached && !launchedSessionHandledEnd)
             {
-                _ = SendSessionEndForSessionAsync(sessionId, normalizedTarget,
-                    "Client connection failed before session established", role: "client", failed: true);
+                // LAN sessions go through the detached close step
+                // (rework-4): this finally immediately continues to
+                // Osmium_DestroyTransport / TryRemove and the channel
+                // Dispose in ConnectToLanHostAsync, none of which may kill
+                // the send. Cloud sessions keep the old fire-and-forget
+                // call, behaviour unchanged.
+                if (TryGetLanChannel(sessionId, out var lanChannel))
+                {
+                    _ = SendLanSessionEndDetachedAsync(lanChannel, sessionId, normalizedTarget,
+                        "Client connection failed before session established", role: "client", failed: true);
+                }
+                else
+                {
+                    _ = SendSessionEndForSessionAsync(sessionId, normalizedTarget,
+                        "Client connection failed before session established", role: "client", failed: true);
+                }
             }
 
             try
