@@ -403,6 +403,136 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             g_DxgiRecovery = DxgiRecoveryState{};
         }
 
+        // [FIXES-V5] FPS timing split -- diagnostics only, no behavior change.
+        //
+        // Dot's 2026-12-05 log verdict: the cloud reconnect is NOT the cause of
+        // the frame-rate swing (both ends skip cloud signaling from startup;
+        // the host stays on DXGI 2560x1600 @ 60Hz while the controller swings
+        // 23.9-55.9 fps; host capture takes ~31 ms in low-fps windows vs ~7 ms
+        // in high-fps windows, encode ~10 ms, RTT median 3 ms). What the old
+        // numbers cannot say is WHERE the ~31 ms goes: the existing
+        // m_DiagLastWaitMs is the configured AcquireNextFrame timeout budget,
+        // not a measured wait. With a continuously moving picture, split one
+        // new frame's capture cost into three measured segments:
+        //
+        //   1. acquire  -- AcquireNextFrame's MEASURED wait/get time, from just
+        //                 before the call to just after it returns.
+        //   2. interval -- gap between two consecutive NEW frames' acquire
+        //                 returns (NowMicros() deltas). A pointer-only update
+        //                 (LastPresentTime == 0) is not a new frame and neither
+        //                 starts nor ends an interval.
+        //   3. convert  -- conversion + readback after a successful acquire:
+        //                 CaptureNv12 / tonemap / CopyResource /
+        //                 ReadStagingPixels, up to the point the frame is ready.
+        //
+        // Why this lives here instead of in HostCapture.h: same reason as the
+        // [COMMIT-1] block above -- this commit is scoped to HostCapture.cpp
+        // only, so no new members may be added to the class. Safe for the same
+        // reason (one live HostCapture instance; Shutdown() resets this state).
+        // If a second instance ever exists, move these fields into HostCapture
+        // as members and delete this block.
+        //
+        // Threading: CaptureNextFrame is called from the single capture-loop
+        // thread -- the existing diag counters are plain members for the same
+        // reason. This state follows that assumption; it adds no locking.
+        //
+        // Window / statistics: samples accumulate between 2 s diag flushes and
+        // are cleared at the flush (see FpsTimingFlushLog). Mean = sum / count
+        // over the window's samples; median = upper median, element [n/2] after
+        // an in-place sort (the vector is cleared right after the flush). The
+        // first sample after a backend switch, a rebuild, or a long
+        // static-desktop stretch can be huge (it spans the gap); it moves the
+        // mean of that one window but not the median -- read interval by its
+        // median, not its mean. GDI frames, secure-desktop frames and
+        // pointer-only updates contribute no samples; a window with no new
+        // DXGI frame logs no timing line.
+        struct FpsTimingWindow
+        {
+            // A 2 s window holds far fewer samples at any sane frame rate; the
+            // cap only guards against a pathological window (flush starved for
+            // minutes). Extra samples are dropped silently, never logged.
+            static constexpr size_t kMaxSamples = 4096;
+
+            std::vector<uint32_t> acquireUs;
+            std::vector<uint32_t> intervalUs;
+            std::vector<uint32_t> convertUs;
+            uint64_t acquireSumUs = 0;
+            uint64_t intervalSumUs = 0;
+            uint64_t convertSumUs = 0;
+            // NowMicros() stamped right after the previous new-frame acquire
+            // return; hasPrevNewFrame tells whether it is valid.
+            uint64_t prevNewFrameAcquireEndUs = 0;
+            bool hasPrevNewFrame = false;
+
+            bool Empty() const { return acquireUs.empty() && intervalUs.empty() && convertUs.empty(); }
+
+            void Reset()
+            {
+                acquireUs.clear();
+                intervalUs.clear();
+                convertUs.clear();
+                acquireSumUs = 0;
+                intervalSumUs = 0;
+                convertSumUs = 0;
+                prevNewFrameAcquireEndUs = 0;
+                hasPrevNewFrame = false;
+            }
+        };
+
+        FpsTimingWindow g_FpsTiming;
+
+        void FpsTimingReset()
+        {
+            g_FpsTiming.Reset();
+        }
+
+        void FpsTimingRecord(std::vector<uint32_t>& samples, uint64_t& sumUs, uint64_t valueUs)
+        {
+            if (samples.size() >= FpsTimingWindow::kMaxSamples) return;
+            samples.push_back(static_cast<uint32_t>(valueUs));
+            sumUs += valueUs;
+        }
+
+        // Median of one window's samples, in µs. Sorts in place -- the caller
+        // clears the vector right after the flush -- so this must only be called
+        // from the 2 s diag flush, never on the per-frame path. Upper median
+        // for even counts. Sorting a few hundred samples once per 2 s is
+        // negligible; the per-frame cost is a single push_back (see
+        // FpsTimingRecord). <algorithm> (std::sort) is already included.
+        uint32_t FpsTimingMedianUs(std::vector<uint32_t>& samples)
+        {
+            if (samples.empty()) return 0;
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        }
+
+        // One extra summary line per 2 s window, right after the existing [diag]
+        // line, same cadence, same block. Skipped entirely when the window holds
+        // no new DXGI frame (static desktop, GDI fallback, secure desktop):
+        // no samples, no line, no noise. Times are ms with 0.1 ms resolution;
+        // the underlying samples are µs.
+        void FpsTimingFlushLog()
+        {
+            if (g_FpsTiming.Empty()) return;
+            const auto medMs = [](std::vector<uint32_t>& samples)
+            {
+                return static_cast<double>(FpsTimingMedianUs(samples)) / 1000.0;
+            };
+            const auto meanMs = [](const std::vector<uint32_t>& samples, uint64_t sumUs)
+            {
+                return samples.empty() ? 0.0
+                                       : static_cast<double>(sumUs) / static_cast<double>(samples.size()) / 1000.0;
+            };
+            OSM_LOG_INFO("[diag] fps-timing acq med=%.1fms mean=%.1fms n=%u | interval med=%.1fms mean=%.1fms n=%u | convert med=%.1fms mean=%.1fms n=%u",
+                         medMs(g_FpsTiming.acquireUs), meanMs(g_FpsTiming.acquireUs, g_FpsTiming.acquireSumUs),
+                         static_cast<unsigned>(g_FpsTiming.acquireUs.size()),
+                         medMs(g_FpsTiming.intervalUs), meanMs(g_FpsTiming.intervalUs, g_FpsTiming.intervalSumUs),
+                         static_cast<unsigned>(g_FpsTiming.intervalUs.size()),
+                         medMs(g_FpsTiming.convertUs), meanMs(g_FpsTiming.convertUs, g_FpsTiming.convertSumUs),
+                         static_cast<unsigned>(g_FpsTiming.convertUs.size()));
+            g_FpsTiming.Reset();
+        }
+
         std::wstring ResolveMonitorDeviceName(const wchar_t* gdiDeviceName)
         {
             if (!gdiDeviceName || !*gdiDeviceName) return L"";
@@ -629,6 +759,10 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         m_GdiFallbackUntilMs = 0;
         // [COMMIT-1] A later Initialize() starts from a clean recovery baseline.
         DxgiRecoveryReset();
+        // [FIXES-V5] A later Initialize() starts from a clean timing baseline
+        // (in particular, no stale "previous new frame" timestamp, which would
+        // otherwise produce one bogus interval sample spanning the gap).
+        FpsTimingReset();
     }
 
     bool HostCapture::EnsureCursorScratch(int minSize)
@@ -2156,6 +2290,8 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                              m_DiagNewFrames / secs, m_DiagLastWaitMs, m_Duplication ? 1 : 0,
                              m_DuplicationFrameHeld ? 1 : 0, DxgiBackendName(g_DxgiRecovery.backend),
                              diagAdapterText, diagModeText);
+                // [FIXES-V5] Same 2 s window, one extra line (see FpsTimingFlushLog).
+                FpsTimingFlushLog();
                 m_DiagCalls = 0;
                 m_DiagTimeouts = 0;
                 m_DiagPointerOnly = 0;
@@ -2330,7 +2466,11 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             m_Duplication->ReleaseFrame();
             m_DuplicationFrameHeld = false;
         }
+        // [FIXES-V5] Segment 1: stamp the call so the measured AcquireNextFrame
+        // wait is recorded below. waitMs above is only the timeout budget.
+        const uint64_t acquireStartUs = NowMicros();
         HRESULT hr = m_Duplication->AcquireNextFrame(effectiveTimeout, &frameInfo, &desktopRes);
+        const uint64_t acquireEndUs = NowMicros();
 
         if (hr == DXGI_ERROR_WAIT_TIMEOUT)
         {
@@ -2460,6 +2600,25 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             return false;
         }
 
+        // [FIXES-V5] Segments 1+2, recorded only for a genuinely new desktop
+        // frame (LastPresentTime != 0). Pointer-only updates carry no new
+        // picture, so they neither start nor end an interval; timeouts and
+        // failures return before this point and are counted by the existing
+        // timeout=/s counter instead. A new frame whose readback later fails
+        // still counts here (it WAS acquired); only its convert sample is
+        // missing, by design.
+        if (frameInfo.LastPresentTime.QuadPart != 0)
+        {
+            FpsTimingRecord(g_FpsTiming.acquireUs, g_FpsTiming.acquireSumUs, acquireEndUs - acquireStartUs);
+            if (g_FpsTiming.hasPrevNewFrame)
+            {
+                FpsTimingRecord(g_FpsTiming.intervalUs, g_FpsTiming.intervalSumUs,
+                                acquireEndUs - g_FpsTiming.prevNewFrameAcquireEndUs);
+            }
+            g_FpsTiming.prevNewFrameAcquireEndUs = acquireEndUs;
+            g_FpsTiming.hasPrevNewFrame = true;
+        }
+
         m_DuplicationFrameHeld = true;
         m_LastDxgiFrameOrGdiProbeMs = NowMillis();
         m_InitialHdrTimeouts = 0;
@@ -2490,6 +2649,12 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             return captureGdi(true);
         }
 
+        // [FIXES-V5] Segment 3 starts here: from the acquired texture to a
+        // CPU-readable / GPU-ready frame (CaptureNv12, tonemap, CopyResource,
+        // ReadStagingPixels). The As()/GetDesc/format/resize prologue below is
+        // inside the window too; it is per-frame cheap except for the first
+        // frame after a format change.
+        const uint64_t convertStartUs = NowMicros();
         bool mapSucceeded = false;
         ComPtr<ID3D11Texture2D> acquiredTex;
         if (SUCCEEDED(desktopRes.As(&acquiredTex)))
@@ -2596,6 +2761,11 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             }
         }
 
+        // [FIXES-V5] Segment 3 ends here: conversion + readback for this frame
+        // are done (or were skipped because desktopRes.As() failed, in which
+        // case the delta is ~0 and no sample is recorded below).
+        const uint64_t convertEndUs = NowMicros();
+
         if (!mapSucceeded)
         {
             m_ConsecutiveDuplFailures++;
@@ -2660,6 +2830,10 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             snprintf(recovered, sizeof(recovered), "DXGI frame acquired (%s, %s)", adapterText, modeText);
             DxgiNoteBackend(DxgiRecoveryState::Backend::Dxgi, recovered);
         }
+        // [FIXES-V5] Segment 3 is sampled only when the frame was actually
+        // acquired AND read back (mapSucceeded): a failed readback is a
+        // different fact, already covered by the readback-failure logs above.
+        FpsTimingRecord(g_FpsTiming.convertUs, g_FpsTiming.convertSumUs, convertEndUs - convertStartUs);
         ++m_DiagNewFrames;
 
         return copyCachedFrame(true);
