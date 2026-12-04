@@ -917,6 +917,87 @@ namespace
         uint64_t lastEncoderRecoverMs = 0;
         uint32_t consecutiveEncodeErrors = 0;
         uint32_t consecutiveEmptyEncodes = 0;
+        // Commit 2 (QSV freeze recovery): consecutive failed encoder-recovery
+        // cycles. A cycle fails when the reopen itself fails, or when the reopened
+        // encoder fails again on the very next frame (encoderJustRecovered). Reset
+        // on any successfully encoded frame. Two consecutive failed cycles end the
+        // session explicitly instead of freezing on the last frame forever.
+        // (One-line knob: set kMaxEncoderRecoverAttempts to 1 for a literal
+        // single-strike policy — fail once and end the session.)
+        constexpr uint32_t kMaxEncoderRecoverAttempts = 2;
+        uint32_t encoderRecoverAttempts = 0;
+        bool encoderJustRecovered = false;
+        // Shared encoder-recovery path for both the immediate EncodeFrame-failure
+        // path and the stall backstop below. Returns true when the encoder reopened.
+        // Reopen == reconfigurePipeline(false) -> HostVideoEncoder::Initialize(),
+        // which starts the new encoder with a forced IDR (m_ForceIdr=true), so the
+        // first frame after recovery is a self-contained keyframe the client can
+        // decode without any earlier reference frame. ForceKeyFrame() +
+        // idrRecoveryPending make that explicit and give the recovery IDR the
+        // redundant WAN pass / exempt it from queue-drain skips.
+        // Encoder switching follows the existing rule: in auto mode
+        // (encoderPreference != 1) the failed hardware encoder is excluded for the
+        // session so Initialize() picks the next candidate in priority order
+        // (hevc_qsv -> hevc_mf -> h264_nvenc -> ... -> software); with a fixed
+        // encoder preference the same encoder is reopened, never switched.
+        // NOTE: EncodeFrame() returns only bool, so this layer cannot tell
+        // AVERROR_INVALIDDATA apart from other encoder failures (the FFmpeg error
+        // code is only logged inside HostVideoEncoder::EncodeFrame). Any
+        // EncodeFrame() failure is therefore treated as a fatal encoder failure
+        // and recovered immediately; distinguishing INVALIDDATA specifically would
+        // need a new accessor on HostVideoEncoder (e.g. GetLastEncodeError()),
+        // which is out of scope for this commit (OsmiumEngine.cpp only).
+        auto recoverEncoder = [&](const char* reason) -> bool
+        {
+            const uint64_t recoverNowMs = NowMillis();
+            lastEncoderRecoverMs = recoverNowMs;
+            std::string failedEnc = ctx->encoder.GetEncoderName();
+            OSM_LOG_WARN(
+                "Host video encoder %s failed (%s; errors=%u, empty=%u); recovering pipeline",
+                failedEnc.c_str(), reason, consecutiveEncodeErrors, consecutiveEmptyEncodes);
+            if (ctx->encoder.GetD3dInputDevice())
+            {
+                allowGpuEncoderInput = false;
+            }
+            else if (ctx->encoder.IsHardwareEncoder() && ctx->config.encoderPreference != 1 && !failedEnc.empty())
+            {
+                ctx->encoder.ExcludeEncoderForSession(failedEnc);
+            }
+            consecutiveEncodeErrors = 0;
+            consecutiveEmptyEncodes = 0;
+            lastEncodedPacketMs = recoverNowMs;
+            if (!reconfigurePipeline(false))
+            {
+                ++encoderRecoverAttempts;
+                OSM_LOG_ERROR(
+                    "Host video encoder %s failed to reopen (failed recovery %u/%u)",
+                    failedEnc.c_str(), encoderRecoverAttempts, kMaxEncoderRecoverAttempts);
+                return false;
+            }
+            ctx->encoder.ForceKeyFrame();
+            ctx->idrRecoveryPending.store(true, std::memory_order_release);
+            encoderJustRecovered = true;
+            OSM_LOG_INFO("Host video encoder recovered: %s -> %s (forced IDR next frame)",
+                         failedEnc.c_str(), ctx->encoder.GetEncoderName().c_str());
+            return true;
+        };
+        // Fatal path: recovery failed twice in a row. Stop the video loop (the
+        // tail cleanup below still runs: encoder/capture shutdown) and report the
+        // failure through the existing session-ended callback instead of leaving
+        // the client frozen on the last frame. Mirrors the keepalive-timeout path
+        // in HostRecvLoop (stopFlag + onEnded + break). Shutdown() does not clear
+        // the encoder name, so GetEncoderName() still identifies the failed one.
+        auto failSessionForEncoder = [&]()
+        {
+            std::string msg = "Video encoder " + ctx->encoder.GetEncoderName() +
+                " failed and could not recover; session ended";
+            OSM_LOG_ERROR("%s", msg.c_str());
+            ctx->stopFlag.store(true, std::memory_order_release);
+            if (ctx->callbacks.onEnded)
+            {
+                ctx->callbacks.onEnded(-1, msg.c_str());
+            }
+        };
         double avgEncodeMs = 0.0;
         struct StageTiming
         {
@@ -961,6 +1042,8 @@ namespace
                 reconfigurePipeline(false);
                 consecutiveEncodeErrors = 0;
                 consecutiveEmptyEncodes = 0;
+                encoderRecoverAttempts = 0;
+                encoderJustRecovered = false;
                 lastEncodedPacketMs = NowMillis();
             }
 
@@ -1386,6 +1469,8 @@ namespace
                     if (encoded)
                     {
                         consecutiveEncodeErrors = 0;
+                        encoderRecoverAttempts = 0;
+                        encoderJustRecovered = false;
                         double encMs = static_cast<double>(sendStartUs - encStartUs) / 1000.0;
                         avgEncodeMs = (avgEncodeMs * 0.85) + (encMs * 0.15);
 
@@ -1643,6 +1728,37 @@ namespace
                     {
                         ctx->droppedFrames.fetch_add(1);
                         consecutiveEncodeErrors++;
+                        // A reopen that looked fine but fails on the very next frame did
+                        // not actually recover the encoder; count it as a failed cycle.
+                        if (encoderJustRecovered)
+                        {
+                            encoderJustRecovered = false;
+                            if (++encoderRecoverAttempts >= kMaxEncoderRecoverAttempts)
+                            {
+                                failSessionForEncoder();
+                                break;
+                            }
+                        }
+                        // Commit 2: once hevc_qsv rejects a frame with
+                        // AVERROR_INVALIDDATA (-1094995529) the encoder never recovers
+                        // on its own — the old code waited for 8 consecutive errors
+                        // before reopening, and a reopen that failed was silently
+                        // ignored, so the client froze on the last frame forever.
+                        // Recover on the first failure of a streak instead (throttled
+                        // to one attempt per 1500 ms, same as the stall backstop).
+                        // EncodeFrame() returns only bool, so every failure is
+                        // treated this way; see the note on recoverEncoder.
+                        const uint64_t failNowMs = NowMillis();
+                        if (consecutiveEncodeErrors == 1 &&
+                            (failNowMs - lastEncoderRecoverMs) >= 1500)
+                        {
+                            if (!recoverEncoder("immediate") &&
+                                encoderRecoverAttempts >= kMaxEncoderRecoverAttempts)
+                            {
+                                failSessionForEncoder();
+                                break;
+                            }
+                        }
                     }
 
                     uint64_t encNowMs = NowMillis();
@@ -1650,24 +1766,12 @@ namespace
                         (consecutiveEmptyEncodes >= 15 && (encNowMs - lastEncodedPacketMs) >= 1000);
                     if (encoderStalled && (encNowMs - lastEncoderRecoverMs) >= 1500)
                     {
-                        lastEncoderRecoverMs = encNowMs;
-                        std::string stalledEnc = ctx->encoder.GetEncoderName();
-                        OSM_LOG_WARN(
-                            "Host video encoder %s stalled/failed (errors=%u, empty=%u); recovering pipeline",
-                            stalledEnc.c_str(), consecutiveEncodeErrors, consecutiveEmptyEncodes);
-                        if (ctx->encoder.GetD3dInputDevice())
+                        if (!recoverEncoder("stall") &&
+                            encoderRecoverAttempts >= kMaxEncoderRecoverAttempts)
                         {
-                            allowGpuEncoderInput = false;
+                            failSessionForEncoder();
+                            break;
                         }
-                        else if (ctx->encoder.IsHardwareEncoder() && ctx->config.encoderPreference != 1 && !stalledEnc.
-                            empty())
-                        {
-                            ctx->encoder.ExcludeEncoderForSession(stalledEnc);
-                        }
-                        consecutiveEncodeErrors = 0;
-                        consecutiveEmptyEncodes = 0;
-                        lastEncodedPacketMs = encNowMs;
-                        reconfigurePipeline(false);
                     }
                 }
             }
