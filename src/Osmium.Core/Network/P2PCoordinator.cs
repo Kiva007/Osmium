@@ -367,6 +367,14 @@ public sealed class HostSessionActiveInfo
         get;
         init;
     }
+
+    /// <summary>True when the session runs over LAN direct mode. Set from the handshake-time lanMode flag,
+    /// not from the transport route value.</summary>
+    public bool IsLan
+    {
+        get;
+        init;
+    }
 }
 
 public sealed partial class P2PCoordinator : IDisposable
@@ -398,6 +406,7 @@ public sealed partial class P2PCoordinator : IDisposable
 
     private readonly object _clientLock = new();
     private string? _activeClientSessionId;
+    private bool _activeClientLanMode;
     private string? _activeClientTargetId;
     private bool _peerEndedClientSession;
     private bool _activeClientSessionEstablished;
@@ -480,6 +489,25 @@ public sealed partial class P2PCoordinator : IDisposable
     public bool IsHostStreaming => _activeHostHandle != IntPtr.Zero && _hostSessionEstablished;
     public bool IsHostViewOnly => _hostViewOnlySession;
     public bool IsClientSessionActive => Volatile.Read(ref _activeClientSessionCount) > 0;
+
+    /// <summary>True while this machine is controlling a peer over cloud signaling (not LAN). The UI layer
+    /// uses this to ask before switching to LAN-only mode mid-session.</summary>
+    public bool IsCloudClientSessionActive
+    {
+        get
+        {
+            lock (_clientLock)
+            {
+                return Volatile.Read(ref _activeClientSessionCount) > 0 && !_activeClientLanMode;
+            }
+        }
+    }
+
+    /// <summary>True while this machine is being controlled over cloud signaling (not LAN).</summary>
+    public bool IsCloudHostSessionActive => IsHostStreaming && ActiveHostSessionInfo is { IsLan: false };
+
+    /// <summary>True while any cloud remote-control session (client or host) is active.</summary>
+    public bool IsCloudSessionActive => IsCloudClientSessionActive || IsCloudHostSessionActive;
     public bool IsAnyRemoteSessionActive => IsHostStreaming || IsClientSessionActive;
     public bool EffectiveAllowRemoteControl => _settings.Settings.AllowRemoteControl && !IsClientSessionActive;
 
@@ -1779,6 +1807,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     lock (_clientLock)
                     {
                         _activeClientSessionId = sessionId;
+                        _activeClientLanMode = lanMode;
                         _activeClientTargetId = recordTarget;
                         _peerEndedClientSession = false;
                         _activeClientSessionEstablished = false;
@@ -1800,6 +1829,7 @@ public sealed partial class P2PCoordinator : IDisposable
                             peerEnded = _peerEndedClientSession;
                             wasEstablished = _activeClientSessionEstablished;
                             _activeClientSessionId = null;
+                            _activeClientLanMode = false;
                             _activeClientTargetId = null;
                             _peerEndedClientSession = false;
                             _activeClientSessionEstablished = false;
@@ -1859,6 +1889,7 @@ public sealed partial class P2PCoordinator : IDisposable
                 lock (_clientLock)
                 {
                     _activeClientSessionId = sessionId;
+                    _activeClientLanMode = lanMode;
                     _activeClientTargetId = recordTarget;
                     _peerEndedClientSession = false;
                     _activeClientSessionEstablished = false;
@@ -1878,6 +1909,7 @@ public sealed partial class P2PCoordinator : IDisposable
                     {
                         wasEstablished = _activeClientSessionEstablished;
                         _activeClientSessionId = null;
+                        _activeClientLanMode = false;
                         _activeClientTargetId = null;
                         _peerEndedClientSession = false;
                         _activeClientSessionEstablished = false;

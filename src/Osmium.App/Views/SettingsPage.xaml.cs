@@ -461,6 +461,7 @@ public sealed partial class SettingsPage : Page
         LanEnabledSwitch.IsOn = s.LanEnabled;
         LanPortBox.Value = s.LanPort is >= 1 and <= 65535 ? s.LanPort : LanNetwork.DefaultSignalingPort;
         LanAllowIncomingSwitch.IsOn = s.LanAllowIncoming;
+        LanOnlyModeSwitch.IsOn = s.LanOnlyMode;
 
         PopulateResolutionCombo(s.TargetWidth, s.TargetHeight);
         s.Fps = Math.Clamp(s.Fps > 0 ? s.Fps : 60, OsmiumSettings.MinStreamFps, OsmiumSettings.MaxStreamFps);
@@ -734,6 +735,8 @@ public sealed partial class SettingsPage : Page
         RowLanPort.Description = LocalizationService.GetString("Set_LanPortDesc");
         RowLanAllowIncoming.Title = LocalizationService.GetString("Set_LanAllowIncoming");
         RowLanAllowIncoming.Description = LocalizationService.GetString("Set_LanAllowIncomingDesc");
+        RowLanOnlyMode.Title = LocalizationService.GetString("Set_LanOnlyMode");
+        RowLanOnlyMode.Description = LocalizationService.GetString("Set_LanOnlyModeDesc");
         LanFixedCodeHintText.Text = LocalizationService.GetString("Set_LanFixedCodeHint");
 
         RowShowSidebarDevices.Title = LocalizationService.GetString("Set_ShowSidebarDevices");

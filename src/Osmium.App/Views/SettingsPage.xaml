@@ -898,6 +898,12 @@
                                           Toggled="LanAllowIncomingSwitch_Toggled" />
                         </controls:SettingsRowCard>
 
+                        <controls:SettingsRowCard x:Name="RowLanOnlyMode" Glyph="&#xE9A6;">
+                            <ToggleSwitch x:Name="LanOnlyModeSwitch"
+                                          Style="{StaticResource OsmiumCompactToggleStyle}"
+                                          Toggled="LanOnlyModeSwitch_Toggled" />
+                        </controls:SettingsRowCard>
+
                         <TextBlock x:Name="LanFixedCodeHintText"
                                    FontSize="12"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"

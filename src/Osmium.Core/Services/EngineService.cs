@@ -65,6 +65,7 @@ public sealed class EngineService : IDisposable
 {
     private readonly OsmiumLogDelegate _nativeLogDelegate;
     private readonly Timer _ltokenRefreshTimer;
+    private readonly SemaphoreSlim _onlineModeLock = new(1, 1);
     private int _rotatingWsAuth;
     private long _lastWsAuthRotateTickMs;
     private bool _initialized;
@@ -186,6 +187,10 @@ public sealed class EngineService : IDisposable
 
         Signaling.AccountAuthStatusChanged += authed =>
         {
+            // LAN-only mode: the signaling loop is stopped, so no auth refresh or device refresh is
+            // triggered from signaling events. An event already in flight when the mode flips is dropped here.
+            if (SettingsService.Settings.LanOnlyMode) return;
+
             if (!authed && AccountService.IsLoggedIn)
             {
                 if (Signaling.IsDeviceIdRejectedForAuth(AccountService.BoundDeviceId))
@@ -211,6 +216,7 @@ public sealed class EngineService : IDisposable
         _ltokenRefreshTimer = new Timer(_ =>
         {
             if (Volatile.Read(ref _disposed) != 0) return;
+            if (SettingsService.Settings.LanOnlyMode) return;
             if (!AccountService.IsLoggedIn) return;
             if (Signaling.IsDeviceIdRejectedForAuth(AccountService.BoundDeviceId)) return;
             if (AccountService.IsLtokenExpiringSoon ||
@@ -346,6 +352,12 @@ public sealed class EngineService : IDisposable
 
     public void ConnectSignaling()
     {
+        if (SettingsService.Settings.LanOnlyMode)
+        {
+            Logging.Info("[ConnectivityMode] ConnectSignaling skipped: LAN-only mode");
+            return;
+        }
+
         var id = SettingsService.Identity;
         var powerProfile = GetLocalPowerProfile();
         Signaling.Start(SettingsService.Settings.SignalingServerUrl, id.DeviceId, id.DeviceName,
@@ -354,6 +366,45 @@ public sealed class EngineService : IDisposable
             powerProfile,
             SettingsService.Settings.HostAllowQuickLaunch,
             id.DeviceSecret);
+    }
+
+    /// <summary>Switches between online mode (cloud signaling on) and LAN-only mode (cloud signaling off).
+    /// Idempotent; calls are serialized so rapid toggles execute in order and the last call wins. The setting
+    /// is saved before the loop is stopped/started, so the gates already see the new mode while it winds down.</summary>
+    public async Task SetOnlineModeAsync(bool online)
+    {
+        await _onlineModeLock.WaitAsync();
+        try
+        {
+            bool lanOnly = !online;
+            if (SettingsService.Settings.LanOnlyMode == lanOnly)
+            {
+                Logging.Info($"[ConnectivityMode] already {(online ? "online" : "LAN-only")}, no change");
+                return;
+            }
+
+            SettingsService.Settings.LanOnlyMode = lanOnly;
+            SettingsService.SaveSettings();
+            Logging.Info($"[ConnectivityMode] mode changed to {(online ? "online" : "LAN-only")}");
+            if (lanOnly)
+            {
+                await Signaling.StopAsync();
+            }
+            else
+            {
+                ConnectSignaling();
+            }
+        }
+        finally
+        {
+            try
+            {
+                _onlineModeLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
     }
 
     public Task SyncSignalingStatusAsync()
@@ -470,6 +521,7 @@ public sealed class EngineService : IDisposable
 
     private async Task EnsureFreshLtokenForSignalingAsync()
     {
+        if (SettingsService.Settings.LanOnlyMode) return;
         if (!AccountService.IsLoggedIn) return;
         if (Signaling.IsDeviceIdRejectedForAuth(AccountService.BoundDeviceId)) return;
         if (Interlocked.CompareExchange(ref _rotatingWsAuth, 1, 0) != 0) return;
@@ -499,6 +551,7 @@ public sealed class EngineService : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         _ltokenRefreshTimer.Dispose();
+        _onlineModeLock.Dispose();
         QuickLaunch.Dispose();
         LanServer.Dispose();
         LanDiscovery.Dispose();

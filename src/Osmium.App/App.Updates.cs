@@ -22,6 +22,11 @@ public partial class App
 
     private async Task CheckForUpdateAsync()
     {
+        if (Engine.SettingsService.Settings.LanOnlyMode)
+        {
+            Engine.Logging.Info("[ConnectivityMode] Skipping automatic update check: LAN-only mode is on.");
+            return;
+        }
         if (_checkingForUpdate || _updateLifetime.IsCancellationRequested) return;
         _checkingForUpdate = true;
         try

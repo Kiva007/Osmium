@@ -137,6 +137,9 @@ public sealed class OsmiumSettings
     /// <summary>When false, this machine never accepts inbound LAN connections (it can still connect out).</summary>
     public bool LanAllowIncoming { get; set; } = true;
 
+    /// <summary>When true, cloud signaling and account background refresh stay off; only LAN direct mode is used. Defaults to false, so existing configs stay online; the value survives restarts.</summary>
+    public bool LanOnlyMode { get; set; } = false;
+
     [JsonIgnore]
     public string SignalingServerUrl => string.IsNullOrWhiteSpace(SignalingServerOverride)
         ? FixedSignalingServerUrl

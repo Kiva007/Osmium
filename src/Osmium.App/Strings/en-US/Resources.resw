@@ -259,6 +259,9 @@
   <data name="Dialog_Deny" xml:space="preserve"><value>Deny</value></data>
   <data name="Dialog_Ok" xml:space="preserve"><value>OK</value></data>
   <data name="Dialog_Cancel" xml:space="preserve"><value>Cancel</value></data>
+  <data name="Dialog_CloudSessionDisconnectTitle" xml:space="preserve"><value>End the active cloud session?</value></data>
+  <data name="Dialog_CloudSessionDisconnectText" xml:space="preserve"><value>Switching to LAN-only mode will disconnect the active cloud remote session. LAN sessions are not affected.</value></data>
+  <data name="Dialog_CloudSessionDisconnectConfirm" xml:space="preserve"><value>Switch to LAN-only</value></data>
   <data name="Dialog_Close" xml:space="preserve"><value>Close</value></data>
   <data name="Conn_InvalidId" xml:space="preserve"><value>Please enter a valid target Device ID</value></data>
   <data name="Conn_EmptyCode" xml:space="preserve"><value>Please enter an access code</value></data>
@@ -1006,4 +1009,6 @@
   <data name="Set_LanAllowIncoming" xml:space="preserve"><value>Allow LAN connections</value></data>
   <data name="Set_LanAllowIncomingDesc" xml:space="preserve"><value>When off, this computer rejects inbound LAN connections but can still connect out</value></data>
   <data name="Set_LanFixedCodeHint" xml:space="preserve"><value>LAN uses only the access code (temporary or fixed code). For unattended use, enable the fixed code and make it strong; repeated failed attempts temporarily block the source IP.</value></data>
+  <data name="Set_LanOnlyMode" xml:space="preserve"><value>LAN-only mode</value></data>
+  <data name="Set_LanOnlyModeDesc" xml:space="preserve"><value>Disconnect from the cloud server and use LAN only. LAN discovery and existing LAN sessions keep working.</value></data>
 </root>

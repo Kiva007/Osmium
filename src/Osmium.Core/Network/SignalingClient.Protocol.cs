@@ -978,6 +978,18 @@ public sealed partial class SignalingClient : IDisposable
         return failures;
     }
 
+    /// <summary>True when the given loop generation is still the current one. A superseded loop must not
+    /// flip shared connection state or complete the new generation's pending register/pong.</summary>
+    private bool IsCurrentLoopGeneration(int generation) => generation == Volatile.Read(ref _loopGeneration);
+
+    /// <summary>Records a failure only for the current loop generation; a superseded loop returns the
+    /// current count without incrementing or flipping state.</summary>
+    private int RecordFailureForGeneration(int generation, SignalingConnectionState offlineState, string detail)
+    {
+        if (!IsCurrentLoopGeneration(generation)) return Volatile.Read(ref _consecutiveFailures);
+        return RecordFailure(offlineState, detail);
+    }
+
     private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
     {
         if (e.IsAvailable)
@@ -1078,6 +1090,7 @@ public sealed partial class SignalingClient : IDisposable
     }
 
     private async Task RunHeartbeatLoopAsync(
+        int generation,
         ClientWebSocket ws,
         TaskCompletionSource<bool> registerTcs,
         Action markHeartbeatAbort,
@@ -1103,8 +1116,12 @@ public sealed partial class SignalingClient : IDisposable
 
         if (!registered)
         {
-            int failures = RecordFailure(SignalingConnectionState.Error, "Signaling registration timeout");
-            _log.Warn($"Signaling registration timed out ({failures}/{OfflineFailureThreshold})");
+            int failures = RecordFailureForGeneration(generation, SignalingConnectionState.Error,
+                "Signaling registration timeout");
+            if (IsCurrentLoopGeneration(generation))
+            {
+                _log.Warn($"Signaling registration timed out ({failures}/{OfflineFailureThreshold})");
+            }
             markHeartbeatAbort();
             try
             {
@@ -1171,8 +1188,12 @@ public sealed partial class SignalingClient : IDisposable
                 continue;
             }
 
-            int failures = RecordFailure(SignalingConnectionState.Error, "Signaling heartbeat timeout");
-            _log.Warn($"Signaling heartbeat missed ({failures}/{OfflineFailureThreshold})");
+            int failures = RecordFailureForGeneration(generation, SignalingConnectionState.Error,
+                "Signaling heartbeat timeout");
+            if (IsCurrentLoopGeneration(generation))
+            {
+                _log.Warn($"Signaling heartbeat missed ({failures}/{OfflineFailureThreshold})");
+            }
 
             if (!sent || failures >= OfflineFailureThreshold - 1)
             {
@@ -1190,7 +1211,7 @@ public sealed partial class SignalingClient : IDisposable
         }
     }
 
-    private async Task RunLoopAsync(CancellationTokenSource loopCts)
+    private async Task RunLoopAsync(int generation, CancellationTokenSource loopCts)
     {
         using var ownedCts = loopCts;
         CancellationToken ct = ownedCts.Token;
@@ -1202,7 +1223,8 @@ public sealed partial class SignalingClient : IDisposable
 
             try
             {
-                if (State == SignalingConnectionState.Disconnected &&
+                if (IsCurrentLoopGeneration(generation) &&
+                    State == SignalingConnectionState.Disconnected &&
                     Volatile.Read(ref _consecutiveFailures) < OfflineFailureThreshold)
                 {
                     SetState(SignalingConnectionState.Connecting, $"Connecting to {_serverUrl}");
@@ -1333,8 +1355,8 @@ public sealed partial class SignalingClient : IDisposable
 
                 using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 var pingTask = Task.Run(
-                    () => RunHeartbeatLoopAsync(ws, registerTcs, () => Volatile.Write(ref heartbeatAborted, 1),
-                        pingCts.Token),
+                    () => RunHeartbeatLoopAsync(generation, ws, registerTcs,
+                        () => Volatile.Write(ref heartbeatAborted, 1), pingCts.Token),
                     pingCts.Token);
 
                 try
@@ -1353,7 +1375,8 @@ public sealed partial class SignalingClient : IDisposable
                     }
                 }
 
-                if (!ct.IsCancellationRequested && Volatile.Read(ref heartbeatAborted) == 0)
+                if (!ct.IsCancellationRequested && Volatile.Read(ref heartbeatAborted) == 0 &&
+                    IsCurrentLoopGeneration(generation))
                 {
                     int failures = RecordFailure(SignalingConnectionState.Disconnected, "Signaling connection closed");
                     _log.Warn($"Signaling connection closed ({failures}/{OfflineFailureThreshold})");
@@ -1367,7 +1390,7 @@ public sealed partial class SignalingClient : IDisposable
             {
                 if (ct.IsCancellationRequested) break;
 
-                if (Volatile.Read(ref heartbeatAborted) == 0)
+                if (Volatile.Read(ref heartbeatAborted) == 0 && IsCurrentLoopGeneration(generation))
                 {
                     LastError = ex.Message;
                     int failures = RecordFailure(SignalingConnectionState.Error, ex.Message);
@@ -1376,14 +1399,20 @@ public sealed partial class SignalingClient : IDisposable
             }
             finally
             {
-                CompletePendingRegister(false);
-                CompletePendingPong(false);
-                if (activeWs != null && ReferenceEquals(_ws, activeWs))
+                // Generation gate: a superseded loop must not complete the new generation's pending
+                // register/pong or clear its socket. Its own pending TCS was already completed with
+                // false when the new generation called BeginPendingRegister/BeginPendingPong.
+                if (IsCurrentLoopGeneration(generation))
                 {
-                    _isTransportRegistered = false;
-                    _accountAuthenticated = false;
-                    _registerInFlight = false;
-                    Interlocked.CompareExchange(ref _ws, null, activeWs);
+                    CompletePendingRegister(false);
+                    CompletePendingPong(false);
+                    if (activeWs != null && ReferenceEquals(_ws, activeWs))
+                    {
+                        _isTransportRegistered = false;
+                        _accountAuthenticated = false;
+                        _registerInFlight = false;
+                        Interlocked.CompareExchange(ref _ws, null, activeWs);
+                    }
                 }
             }
 
@@ -1406,6 +1435,10 @@ public sealed partial class SignalingClient : IDisposable
                 }
             }
         }
+
+        _log.Info(IsCurrentLoopGeneration(generation)
+            ? $"[SignalingLoop] loop exited generation={generation}"
+            : $"[SignalingLoop] loop exited generation={generation} (cancelled)");
     }
 
     private void SetState(SignalingConnectionState state, string detail)
@@ -1431,5 +1464,6 @@ public sealed partial class SignalingClient : IDisposable
         NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         Stop();
         _sendLock.Dispose();
+        _lifecycleLock.Dispose();
     }
 }

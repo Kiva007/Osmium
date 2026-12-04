@@ -1079,7 +1079,8 @@ public sealed partial class P2PCoordinator : IDisposable
                     ControllerDisplayName = controllerDisplay,
                     HostDisplayName = localHostDisplay,
                     ActiveEndpoint = epSb.ToString(),
-                    TransportRoute = transportRoute
+                    TransportRoute = transportRoute,
+                    IsLan = lanMode
                 };
 
                 startedHost = true;

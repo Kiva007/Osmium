@@ -15,6 +15,7 @@ namespace Osmium.App.Views;
 public sealed partial class SettingsPage : Page
 {
     private bool _selectingPrivacyWallpaper;
+    private bool _switchingConnectivityMode;
 
     private void RefreshPrivacyWallpaperButtons()
     {
@@ -479,6 +480,60 @@ public sealed partial class SettingsPage : Page
         settings.Settings.LanAllowIncoming = LanAllowIncomingSwitch.IsOn;
         settings.SaveSettings();
         App.Engine.ApplyLanSettings();
+    }
+
+    private async void LanOnlyModeSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        if (_switchingConnectivityMode) return;
+        bool lanOnly = LanOnlyModeSwitch.IsOn;
+        App.Engine.Logging.Info($"[ConnectivityMode] User {(lanOnly ? "enabled" : "disabled")} LAN-only mode.");
+        if (lanOnly && App.Engine.Coordinator.IsCloudSessionActive)
+        {
+            var dlg = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                RequestedTheme = ActualTheme,
+                Title = LocalizationService.GetString("Dialog_CloudSessionDisconnectTitle"),
+                Content = new TextBlock
+                {
+                    Text = LocalizationService.GetString("Dialog_CloudSessionDisconnectText"),
+                    FontSize = 13,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxWidth = 420
+                },
+                PrimaryButtonText = LocalizationService.GetString("Dialog_CloudSessionDisconnectConfirm"),
+                CloseButtonText = LocalizationService.GetString("Dialog_Cancel"),
+                DefaultButton = ContentDialogButton.Primary
+            };
+            if (await dlg.ShowAsync() != ContentDialogResult.Primary)
+            {
+                App.Engine.Logging.Info("[ConnectivityMode] User cancelled switching to LAN-only mode; cloud session kept.");
+                _loading = true;
+                LanOnlyModeSwitch.IsOn = false;
+                _loading = false;
+                return;
+            }
+            App.Engine.Logging.Info("[ConnectivityMode] User confirmed switching to LAN-only mode; active cloud session will end.");
+        }
+        _switchingConnectivityMode = true;
+        LanOnlyModeSwitch.IsEnabled = false;
+        try
+        {
+            await App.Engine.SetOnlineModeAsync(!lanOnly);
+        }
+        catch (Exception ex)
+        {
+            App.Engine.Logging.Warn($"[ConnectivityMode] Switching connectivity mode failed: {ex.GetType().Name}");
+            _loading = true;
+            LanOnlyModeSwitch.IsOn = !lanOnly;
+            _loading = false;
+        }
+        finally
+        {
+            _switchingConnectivityMode = false;
+            LanOnlyModeSwitch.IsEnabled = true;
+        }
     }
 
     private void LanPortBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)

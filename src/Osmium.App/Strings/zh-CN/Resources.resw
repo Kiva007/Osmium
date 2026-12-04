@@ -259,6 +259,9 @@
   <data name="Dialog_Deny" xml:space="preserve"><value>拒绝</value></data>
   <data name="Dialog_Ok" xml:space="preserve"><value>确定</value></data>
   <data name="Dialog_Cancel" xml:space="preserve"><value>取消</value></data>
+  <data name="Dialog_CloudSessionDisconnectTitle" xml:space="preserve"><value>结束正在进行的云端会话？</value></data>
+  <data name="Dialog_CloudSessionDisconnectText" xml:space="preserve"><value>切换到仅局域网模式会断开正在进行的云端远程会话，局域网会话不受影响。</value></data>
+  <data name="Dialog_CloudSessionDisconnectConfirm" xml:space="preserve"><value>切换到仅局域网</value></data>
   <data name="Dialog_Close" xml:space="preserve"><value>关闭</value></data>
   <data name="Conn_InvalidId" xml:space="preserve"><value>请输入有效的对方设备ID</value></data>
   <data name="Conn_EmptyCode" xml:space="preserve"><value>请输入远控代码</value></data>
@@ -1006,4 +1009,6 @@
   <data name="Set_LanAllowIncoming" xml:space="preserve"><value>允许局域网连接</value></data>
   <data name="Set_LanAllowIncomingDesc" xml:space="preserve"><value>关闭后本机不接受局域网连接，仍可主动连接其他设备</value></data>
   <data name="Set_LanFixedCodeHint" xml:space="preserve"><value>局域网只用访问码验证（临时码或固定码）。无人值守时请使用固定码，并设为足够强的码；认证失败多次后对方 IP 会被暂时屏蔽。</value></data>
+  <data name="Set_LanOnlyMode" xml:space="preserve"><value>仅局域网模式</value></data>
+  <data name="Set_LanOnlyModeDesc" xml:space="preserve"><value>断开云端服务器，仅使用局域网。局域网发现与已有局域网会话不受影响。</value></data>
 </root>

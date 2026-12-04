@@ -778,6 +778,8 @@ public sealed partial class SignalingClient : IDisposable, ISessionSignaling
     private ClientWebSocket? _ws;
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
+    private int _loopGeneration;
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private CancellationTokenSource? _reconnectDelayWakeCts;
     private CancellationTokenSource? _activeConnectWakeCts;
     private CancellationTokenSource? _heartbeatWakeCts;
@@ -931,25 +933,63 @@ public sealed partial class SignalingClient : IDisposable, ISessionSignaling
     public void Start(string serverUrl, string deviceId, string deviceName, bool allowRemote, string? ltoken = null,
         LocalPowerProfile? powerProfile = null, bool allowQuickLaunch = false, string? deviceSecret = null)
     {
-        StopInternal(resetState: false);
-        _serverUrl = NormalizeServerUrl(serverUrl);
-        _deviceId = deviceId;
-        if (deviceSecret != null) _deviceSecret = deviceSecret;
-        _deviceName = deviceName;
-        _allowRemote = allowRemote;
-        _allowQuickLaunch = allowQuickLaunch;
-        if (ltoken != null) _ltoken = ltoken;
-        if (powerProfile != null) _powerProfile = powerProfile;
-        _accountAuthenticated = false;
-        _registerInFlight = false;
-        _registeredLtoken = string.Empty;
-        _lastRegisterDeviceId = string.Empty;
-        _previousRegisterDeviceId = string.Empty;
-        _lastRegisterLtoken = string.Empty;
+        // Fire-and-forget: the handoff (stop old loop, start new one) is serialized on _lifecycleLock
+        // inside StartAsync. The only caller is EngineService.ConnectSignaling.
+        _ = StartAsync(serverUrl, deviceId, deviceName, allowRemote, ltoken, powerProfile, allowQuickLaunch,
+            deviceSecret);
+    }
 
-        var cts = new CancellationTokenSource();
-        _loopCts = cts;
-        _loopTask = Task.Run(() => RunLoopAsync(cts));
+    private async Task StartAsync(string serverUrl, string deviceId, string deviceName, bool allowRemote,
+        string? ltoken, LocalPowerProfile? powerProfile, bool allowQuickLaunch, string? deviceSecret)
+    {
+        try
+        {
+            await _lifecycleLock.WaitAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            await StopLoopLockedAsync();
+
+            _serverUrl = NormalizeServerUrl(serverUrl);
+            _deviceId = deviceId;
+            if (deviceSecret != null) _deviceSecret = deviceSecret;
+            _deviceName = deviceName;
+            _allowRemote = allowRemote;
+            _allowQuickLaunch = allowQuickLaunch;
+            if (ltoken != null) _ltoken = ltoken;
+            if (powerProfile != null) _powerProfile = powerProfile;
+            _accountAuthenticated = false;
+            _registerInFlight = false;
+            _registeredLtoken = string.Empty;
+            _lastRegisterDeviceId = string.Empty;
+            _previousRegisterDeviceId = string.Empty;
+            _lastRegisterLtoken = string.Empty;
+
+            int generation = Interlocked.Increment(ref _loopGeneration);
+            var cts = new CancellationTokenSource();
+            _loopCts = cts;
+            _loopTask = Task.Run(() => RunLoopAsync(generation, cts));
+            _log.Info($"[SignalingLoop] start generation={generation}");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn($"[SignalingLoop] start failed: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            try
+            {
+                _lifecycleLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
     }
 
     public void UpdateDeviceIdentity(string deviceId, string? deviceSecret = null, string? ltoken = null)
@@ -1025,6 +1065,57 @@ public sealed partial class SignalingClient : IDisposable, ISessionSignaling
     public void Stop()
     {
         StopInternal(resetState: true);
+        _log.Info("[SignalingLoop] stopped (sync)");
+    }
+
+    /// <summary>Stops the signaling loop and waits up to 5 s for it to exit. Serialized with StartAsync on
+    /// _lifecycleLock, so rapid online/offline switches run in order and leave at most one loop running.</summary>
+    public async Task StopAsync()
+    {
+        try
+        {
+            await _lifecycleLock.WaitAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            await StopLoopLockedAsync();
+            Interlocked.Exchange(ref _consecutiveFailures, 0);
+            SetState(SignalingConnectionState.Disconnected, "Stopped");
+            _log.Info("[SignalingLoop] stopped");
+        }
+        finally
+        {
+            try
+            {
+                _lifecycleLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    /// <summary>Assumes _lifecycleLock is held. Cancels the current loop and waits up to 5 s for it to exit.
+    /// Never waits forever and never throws for a late loop: a loop still running after the timeout is left to
+    /// exit on its own, and its late callbacks are isolated by _loopGeneration (see RunLoopAsync).</summary>
+    private async Task StopLoopLockedAsync()
+    {
+        Task? oldTask = _loopTask;
+        _loopTask = null;
+        StopInternal(resetState: false);
+        if (oldTask == null) return;
+
+        Task finished = await Task.WhenAny(oldTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        if (!ReferenceEquals(finished, oldTask))
+        {
+            _log.Warn(
+                "[SignalingLoop] previous loop did not exit within 5 s; continuing, late callbacks are isolated by generation");
+        }
     }
 
     private void StopInternal(bool resetState)

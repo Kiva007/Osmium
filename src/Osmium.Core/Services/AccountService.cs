@@ -183,6 +183,12 @@ public sealed partial class AccountService : IDisposable
 
     public async Task InitializeOnStartupAsync()
     {
+        if (_settings.Settings.LanOnlyMode)
+        {
+            _log.Info("[ConnectivityMode] AccountService startup refresh skipped: LAN-only mode");
+            return;
+        }
+
         if (!IsLoggedIn) return;
         try
         {
