@@ -251,8 +251,34 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             Backend backend = Backend::Unknown;
             // Backoff step for the current GDI-fallback episode. Step 0 retries after
             // 1000 ms, then 2000 / 4000 / 8000 / 16000 ms, capped at 30000 ms
-            // (DxgiBackoffDelayMs). Reset to 0 on fallback entry and on DXGI recovery.
+            // (DxgiBackoffDelayMs). Reset to 0 ONLY when a frame is actually acquired
+            // and read back (DXGI recovery, end of CaptureNextFrame). A (re)build that
+            // never yields a frame advances the step instead -- the old "reset on
+            // interface built" is what let a build that kept failing at AcquireNextFrame
+            // restart the 1s backoff forever (see [FIXES-V3] in InitDuplication).
             uint32_t backoffStep = 0;
+            // [FIXES-V3] True while the current duplication interface has not yet
+            // produced a frame that was both acquired and read back. Set when
+            // InitDuplication() builds the interface; cleared only on the success
+            // path at the end of CaptureNextFrame. Until it clears, the rebuild does
+            // not count as a successful retry: the backoff is neither cleared nor
+            // reset, and a first-frame failure advances it instead of restarting it.
+            bool awaitingFirstFrame = false;
+            // [FIXES-V3] Identity of the adapter/output the last InitDuplication()
+            // enumeration selected, so the backend-switch / retry log lines can name
+            // the capture adapter. (The Intel UHD name in the encoder log is the
+            // encode card, not the adapter this output belongs to -- the two must not
+            // be confused when diagnosing why duplication fails.) "unknown" until the
+            // first enumeration gets far enough to stash them.
+            bool hasAdapterLuid = false;
+            uint32_t adapterLuidLow = 0;
+            int32_t adapterLuidHigh = 0;
+            char displayDeviceName[64]{};
+            // [FIXES-V3] Refresh rate (Hz) of the captured display's current mode,
+            // stashed with the adapter identity above; 0 means unknown. Together with
+            // the resolution / color space / HDR flag it describes the display mode
+            // the duplication attempt ran against.
+            int lastRefreshHz = 0;
             // Topology snapshot taken at fallback entry / DXGI recovery: a change
             // means a display/desktop switch, which retries DXGI immediately instead
             // of waiting out the backoff. Only cheap signals are compared per frame:
@@ -305,6 +331,46 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             {
                 OSM_LOG_WARN("capture backend %s -> %s (%s)", DxgiBackendName(prev), DxgiBackendName(next),
                              reason ? reason : "");
+            }
+        }
+
+        // [FIXES-V3] Formats the stashed capture-adapter identity for the backend
+        // switch / retry log lines: "adapterLuid=0xXXXXXXXX:0xXXXXXXXX display=\\.\DISPLAY1",
+        // with "unknown" for any part that was never captured. The values live in the
+        // recovery state so no call site has to thread the adapter/output through.
+        void DxgiAdapterIdentityText(char* buf, size_t len)
+        {
+            if (!buf || len == 0) return;
+            char luidText[32];
+            if (g_DxgiRecovery.hasAdapterLuid)
+            {
+                snprintf(luidText, sizeof(luidText), "0x%08X:0x%08X",
+                         static_cast<unsigned>(g_DxgiRecovery.adapterLuidLow),
+                         static_cast<unsigned>(g_DxgiRecovery.adapterLuidHigh));
+            }
+            else
+            {
+                snprintf(luidText, sizeof(luidText), "unknown");
+            }
+            snprintf(buf, len, "adapterLuid=%s display=%s", luidText,
+                     g_DxgiRecovery.displayDeviceName[0] ? g_DxgiRecovery.displayDeviceName : "unknown");
+        }
+
+        // [FIXES-V3] Formats the display mode the duplication attempt ran against:
+        // "mode=2560x1600@60Hz cs=0 hdr=0" (refresh omitted when unknown). Call sites
+        // pass plain values, so no function signature has to carry the adapter or
+        // the output around.
+        void DxgiModeText(char* buf, size_t len, int width, int height, int colorSpace, bool hdr, int refreshHz)
+        {
+            if (!buf || len == 0) return;
+            if (refreshHz > 0)
+            {
+                snprintf(buf, len, "mode=%dx%d@%dHz cs=%d hdr=%d", width, height, refreshHz, colorSpace,
+                         hdr ? 1 : 0);
+            }
+            else
+            {
+                snprintf(buf, len, "mode=%dx%d cs=%d hdr=%d", width, height, colorSpace, hdr ? 1 : 0);
             }
         }
 
@@ -489,11 +555,18 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         m_LastDuplRetryMs = initNowMs;
         m_GdiFallbackUntilMs = initNowMs + DxgiBackoffDelayMs(0);
         DxgiSnapshotTopology(GetSystemMetrics(SM_CMONITORS), m_DesktopRect, m_Width, m_Height, m_OnSecureDesktop);
-        char initReason[256];
+        // [FIXES-V3] Name the capture adapter / display mode the startup attempt ran
+        // against (stashed by the failed InitDuplication, if it got that far).
+        char initAdapterText[96];
+        DxgiAdapterIdentityText(initAdapterText, sizeof(initAdapterText));
+        char initModeText[64];
+        DxgiModeText(initModeText, sizeof(initModeText), m_Width, m_Height,
+                     static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+        char initReason[384];
         snprintf(initReason, sizeof(initReason),
                  "DXGI duplication unavailable at startup; confirmed GDI fallback on display %d (%dx%d), "
-                 "next DXGI retry in %llu ms, sooner on display/desktop switch",
-                 m_DisplayIndex, m_Width, m_Height, DxgiBackoffDelayMs(0));
+                 "next DXGI retry in %llu ms, sooner on display/desktop switch (%s, %s)",
+                 m_DisplayIndex, m_Width, m_Height, DxgiBackoffDelayMs(0), initAdapterText, initModeText);
         DxgiNoteBackend(DxgiRecoveryState::Backend::Gdi, initReason);
         return true;
     }
@@ -1235,6 +1308,40 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             return false;
         }
 
+        // [FIXES-V3] Remember which adapter/output this enumeration selected, so the
+        // backend-switch / retry log lines can name the capture adapter. (The Intel
+        // UHD name that shows up in the encoder log is the encode card, not the
+        // adapter this output belongs to -- the two must not be confused when
+        // diagnosing why duplication fails.) Stashed here, before any failure return
+        // below, so even the D3D / DuplicateOutput failure lines can name it; the
+        // values read "unknown" until this point is reached.
+        {
+            g_DxgiRecovery.hasAdapterLuid = false;
+            g_DxgiRecovery.displayDeviceName[0] = '\0';
+            DXGI_ADAPTER_DESC adapterDesc{};
+            if (targetAdapter && SUCCEEDED(targetAdapter->GetDesc(&adapterDesc)))
+            {
+                g_DxgiRecovery.hasAdapterLuid = true;
+                g_DxgiRecovery.adapterLuidLow = adapterDesc.AdapterLuid.LowPart;
+                g_DxgiRecovery.adapterLuidHigh = adapterDesc.AdapterLuid.HighPart;
+            }
+            // Narrow the GDI device name (e.g. \\.\DISPLAY1); WideCharToMultiByte is
+            // already used for this elsewhere in the file (EnumerateDisplays).
+            WideCharToMultiByte(CP_UTF8, 0, targetDesc.DeviceName, -1, g_DxgiRecovery.displayDeviceName,
+                                static_cast<int>(sizeof(g_DxgiRecovery.displayDeviceName)), nullptr, nullptr);
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(targetDesc.DeviceName, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmDisplayFrequency > 0)
+            {
+                g_DxgiRecovery.lastRefreshHz = static_cast<int>(dm.dmDisplayFrequency);
+            }
+            else
+            {
+                g_DxgiRecovery.lastRefreshHz = 0;
+            }
+        }
+
         D3D_FEATURE_LEVEL fl;
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         HRESULT hr = D3D11CreateDevice(
@@ -1250,7 +1357,12 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             &m_Context);
         if (FAILED(hr))
         {
-            OSM_LOG_WARN("D3D11CreateDevice failed (hr=0x%08X); DXGI duplication unavailable for this attempt", hr);
+            char adapterText[96];
+            DxgiAdapterIdentityText(adapterText, sizeof(adapterText));
+            OSM_LOG_WARN("D3D11CreateDevice failed (hr=0x%08X); DXGI duplication unavailable for this attempt (%s, mode=%dx%d)",
+                         hr, adapterText,
+                         targetDesc.DesktopCoordinates.right - targetDesc.DesktopCoordinates.left,
+                         targetDesc.DesktopCoordinates.bottom - targetDesc.DesktopCoordinates.top);
             return false;
         }
 
@@ -1295,7 +1407,15 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             // by the caller, only when it actually commits to the GDI fallback.
             if (FAILED(hr))
             {
-                OSM_LOG_WARN("DuplicateOutput1 failed (hr=0x%08X); trying legacy DXGI DuplicateOutput", hr);
+                char adapterText[96];
+                DxgiAdapterIdentityText(adapterText, sizeof(adapterText));
+                char modeText[64];
+                DxgiModeText(modeText, sizeof(modeText),
+                             targetDesc.DesktopCoordinates.right - targetDesc.DesktopCoordinates.left,
+                             targetDesc.DesktopCoordinates.bottom - targetDesc.DesktopCoordinates.top,
+                             static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+                OSM_LOG_WARN("DuplicateOutput1 failed (hr=0x%08X); trying legacy DXGI DuplicateOutput (%s, %s)",
+                             hr, adapterText, modeText);
             }
         }
         else
@@ -1318,8 +1438,15 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             hr = output1->DuplicateOutput(m_Device.Get(), &m_Duplication);
             if (FAILED(hr))
             {
-                OSM_LOG_WARN("legacy DXGI DuplicateOutput failed (hr=0x%08X); DXGI duplication unavailable for this attempt",
-                             hr);
+                char adapterText[96];
+                DxgiAdapterIdentityText(adapterText, sizeof(adapterText));
+                char modeText[64];
+                DxgiModeText(modeText, sizeof(modeText),
+                             targetDesc.DesktopCoordinates.right - targetDesc.DesktopCoordinates.left,
+                             targetDesc.DesktopCoordinates.bottom - targetDesc.DesktopCoordinates.top,
+                             static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+                OSM_LOG_WARN("legacy DXGI DuplicateOutput failed (hr=0x%08X); DXGI duplication unavailable for this attempt (%s, %s)",
+                             hr, adapterText, modeText);
             }
         }
         if (FAILED(hr))
@@ -1356,14 +1483,22 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         m_HasLastFrame = false;
         m_LastDxgiFrameOrGdiProbeMs = 0;
         m_InitialHdrTimeouts = 0;
-        // [COMMIT-1] DXGI duplication is rebuilt: clear the GDI-fallback backoff
-        // (the deadline in m_GdiFallbackUntilMs is stale now) and re-baseline the
-        // display/desktop topology snapshot so a later switch is detectable.
-        g_DxgiRecovery.backoffStep = 0;
-        m_GdiFallbackUntilMs = 0;
+        // [FIXES-V3] The duplication interface is built, but that is NOT a successful
+        // retry yet: the backoff deadline and step are deliberately left untouched
+        // here. They are cleared only when a frame is actually acquired and read
+        // back (end of CaptureNextFrame). The old code cleared both right here, so
+        // a build whose first AcquireNextFrame kept failing restarted the 1s backoff
+        // on every attempt and the capture loop rebuilt the interface again and again
+        // instead of backing off. Only re-baseline the topology snapshot (a later
+        // display/desktop switch must still be detectable), and mark this interface
+        // as not yet proven by a frame.
+        g_DxgiRecovery.awaitingFirstFrame = true;
         DxgiSnapshotTopology(GetSystemMetrics(SM_CMONITORS), m_DesktopRect, m_Width, m_Height, m_OnSecureDesktop);
-        OSM_LOG_INFO("HostCapture DXGI duplication ready (%dx%d, cs=%d, hdr=%d, sdrWhite=%.2fx)",
-                     m_Width, m_Height, static_cast<int>(m_OutputColorSpace), m_OutputIsHdr ? 1 : 0, m_SdrWhiteScale);
+        char adapterText[96];
+        DxgiAdapterIdentityText(adapterText, sizeof(adapterText));
+        OSM_LOG_INFO("HostCapture DXGI duplication ready (%dx%d, cs=%d, hdr=%d, sdrWhite=%.2fx) %s",
+                     m_Width, m_Height, static_cast<int>(m_OutputColorSpace), m_OutputIsHdr ? 1 : 0, m_SdrWhiteScale,
+                     adapterText);
         return true;
     }
 
@@ -2008,10 +2143,19 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             if (diagNow - m_DiagLastLogMs >= 2000)
             {
                 const double secs = static_cast<double>(diagNow - m_DiagLastLogMs) / 1000.0;
-                OSM_LOG_INFO("[diag] capture calls=%.1f/s timeout=%.1f/s pointerOnly=%.1f/s newFrames=%.1f/s waitMs=%d dupl=%d held=%d backend=%s",
+                // [FIXES-V3] Attribute the 2s summary to the capture adapter / display
+                // mode, so a "backend=GDI, ~14fps" stretch can be tied to an adapter
+                // instead of guessed from the encoder card.
+                char diagAdapterText[96];
+                DxgiAdapterIdentityText(diagAdapterText, sizeof(diagAdapterText));
+                char diagModeText[64];
+                DxgiModeText(diagModeText, sizeof(diagModeText), m_Width, m_Height,
+                             static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+                OSM_LOG_INFO("[diag] capture calls=%.1f/s timeout=%.1f/s pointerOnly=%.1f/s newFrames=%.1f/s waitMs=%d dupl=%d held=%d backend=%s %s %s",
                              m_DiagCalls / secs, m_DiagTimeouts / secs, m_DiagPointerOnly / secs,
                              m_DiagNewFrames / secs, m_DiagLastWaitMs, m_Duplication ? 1 : 0,
-                             m_DuplicationFrameHeld ? 1 : 0, DxgiBackendName(g_DxgiRecovery.backend));
+                             m_DuplicationFrameHeld ? 1 : 0, DxgiBackendName(g_DxgiRecovery.backend),
+                             diagAdapterText, diagModeText);
                 m_DiagCalls = 0;
                 m_DiagTimeouts = 0;
                 m_DiagPointerOnly = 0;
@@ -2064,12 +2208,22 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                 // Consume the switch so it triggers exactly one immediate attempt;
                 // a flapping monitor cannot cause a rebuild every frame.
                 DxgiSnapshotTopology(curMonitorCount, m_DesktopRect, m_Width, m_Height, m_OnSecureDesktop);
-                OSM_LOG_INFO("display/desktop switch detected during GDI fallback; retrying DXGI duplication now");
+                // [FIXES-V3] Log what switched, against the last known capture adapter
+                // and display mode, so the immediate retry is attributable.
+                char switchAdapterText[96];
+                DxgiAdapterIdentityText(switchAdapterText, sizeof(switchAdapterText));
+                char switchModeText[64];
+                DxgiModeText(switchModeText, sizeof(switchModeText), m_Width, m_Height,
+                             static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+                OSM_LOG_INFO("display/desktop switch detected during GDI fallback (monitors=%d, secureDesktop=%d, %s, %s); retrying DXGI duplication now",
+                             curMonitorCount, m_OnSecureDesktop ? 1 : 0, switchAdapterText, switchModeText);
                 m_LastDuplRetryMs = nowMs;
                 if (InitDuplication())
                 {
-                    // DXGI is back (backoff cleared inside InitDuplication): fall
-                    // through to the acquire path below.
+                    // [FIXES-V3] The interface is built, but the backoff is NOT cleared
+                    // yet (see InitDuplication): only a frame actually acquired and read
+                    // back below counts as a successful retry. Fall through to the
+                    // acquire path, which is the first-frame probe for this rebuild.
                 }
                 else
                 {
@@ -2104,7 +2258,11 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                 DxgiNoteBackend(DxgiRecoveryState::Backend::Gdi, "DXGI rebuild failed");
                 return captureGdi(true);
             }
-            // InitDuplication() cleared the backoff deadline and reset the step.
+            // [FIXES-V3] InitDuplication() no longer clears the backoff deadline or
+            // resets the step: the fall-through acquire below is the first-frame probe,
+            // and only a frame actually acquired and read back clears the backoff (end
+            // of this function). A build that yields no frame leaves the deadline and
+            // step exactly as they were.
         }
 
         const bool wantPq = preferPqHdr && m_OutputIsHdr;
@@ -2213,24 +2371,50 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         if (FAILED(hr))
         {
             m_ConsecutiveDuplFailures++;
-            // [COMMIT-1] Level 1: the AcquireNextFrame failure itself. The confirmed
-            // switch to GDI (level 2) is logged separately below, only when we
-            // actually commit to the GDI fallback.
-            OSM_LOG_WARN("AcquireNextFrame failed (hr=0x%08X, count=%u); reinitializing duplication",
-                         hr, m_ConsecutiveDuplFailures);
+            // [FIXES-V3] A first-frame failure is a different fact from an interface-
+            // build failure: the duplication interface was built (its build outcome is
+            // logged as level 1 inside InitDuplication), but AcquireNextFrame never
+            // delivered a frame from it. Log it as such -- interface up, first-frame
+            // hr, backoff continues -- instead of letting it read as another failed
+            // interface build. `awaitingFirstFrame` is set when a (re)build succeeds
+            // and cleared only when a frame is actually acquired and read back.
+            if (g_DxgiRecovery.awaitingFirstFrame)
+            {
+                OSM_LOG_WARN("AcquireNextFrame failed on first frame after DXGI duplication built (hr=0x%08X, count=%u); interface up, no frame yet, backoff continues",
+                             hr, m_ConsecutiveDuplFailures);
+            }
+            else
+            {
+                // [COMMIT-1] Level 1: the AcquireNextFrame failure itself. The confirmed
+                // switch to GDI (level 2) is logged separately below, only when we
+                // actually commit to the GDI fallback.
+                OSM_LOG_WARN("AcquireNextFrame failed (hr=0x%08X, count=%u); reinitializing duplication",
+                             hr, m_ConsecutiveDuplFailures);
+            }
             m_LastDuplRetryMs = NowMillis();
             if (m_ConsecutiveDuplFailures >= 3)
             {
+                // [FIXES-V3] No frame was ever acquired and read back from this
+                // interface, so this is NOT a successful retry: advance the backoff
+                // instead of restarting it at 1s. (The old `backoffStep = 0` here is
+                // what let a build that never yields a frame retry every second
+                // forever.) The step is reset to 0 only when a frame actually comes
+                // through (end of this function).
+                ++g_DxgiRecovery.backoffStep;
                 const uint64_t failNowMs = NowMillis();
-                const uint64_t retryDelayMs = DxgiBackoffDelayMs(0);
-                char reason[256];
+                const uint64_t retryDelayMs = DxgiBackoffDelayMs(g_DxgiRecovery.backoffStep);
+                char adapterText[96];
+                DxgiAdapterIdentityText(adapterText, sizeof(adapterText));
+                char modeText[64];
+                DxgiModeText(modeText, sizeof(modeText), m_Width, m_Height,
+                             static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+                char reason[384];
                 snprintf(reason, sizeof(reason),
                          "AcquireNextFrame failed %u times (last hr=0x%08X); confirmed GDI fallback, "
-                         "next DXGI retry in %llu ms, sooner on display/desktop switch",
-                         m_ConsecutiveDuplFailures, hr, retryDelayMs);
+                         "next DXGI retry in %llu ms, sooner on display/desktop switch (%s, %s)",
+                         m_ConsecutiveDuplFailures, hr, retryDelayMs, adapterText, modeText);
                 DxgiNoteBackend(DxgiRecoveryState::Backend::Gdi, reason);
                 ReleaseD3DResources();
-                g_DxgiRecovery.backoffStep = 0;
                 m_LastDuplRetryMs = failNowMs;
                 m_GdiFallbackUntilMs = failNowMs + retryDelayMs;
                 RefreshMonitorBoundsForGdi();
@@ -2243,18 +2427,25 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             if (!rebuilt)
             {
                 // [COMMIT-1] The immediate rebuild failed too: commit to GDI now
-                // (level 2) and arm the first backoff step instead of retrying on
-                // every frame. The rebuild failure itself was logged as level 1
-                // inside InitDuplication.
+                // (level 2) instead of retrying on every frame. The rebuild failure
+                // itself was logged as level 1 inside InitDuplication.
+                // [FIXES-V3] Advance the backoff instead of restarting it at 1s: the
+                // interface never produced a frame, so this rebuild does not count as
+                // a successful retry (same rule as the count>=3 path above).
+                ++g_DxgiRecovery.backoffStep;
                 const uint64_t failNowMs = NowMillis();
-                const uint64_t retryDelayMs = DxgiBackoffDelayMs(0);
-                char reason[256];
+                const uint64_t retryDelayMs = DxgiBackoffDelayMs(g_DxgiRecovery.backoffStep);
+                char adapterText[96];
+                DxgiAdapterIdentityText(adapterText, sizeof(adapterText));
+                char modeText[64];
+                DxgiModeText(modeText, sizeof(modeText), m_Width, m_Height,
+                             static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+                char reason[384];
                 snprintf(reason, sizeof(reason),
                          "DXGI rebuild failed after AcquireNextFrame failure (hr=0x%08X); confirmed GDI fallback, "
-                         "next DXGI retry in %llu ms, sooner on display/desktop switch",
-                         hr, retryDelayMs);
+                         "next DXGI retry in %llu ms, sooner on display/desktop switch (%s, %s)",
+                         hr, retryDelayMs, adapterText, modeText);
                 DxgiNoteBackend(DxgiRecoveryState::Backend::Gdi, reason);
-                g_DxgiRecovery.backoffStep = 0;
                 m_LastDuplRetryMs = failNowMs;
                 m_GdiFallbackUntilMs = failNowMs + retryDelayMs;
                 RefreshMonitorBoundsForGdi();
@@ -2408,21 +2599,37 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         if (!mapSucceeded)
         {
             m_ConsecutiveDuplFailures++;
+            // [FIXES-V3] Readback is the second half of "acquired and read back": an
+            // AcquireNextFrame success that never reads back is still a first-frame
+            // failure, not a working interface. Log it distinctly while the rebuild is
+            // still unproven; per-frame failures on a proven interface stay silent
+            // (existing behavior).
+            if (g_DxgiRecovery.awaitingFirstFrame)
+            {
+                OSM_LOG_WARN("DXGI frame readback failed on first frame after duplication built (attempt=%u); interface up, no frame yet, backoff continues",
+                             m_ConsecutiveDuplFailures);
+            }
             if (m_ConsecutiveDuplFailures >= 3)
             {
-                // [COMMIT-1] Level 2: confirmed GDI fallback with backoff (first
-                // retry in 1000 ms), replacing the fixed 5 s window. The per-frame
-                // readback failures themselves need no extra log line.
+                // [FIXES-V3] Level 2: confirmed GDI fallback. No frame was ever acquired
+                // and read back from this interface, so advance the backoff instead of
+                // restarting it at 1s (same rule as the AcquireNextFrame path above);
+                // the step is reset to 0 only when a frame actually comes through.
+                ++g_DxgiRecovery.backoffStep;
                 const uint64_t failNowMs = NowMillis();
-                const uint64_t retryDelayMs = DxgiBackoffDelayMs(0);
-                char reason[256];
+                const uint64_t retryDelayMs = DxgiBackoffDelayMs(g_DxgiRecovery.backoffStep);
+                char adapterText[96];
+                DxgiAdapterIdentityText(adapterText, sizeof(adapterText));
+                char modeText[64];
+                DxgiModeText(modeText, sizeof(modeText), m_Width, m_Height,
+                             static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+                char reason[384];
                 snprintf(reason, sizeof(reason),
                          "DXGI frame readback failed %u times; confirmed GDI fallback, "
-                         "next DXGI retry in %llu ms, sooner on display/desktop switch",
-                         m_ConsecutiveDuplFailures, retryDelayMs);
+                         "next DXGI retry in %llu ms, sooner on display/desktop switch (%s, %s)",
+                         m_ConsecutiveDuplFailures, retryDelayMs, adapterText, modeText);
                 DxgiNoteBackend(DxgiRecoveryState::Backend::Gdi, reason);
                 ReleaseD3DResources();
-                g_DxgiRecovery.backoffStep = 0;
                 m_LastDuplRetryMs = failNowMs;
                 m_GdiFallbackUntilMs = failNowMs + retryDelayMs;
                 RefreshMonitorBoundsForGdi();
@@ -2435,10 +2642,24 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
 
         m_ConsecutiveDuplFailures = 0;
         m_GdiFallbackUntilMs = 0;
-        // [COMMIT-1] A DXGI frame made it through: the fallback episode is over.
-        // Logs the DXGI recovery (backend GDI -> DXGI) once per transition.
+        // [FIXES-V3] A DXGI frame was actually acquired AND read back: this -- and only
+        // this -- counts as a successful retry. The fallback episode is over: clear
+        // the backoff and reset the step here, not when the interface was built
+        // (InitDuplication no longer touches either). Logs the DXGI recovery (backend
+        // GDI -> DXGI) once per transition, naming the adapter/mode that produced it.
         g_DxgiRecovery.backoffStep = 0;
-        DxgiNoteBackend(DxgiRecoveryState::Backend::Dxgi, "DXGI frame acquired");
+        g_DxgiRecovery.awaitingFirstFrame = false;
+        if (g_DxgiRecovery.backend != DxgiRecoveryState::Backend::Dxgi)
+        {
+            char adapterText[96];
+            DxgiAdapterIdentityText(adapterText, sizeof(adapterText));
+            char modeText[64];
+            DxgiModeText(modeText, sizeof(modeText), m_Width, m_Height,
+                         static_cast<int>(m_OutputColorSpace), m_OutputIsHdr, g_DxgiRecovery.lastRefreshHz);
+            char recovered[384];
+            snprintf(recovered, sizeof(recovered), "DXGI frame acquired (%s, %s)", adapterText, modeText);
+            DxgiNoteBackend(DxgiRecoveryState::Backend::Dxgi, recovered);
+        }
         ++m_DiagNewFrames;
 
         return copyCachedFrame(true);
