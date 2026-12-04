@@ -257,6 +257,28 @@ namespace osmium
 
         if (!isInputPkt) return;
 
+        // Input-path diagnostics (fixes-v3): counting only. The sequence is
+        // hdr->reserved, the actionSeq stamped by the control side.
+        m_LastRecvSeq.store(hdr->reserved, std::memory_order_relaxed);
+        switch (pktType)
+        {
+        case proto::AppPacketType::InputKey:
+            m_InputRecvKey.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case proto::AppPacketType::InputMouseMove:
+            m_InputRecvMove.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case proto::AppPacketType::InputMouseButton:
+            m_InputRecvBtn.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case proto::AppPacketType::InputMouseWheel:
+            m_InputRecvWheel.fetch_add(1, std::memory_order_relaxed);
+            break;
+        default:
+            m_InputRecvOther.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+
         if (pktType == proto::AppPacketType::InputKey && len >= sizeof(proto::InputKeyPayload))
         {
             InjectKey(*reinterpret_cast<const proto::InputKeyPayload*>(data));
@@ -328,11 +350,13 @@ namespace osmium
         if (useHid && hidBit != 0 && m_VirtualDevices)
         {
             m_VirtualDevices->PushMouseButton(hidBit, pkt.isDown != 0);
+            m_InputRoutedHid.fetch_add(1, std::memory_order_relaxed);
             return HeldInputRoute::VirtualHid;
         }
         if (forced != HeldInputRoute::Local && m_AllowAgentForwarding &&
             TryForwardPacketToAgent(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)))
         {
+            m_InputRoutedAgent.fetch_add(1, std::memory_order_relaxed);
             return HeldInputRoute::Agent;
         }
         HandleMouseButtonLocal(pkt);
@@ -344,6 +368,7 @@ namespace osmium
         if (forced != HeldInputRoute::Local && m_AllowAgentForwarding &&
             TryForwardPacketToAgent(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)))
         {
+            m_InputRoutedAgent.fetch_add(1, std::memory_order_relaxed);
             return HeldInputRoute::Agent;
         }
         HandleKey(pkt);
@@ -536,6 +561,57 @@ namespace osmium
         }
     }
 
+    void HostInputInjector::NoteInjectResult(bool ok, uint32_t err, uint64_t elapsedUs, uint16_t actionSeq,
+                                             const char* what)
+    {
+        m_InputInjectAttempts.fetch_add(1, std::memory_order_relaxed);
+        m_InputInjectTotalUs.fetch_add(elapsedUs, std::memory_order_relaxed);
+        if (ok)
+        {
+            m_InputInjectOk.fetch_add(1, std::memory_order_relaxed);
+        }
+        else
+        {
+            const uint64_t failNo = m_InputInjectFail.fetch_add(1, std::memory_order_relaxed) + 1;
+            m_LastInjectErr.store(err, std::memory_order_relaxed);
+            if (failNo == 1 || (failNo % 100ULL) == 0)
+            {
+                OSM_LOG_WARN("[InputDiag host] SendInput(%s) FAILED (failNo=%llu actionSeq=%u err=%lu ok=%llu fail=%llu)",
+                             what,
+                             static_cast<unsigned long long>(failNo),
+                             static_cast<unsigned>(actionSeq),
+                             static_cast<unsigned long>(err),
+                             static_cast<unsigned long long>(m_InputInjectOk.load(std::memory_order_relaxed)),
+                             static_cast<unsigned long long>(failNo));
+            }
+        }
+        MaybeLogInjectSummary();
+    }
+
+    void HostInputInjector::MaybeLogInjectSummary()
+    {
+        const uint64_t total = m_InputInjectAttempts.load(std::memory_order_relaxed);
+        uint64_t mark = m_InputSummaryMark.load(std::memory_order_relaxed);
+        if (total - mark < 500) return;
+        if (!m_InputSummaryMark.compare_exchange_strong(mark, total, std::memory_order_relaxed)) return;
+        const uint64_t avgUs = total == 0
+                                   ? 0
+                                   : m_InputInjectTotalUs.load(std::memory_order_relaxed) / total;
+        OSM_LOG_INFO("[InputDiag host] recvKey=%llu recvBtn=%llu recvWheel=%llu recvMove=%llu recvOther=%llu lastSeq=%u injectOk=%llu injectFail=%llu routedAgent=%llu routedHid=%llu avgInjectUs=%llu lastErr=%lu",
+                     static_cast<unsigned long long>(m_InputRecvKey.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(m_InputRecvBtn.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(m_InputRecvWheel.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(m_InputRecvMove.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(m_InputRecvOther.load(std::memory_order_relaxed)),
+                     static_cast<unsigned>(m_LastRecvSeq.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(m_InputInjectOk.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(m_InputInjectFail.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(m_InputRoutedAgent.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(m_InputRoutedHid.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(avgUs),
+                     static_cast<unsigned long>(m_LastInjectErr.load(std::memory_order_relaxed)));
+    }
+
     void HostInputInjector::HandleKey(const proto::InputKeyPayload& pkt)
     {
         HostSystemAgent::SyncThreadDesktopToInput(&m_LastInputDesk);
@@ -552,7 +628,12 @@ namespace osmium
         if (!pkt.isDown) flags |= KEYEVENTF_KEYUP;
         if (pkt.isExtended) flags |= KEYEVENTF_EXTENDEDKEY;
         input.ki.dwFlags = flags;
-        SendInputWithDesktopRetry(input, &m_LastInputDesk);
+        // Input-path diagnostics (fixes-v3): counting only. GetLastError is
+        // read immediately after the call, before anything else can reset it.
+        const uint64_t t0Us = NowMicros();
+        const UINT sent = SendInputWithDesktopRetry(input, &m_LastInputDesk);
+        const DWORD err = (sent == 0) ? GetLastError() : 0;
+        NoteInjectResult(sent != 0, err, NowMicros() - t0Us, pkt.hdr.reserved, "key");
     }
 
     void HostInputInjector::HandleMouseMove(const proto::InputMouseMovePayload& pkt)
@@ -566,6 +647,7 @@ namespace osmium
                 m_VirtualDevices->PushMouseDelta(
                     static_cast<int16_t>(std::clamp(dx, -32767, 32767)),
                     static_cast<int16_t>(std::clamp(dy, -32767, 32767)));
+                m_InputRoutedHid.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
@@ -626,15 +708,15 @@ namespace osmium
             input.mi.dwFlags = MOUSEEVENTF_MOVE;
         }
 
+        // Input-path diagnostics (fixes-v3): counting only. The SetCursorPos
+        // fallback below is unchanged; a failed SendInput still counts as fail
+        // even when the fallback moves the cursor.
+        const uint64_t t0Us = NowMicros();
         UINT sent = SendInput(1, &input, sizeof(INPUT));
+        const DWORD err = (sent == 0) ? GetLastError() : 0;
+        NoteInjectResult(sent != 0, err, NowMicros() - t0Us, pkt.hdr.reserved, "move");
         if (sent == 0)
         {
-            DWORD err = GetLastError();
-            if (!m_LoggedSendErr)
-            {
-                m_LoggedSendErr = true;
-                OSM_LOG_WARN("Host SendInput(mouse move) failed (err=%lu, abs=%d)", err, pkt.isAbsolute ? 1 : 0);
-            }
             if (pkt.isAbsolute)
             {
                 SetCursorPos(static_cast<int>(std::lround(targetScreenX)),
@@ -672,11 +754,11 @@ namespace osmium
         default: return;
         }
 
-        if (SendInputWithDesktopRetry(input, &m_LastInputDesk) == 0 && !m_LoggedSendErr)
-        {
-            m_LoggedSendErr = true;
-            OSM_LOG_WARN("Host SendInput(mouse button %u) failed (err=%lu)", pkt.button, GetLastError());
-        }
+        // Input-path diagnostics (fixes-v3): counting only.
+        const uint64_t t0Us = NowMicros();
+        const UINT sent = SendInputWithDesktopRetry(input, &m_LastInputDesk);
+        const DWORD err = (sent == 0) ? GetLastError() : 0;
+        NoteInjectResult(sent != 0, err, NowMicros() - t0Us, pkt.hdr.reserved, "button");
     }
 
     void HostInputInjector::HandleMouseWheel(const proto::InputMouseWheelPayload& pkt)
@@ -696,6 +778,7 @@ namespace osmium
                 m_VirtualDevices->PushMouseWheel(
                     static_cast<int8_t>(std::clamp<int32_t>(stepsY, -127, 127)),
                     static_cast<int8_t>(std::clamp<int32_t>(stepsX, -127, 127)));
+                m_InputRoutedHid.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
@@ -708,7 +791,10 @@ namespace osmium
             input.type = INPUT_MOUSE;
             input.mi.dwFlags = MOUSEEVENTF_WHEEL;
             input.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(pkt.deltaY));
-            SendInputWithDesktopRetry(input, &m_LastInputDesk);
+            const uint64_t t0Us = NowMicros();
+            const UINT sent = SendInputWithDesktopRetry(input, &m_LastInputDesk);
+            const DWORD err = (sent == 0) ? GetLastError() : 0;
+            NoteInjectResult(sent != 0, err, NowMicros() - t0Us, pkt.hdr.reserved, "wheel");
         }
         if (pkt.deltaX != 0)
         {
@@ -716,7 +802,10 @@ namespace osmium
             input.type = INPUT_MOUSE;
             input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
             input.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(pkt.deltaX));
-            SendInputWithDesktopRetry(input, &m_LastInputDesk);
+            const uint64_t t0Us = NowMicros();
+            const UINT sent = SendInputWithDesktopRetry(input, &m_LastInputDesk);
+            const DWORD err = (sent == 0) ? GetLastError() : 0;
+            NoteInjectResult(sent != 0, err, NowMicros() - t0Us, pkt.hdr.reserved, "wheel");
         }
     }
 
@@ -776,7 +865,14 @@ namespace osmium
 
         if (!inputs.empty())
         {
-            SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+            // Input-path diagnostics (fixes-v3): counting only. A batch that
+            // inserts at least one event counts as ok; a partial batch is not
+            // distinguished from a full one.
+            const uint64_t t0Us = NowMicros();
+            const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+            const DWORD err = (sent == 0) ? GetLastError() : 0;
+            const auto* hdr = reinterpret_cast<const proto::AppPacketHeader*>(data);
+            NoteInjectResult(sent != 0, err, NowMicros() - t0Us, hdr->reserved, "text");
         }
     }
 

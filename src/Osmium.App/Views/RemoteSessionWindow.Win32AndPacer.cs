@@ -30,6 +30,72 @@ namespace Osmium.App.Views;
 
 public sealed partial class RemoteSessionWindow : Window
 {
+    // Input-path diagnostics (fixes-v3): counting only, no behavior change.
+    // "recv" counts an input event this window decided to forward to the host;
+    // "sent" counts the synchronous native Osmium_ClientSend* call returning.
+    // If recv keeps growing while sent stalls, the hook/UI thread is blocked
+    // inside the native send (shared inputStateMutex / transport). The session
+    // label is the existing _launchArgs.SessionId, the same id the coordinator
+    // already logs; key/button identity is never logged, only counts.
+    // Mouse moves and wheel events are NOT counted here (high-frequency /
+    // paced path); keys and buttons are the symptom in the bug report.
+    private long _inputDiagKeyRecv;
+    private long _inputDiagKeySent;
+    private long _inputDiagKeySlow;
+    private long _inputDiagBtnRecv;
+    private long _inputDiagBtnSent;
+    private long _inputDiagBtnSlow;
+    private long _inputDiagSummaryRecv;
+
+    private void ClientSendKeyCounted(IntPtr handle, ushort vk, ushort scan, int isDown, int isExt)
+    {
+        Interlocked.Increment(ref _inputDiagKeyRecv);
+        long t0 = Stopwatch.GetTimestamp();
+        NativeMethods.Osmium_ClientSendKey(handle, vk, scan, isDown, isExt);
+        long elapsedMs = (Stopwatch.GetTimestamp() - t0) * 1000L / Stopwatch.Frequency;
+        Interlocked.Increment(ref _inputDiagKeySent);
+        if (elapsedMs > 50)
+        {
+            Interlocked.Increment(ref _inputDiagKeySlow);
+            App.Engine.Logging.Warn(
+                $"[InputDiag session={_launchArgs.SessionId}] slow native key send: {elapsedMs}ms " +
+                $"(recvKey={Volatile.Read(ref _inputDiagKeyRecv)} sentKey={Volatile.Read(ref _inputDiagKeySent)})");
+        }
+
+        InputDiagMaybeLogSummary();
+    }
+
+    private void ClientSendMouseButtonCounted(IntPtr handle, byte button, int isDown)
+    {
+        Interlocked.Increment(ref _inputDiagBtnRecv);
+        long t0 = Stopwatch.GetTimestamp();
+        NativeMethods.Osmium_ClientSendMouseButton(handle, button, isDown);
+        long elapsedMs = (Stopwatch.GetTimestamp() - t0) * 1000L / Stopwatch.Frequency;
+        Interlocked.Increment(ref _inputDiagBtnSent);
+        if (elapsedMs > 50)
+        {
+            Interlocked.Increment(ref _inputDiagBtnSlow);
+            App.Engine.Logging.Warn(
+                $"[InputDiag session={_launchArgs.SessionId}] slow native button send: {elapsedMs}ms " +
+                $"(recvBtn={Volatile.Read(ref _inputDiagBtnRecv)} sentBtn={Volatile.Read(ref _inputDiagBtnSent)})");
+        }
+
+        InputDiagMaybeLogSummary();
+    }
+
+    private void InputDiagMaybeLogSummary()
+    {
+        long recv = Volatile.Read(ref _inputDiagKeyRecv) + Volatile.Read(ref _inputDiagBtnRecv);
+        long last = Volatile.Read(ref _inputDiagSummaryRecv);
+        if (recv - last < 200) return;
+        if (Interlocked.CompareExchange(ref _inputDiagSummaryRecv, recv, last) != last) return;
+        App.Engine.Logging.Info(
+            $"[InputDiag session={_launchArgs.SessionId}] recvKey={Volatile.Read(ref _inputDiagKeyRecv)} " +
+            $"sentKey={Volatile.Read(ref _inputDiagKeySent)} recvBtn={Volatile.Read(ref _inputDiagBtnRecv)} " +
+            $"sentBtn={Volatile.Read(ref _inputDiagBtnSent)} slowKey={Volatile.Read(ref _inputDiagKeySlow)} " +
+            $"slowBtn={Volatile.Read(ref _inputDiagBtnSlow)}");
+    }
+
     private void StartMousePacer()
     {
         if (_mousePacerThread != null) return;
@@ -220,16 +286,16 @@ public sealed partial class RemoteSessionWindow : Window
 
         IntPtr btnHandle = Volatile.Read(ref _clientHandle);
         if (btnHandle == IntPtr.Zero) return;
-        if ((bf & 0x0001) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 1, 1);
-        if ((bf & 0x0002) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 1, 0);
-        if ((bf & 0x0004) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 3, 1);
-        if ((bf & 0x0008) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 3, 0);
-        if ((bf & 0x0010) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 2, 1);
-        if ((bf & 0x0020) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 2, 0);
-        if ((bf & 0x0040) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 4, 1);
-        if ((bf & 0x0080) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 4, 0);
-        if ((bf & 0x0100) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 5, 1);
-        if ((bf & 0x0200) != 0) NativeMethods.Osmium_ClientSendMouseButton(btnHandle, 5, 0);
+        if ((bf & 0x0001) != 0) ClientSendMouseButtonCounted(btnHandle, 1, 1);
+        if ((bf & 0x0002) != 0) ClientSendMouseButtonCounted(btnHandle, 1, 0);
+        if ((bf & 0x0004) != 0) ClientSendMouseButtonCounted(btnHandle, 3, 1);
+        if ((bf & 0x0008) != 0) ClientSendMouseButtonCounted(btnHandle, 3, 0);
+        if ((bf & 0x0010) != 0) ClientSendMouseButtonCounted(btnHandle, 2, 1);
+        if ((bf & 0x0020) != 0) ClientSendMouseButtonCounted(btnHandle, 2, 0);
+        if ((bf & 0x0040) != 0) ClientSendMouseButtonCounted(btnHandle, 4, 1);
+        if ((bf & 0x0080) != 0) ClientSendMouseButtonCounted(btnHandle, 4, 0);
+        if ((bf & 0x0100) != 0) ClientSendMouseButtonCounted(btnHandle, 5, 1);
+        if ((bf & 0x0200) != 0) ClientSendMouseButtonCounted(btnHandle, 5, 0);
         if ((bf & 0x0400) != 0) SendMouseWheelInput(0, (short)rm.ButtonData);
         if ((bf & 0x0800) != 0) SendMouseWheelInput((short)rm.ButtonData, 0);
     }
@@ -257,11 +323,11 @@ public sealed partial class RemoteSessionWindow : Window
             }
         }
 
-        if ((bf & 0x0002) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 1, 0);
-        if ((bf & 0x0008) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 3, 0);
-        if ((bf & 0x0020) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 2, 0);
-        if ((bf & 0x0080) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 4, 0);
-        if ((bf & 0x0200) != 0) NativeMethods.Osmium_ClientSendMouseButton(handle, 5, 0);
+        if ((bf & 0x0002) != 0) ClientSendMouseButtonCounted(handle, 1, 0);
+        if ((bf & 0x0008) != 0) ClientSendMouseButtonCounted(handle, 3, 0);
+        if ((bf & 0x0020) != 0) ClientSendMouseButtonCounted(handle, 2, 0);
+        if ((bf & 0x0080) != 0) ClientSendMouseButtonCounted(handle, 4, 0);
+        if ((bf & 0x0200) != 0) ClientSendMouseButtonCounted(handle, 5, 0);
     }
 
     private void ReleaseAllSwallowedRemoteKeys(bool keepSwallowUp = false)
@@ -275,7 +341,7 @@ public sealed partial class RemoteSessionWindow : Window
             {
                 if (_hookSwallowedKeys[key])
                 {
-                    NativeMethods.Osmium_ClientSendKey(handle, key.Vk, key.Scan, 0, key.Ext ? 1 : 0);
+                    ClientSendKeyCounted(handle, key.Vk, key.Scan, 0, key.Ext ? 1 : 0);
                 }
             }
         }
@@ -422,7 +488,7 @@ public sealed partial class RemoteSessionWindow : Window
                 if (down && forwardToHost)
                 {
                     _hookSwallowedKeys[keyId] = true;
-                    NativeMethods.Osmium_ClientSendKey(
+                    ClientSendKeyCounted(
                         _clientHandle,
                         keyId.Item1,
                         keyId.Item2,
@@ -435,7 +501,7 @@ public sealed partial class RemoteSessionWindow : Window
                 {
                     if (sentToHost && _clientHandle != IntPtr.Zero && !_remoteSessionEnded)
                     {
-                        NativeMethods.Osmium_ClientSendKey(
+                        ClientSendKeyCounted(
                             _clientHandle,
                             keyId.Item1,
                             keyId.Item2,

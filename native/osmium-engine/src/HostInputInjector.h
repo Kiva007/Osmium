@@ -66,6 +66,12 @@ namespace osmium
         void HandleUnicodeText(const uint8_t* data, size_t len);
         void HandleTouch(const uint8_t* data, size_t len);
 
+        // Input-path diagnostics (fixes-v3): records one local SendInput attempt
+        // (counting only). MaybeLogInjectSummary emits one INFO line per 500
+        // attempts; failures additionally log at once (first + every 100th).
+        void NoteInjectResult(bool ok, uint32_t err, uint64_t elapsedUs, uint16_t actionSeq, const char* what);
+        void MaybeLogInjectSummary();
+
         RECT m_DisplayRect{0, 0, 1920, 1080};
         std::unique_ptr<HostTouchInjector> m_Touch;
         std::mutex m_RectMutex;
@@ -76,7 +82,36 @@ namespace osmium
         int32_t m_WheelAccumX = 0;
         int32_t m_WheelAccumY = 0;
         bool m_LoggedFirstMove = false;
-        bool m_LoggedSendErr = false;
+
+        // Input-path diagnostics (fixes-v3): counting only, no behavior change.
+        // One injector lives per host session, so these counters are per-session
+        // by construction. The per-event sequence is the actionSeq the control
+        // side already stamped into the packet header (hdr->reserved); only the
+        // packet type and the sequence are logged, never key/button identity
+        // beyond the type. All counters are atomic; counting takes no lock.
+        // "recv" = an input packet reached InjectPacket; "inject ok/fail" =
+        // a local SendInput attempt reported > 0 / 0; "routed" = the packet left
+        // through the SYSTEM agent pipe or a virtual HID device instead of a
+        // local SendInput, so no Windows inject result exists for it.
+        // Known deltas, by design: the host receive loop may call InjectPacket
+        // twice for one press (replay-as-tap), and ReconcileHeldInput injects
+        // stale releases without a received packet, so inject counts can exceed
+        // recv counts by those amounts; truncated packets count as recv but
+        // never reach an inject.
+        std::atomic<uint64_t> m_InputRecvKey{0};
+        std::atomic<uint64_t> m_InputRecvBtn{0};
+        std::atomic<uint64_t> m_InputRecvWheel{0};
+        std::atomic<uint64_t> m_InputRecvMove{0};
+        std::atomic<uint64_t> m_InputRecvOther{0};
+        std::atomic<uint16_t> m_LastRecvSeq{0};
+        std::atomic<uint64_t> m_InputInjectOk{0};
+        std::atomic<uint64_t> m_InputInjectFail{0};
+        std::atomic<uint64_t> m_InputRoutedAgent{0};
+        std::atomic<uint64_t> m_InputRoutedHid{0};
+        std::atomic<uint64_t> m_InputInjectTotalUs{0};
+        std::atomic<uint64_t> m_InputInjectAttempts{0};
+        std::atomic<uint32_t> m_LastInjectErr{0};
+        std::atomic<uint64_t> m_InputSummaryMark{0};
 
         bool m_AllowAgentForwarding = true;
         std::mutex m_AgentMutex;

@@ -2891,6 +2891,21 @@ namespace
         uint8_t heldKeyExt[256] = {};
         uint64_t nextInputSyncMs = 0;
         uint8_t inputSyncBurst = 0;
+
+        // Input-path diagnostics (fixes-v3): counting only, no behavior change.
+        // Per-session monotonic counters for key/button/wheel events handed to
+        // the transport. The per-event sequence is the actionSeq already stamped
+        // into each must-execute packet (hdr->reserved) and already used by the
+        // host deduplicator, so control/host log lines align on actionSeq with
+        // no new identifier. All counters are atomic; counting takes no lock.
+        std::atomic<uint64_t> inputKeyRecv{0};
+        std::atomic<uint64_t> inputBtnRecv{0};
+        std::atomic<uint64_t> inputWheelRecv{0};
+        std::atomic<uint64_t> inputEnqueueOk{0};
+        std::atomic<uint64_t> inputEnqueueFail{0};
+        std::atomic<uint64_t> inputEnqueueSlow{0};
+        std::atomic<uint64_t> inputEnqueueSummaryMark{0};
+        std::atomic<uint16_t> inputLastActionSeq{0};
         std::atomic<bool> hasLastAbsMouse{false};
         std::atomic<float> lastAbsMouseX{0.5f};
         std::atomic<float> lastAbsMouseY{0.5f};
@@ -3480,15 +3495,21 @@ namespace
         return s;
     }
 
-    void SendMustExecuteAction(EmbeddedClientContext* ctx, proto::AppPacketType type, void* payload, size_t payloadLen)
+    // Returns the SendEncrypted result (counting only; callers that ignored the
+    // old void return are unaffected). "Enqueued" means the transport accepted
+    // the packet: queued into the KCP session on the KCP path, or encrypted and
+    // handed to the socket on the raw path. The UDP retransmit queue below is a
+    // second hop for the same actionSeq on the non-KCP path and is not counted
+    // separately.
+    bool SendMustExecuteAction(EmbeddedClientContext* ctx, proto::AppPacketType type, void* payload, size_t payloadLen)
     {
-        if (!ctx || !ctx->transport || !payload || payloadLen < sizeof(proto::AppPacketHeader)) return;
+        if (!ctx || !ctx->transport || !payload || payloadLen < sizeof(proto::AppPacketHeader)) return false;
 
         auto* hdr = reinterpret_cast<proto::AppPacketHeader*>(payload);
         hdr->flags |= proto::kAppFlagHasActionSeq;
         hdr->reserved = AllocateActionSeq(ctx);
 
-        ctx->transport->SendEncrypted(type, payload, payloadLen);
+        const bool sent = ctx->transport->SendEncrypted(type, payload, payloadLen);
 
         if (!ctx->transport->IsKcpActive() &&
             ctx->transport->GetTransportRoute() != static_cast<int32_t>(TransportRoute::CloudRelay))
@@ -3509,6 +3530,34 @@ namespace
             }
             ctx->queueCv.notify_one();
         }
+        return sent;
+    }
+
+    // Input-path diagnostics (fixes-v3): one INFO line per 200 enqueued input
+    // events (ok + fail). The peer endpoint is the same string the stats logs
+    // already print; the per-event alignment key is actionSeq (see the
+    // EmbeddedClientContext counters). Called only from the ClientSend* entry
+    // points below, after the enqueue counters move. NOTE: for key/button this
+    // runs while inputStateMutex is held (same as the send itself); the log
+    // call is one line per 200 events and Logger::Log only holds its mutex to
+    // copy the callback pointer.
+    void MaybeLogInputEnqueueSummary(EmbeddedClientContext* ctx)
+    {
+        const uint64_t total = ctx->inputEnqueueOk.load(std::memory_order_relaxed) +
+                               ctx->inputEnqueueFail.load(std::memory_order_relaxed);
+        uint64_t mark = ctx->inputEnqueueSummaryMark.load(std::memory_order_relaxed);
+        if (total - mark < 200) return;
+        if (!ctx->inputEnqueueSummaryMark.compare_exchange_strong(mark, total, std::memory_order_relaxed)) return;
+        OSM_LOG_INFO("[InputDiag client peer=%s] enqueued=%llu ok=%llu fail=%llu slow=%llu recvKey=%llu recvBtn=%llu recvWheel=%llu lastSeq=%u",
+                     ctx->transport->GetActiveEndpointString().c_str(),
+                     static_cast<unsigned long long>(total),
+                     static_cast<unsigned long long>(ctx->inputEnqueueOk.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(ctx->inputEnqueueFail.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(ctx->inputEnqueueSlow.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(ctx->inputKeyRecv.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(ctx->inputBtnRecv.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(ctx->inputWheelRecv.load(std::memory_order_relaxed)),
+                     static_cast<unsigned>(ctx->inputLastActionSeq.load(std::memory_order_relaxed)));
     }
 
     bool FlushPendingUdpActions(EmbeddedClientContext* ctx)
@@ -5165,7 +5214,37 @@ OSMIUM_API void Osmium_ClientSendKey(void* clientHandle, uint16_t vkCode, uint16
             ScheduleInputSyncBurstLocked(ctx);
         }
     }
-    SendMustExecuteAction(ctx, proto::AppPacketType::InputKey, &pkt, sizeof(pkt));
+    // Input-path diagnostics (fixes-v3): counting only. recv is counted after
+    // the held-state dedup above, so a dropped duplicate key-up is not an
+    // event. The sequence in the warn lines is pkt.hdr.reserved, the actionSeq
+    // stamped by SendMustExecuteAction.
+    const uint64_t recvNo = ctx->inputKeyRecv.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t t0Us = NowMicros();
+    const bool enqueued = SendMustExecuteAction(ctx, proto::AppPacketType::InputKey, &pkt, sizeof(pkt));
+    const uint64_t dtUs = NowMicros() - t0Us;
+    ctx->inputLastActionSeq.store(pkt.hdr.reserved, std::memory_order_relaxed);
+    if (enqueued)
+    {
+        ctx->inputEnqueueOk.fetch_add(1, std::memory_order_relaxed);
+    }
+    else
+    {
+        ctx->inputEnqueueFail.fetch_add(1, std::memory_order_relaxed);
+        OSM_LOG_WARN("[InputDiag client peer=%s] key enqueue FAILED (recvNo=%llu actionSeq=%u)",
+                     ctx->transport->GetActiveEndpointString().c_str(),
+                     static_cast<unsigned long long>(recvNo),
+                     static_cast<unsigned>(pkt.hdr.reserved));
+    }
+    if (dtUs > 100000ULL)
+    {
+        ctx->inputEnqueueSlow.fetch_add(1, std::memory_order_relaxed);
+        OSM_LOG_WARN("[InputDiag client peer=%s] slow key send under inputStateMutex: %llums (recvNo=%llu actionSeq=%u)",
+                     ctx->transport->GetActiveEndpointString().c_str(),
+                     static_cast<unsigned long long>(dtUs / 1000ULL),
+                     static_cast<unsigned long long>(recvNo),
+                     static_cast<unsigned>(pkt.hdr.reserved));
+    }
+    MaybeLogInputEnqueueSummary(ctx);
 }
 
 OSMIUM_API void Osmium_ClientSendMouseMove(void* clientHandle, int32_t isAbsolute, float xOrDeltaX, float yOrDeltaY)
@@ -5218,7 +5297,34 @@ OSMIUM_API void Osmium_ClientSendMouseButton(void* clientHandle, uint8_t button,
     proto::InputMouseButtonPayload pkt{};
     pkt.button = button;
     pkt.isDown = isDown ? 1 : 0;
-    SendMustExecuteAction(ctx, proto::AppPacketType::InputMouseButton, &pkt, sizeof(pkt));
+    // Input-path diagnostics (fixes-v3): counting only; see ClientSendKey.
+    const uint64_t recvNo = ctx->inputBtnRecv.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t t0Us = NowMicros();
+    const bool enqueued = SendMustExecuteAction(ctx, proto::AppPacketType::InputMouseButton, &pkt, sizeof(pkt));
+    const uint64_t dtUs = NowMicros() - t0Us;
+    ctx->inputLastActionSeq.store(pkt.hdr.reserved, std::memory_order_relaxed);
+    if (enqueued)
+    {
+        ctx->inputEnqueueOk.fetch_add(1, std::memory_order_relaxed);
+    }
+    else
+    {
+        ctx->inputEnqueueFail.fetch_add(1, std::memory_order_relaxed);
+        OSM_LOG_WARN("[InputDiag client peer=%s] button enqueue FAILED (recvNo=%llu actionSeq=%u)",
+                     ctx->transport->GetActiveEndpointString().c_str(),
+                     static_cast<unsigned long long>(recvNo),
+                     static_cast<unsigned>(pkt.hdr.reserved));
+    }
+    if (dtUs > 100000ULL)
+    {
+        ctx->inputEnqueueSlow.fetch_add(1, std::memory_order_relaxed);
+        OSM_LOG_WARN("[InputDiag client peer=%s] slow button send under inputStateMutex: %llums (recvNo=%llu actionSeq=%u)",
+                     ctx->transport->GetActiveEndpointString().c_str(),
+                     static_cast<unsigned long long>(dtUs / 1000ULL),
+                     static_cast<unsigned long long>(recvNo),
+                     static_cast<unsigned>(pkt.hdr.reserved));
+    }
+    MaybeLogInputEnqueueSummary(ctx);
 }
 
 OSMIUM_API void Osmium_ClientReleaseHeldInput(void* clientHandle, int32_t includeKeys)
@@ -5264,7 +5370,34 @@ OSMIUM_API void Osmium_ClientSendMouseWheel(void* clientHandle, int16_t deltaX, 
     proto::InputMouseWheelPayload pkt{};
     pkt.deltaX = deltaX;
     pkt.deltaY = deltaY;
-    SendMustExecuteAction(ctx, proto::AppPacketType::InputMouseWheel, &pkt, sizeof(pkt));
+    // Input-path diagnostics (fixes-v3): counting only; see ClientSendKey.
+    const uint64_t recvNo = ctx->inputWheelRecv.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t t0Us = NowMicros();
+    const bool enqueued = SendMustExecuteAction(ctx, proto::AppPacketType::InputMouseWheel, &pkt, sizeof(pkt));
+    const uint64_t dtUs = NowMicros() - t0Us;
+    ctx->inputLastActionSeq.store(pkt.hdr.reserved, std::memory_order_relaxed);
+    if (enqueued)
+    {
+        ctx->inputEnqueueOk.fetch_add(1, std::memory_order_relaxed);
+    }
+    else
+    {
+        ctx->inputEnqueueFail.fetch_add(1, std::memory_order_relaxed);
+        OSM_LOG_WARN("[InputDiag client peer=%s] wheel enqueue FAILED (recvNo=%llu actionSeq=%u)",
+                     ctx->transport->GetActiveEndpointString().c_str(),
+                     static_cast<unsigned long long>(recvNo),
+                     static_cast<unsigned>(pkt.hdr.reserved));
+    }
+    if (dtUs > 100000ULL)
+    {
+        ctx->inputEnqueueSlow.fetch_add(1, std::memory_order_relaxed);
+        OSM_LOG_WARN("[InputDiag client peer=%s] slow wheel send: %llums (recvNo=%llu actionSeq=%u)",
+                     ctx->transport->GetActiveEndpointString().c_str(),
+                     static_cast<unsigned long long>(dtUs / 1000ULL),
+                     static_cast<unsigned long long>(recvNo),
+                     static_cast<unsigned>(pkt.hdr.reserved));
+    }
+    MaybeLogInputEnqueueSummary(ctx);
 }
 
 OSMIUM_API void Osmium_ClientPollInput(void* clientHandle, int32_t windowFocused)

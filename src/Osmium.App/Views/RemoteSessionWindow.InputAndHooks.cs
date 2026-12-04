@@ -106,7 +106,7 @@ public sealed partial class RemoteSessionWindow : Window
         byte btn = PressedButtonOf(pt.Properties.PointerUpdateKind);
         if (btn != 0)
         {
-            NativeMethods.Osmium_ClientSendMouseButton(_clientHandle, btn, 1);
+            ClientSendMouseButtonCounted(_clientHandle, btn, 1);
             VideoInputSurface.CapturePointer(e.Pointer);
         }
 
@@ -129,7 +129,7 @@ public sealed partial class RemoteSessionWindow : Window
         byte btn = ReleasedButtonOf(pt.Properties.PointerUpdateKind);
         if (btn != 0)
         {
-            NativeMethods.Osmium_ClientSendMouseButton(_clientHandle, btn, 0);
+            ClientSendMouseButtonCounted(_clientHandle, btn, 0);
             try
             {
                 VideoInputSurface.ReleasePointerCapture(e.Pointer);
@@ -173,11 +173,11 @@ public sealed partial class RemoteSessionWindow : Window
             byte pressed = PressedButtonOf(kind);
             if (released != 0)
             {
-                NativeMethods.Osmium_ClientSendMouseButton(_clientHandle, released, 0);
+                ClientSendMouseButtonCounted(_clientHandle, released, 0);
             }
             else if (pressed != 0 && _openFlyoutCount == 0)
             {
-                NativeMethods.Osmium_ClientSendMouseButton(_clientHandle, pressed, 1);
+                ClientSendMouseButtonCounted(_clientHandle, pressed, 1);
             }
         }
 
@@ -337,7 +337,7 @@ public sealed partial class RemoteSessionWindow : Window
         if (_clientHandle != IntPtr.Zero)
         {
             ushort vk = ResolveExactVk((ushort)e.Key, (ushort)e.KeyStatus.ScanCode, e.KeyStatus.IsExtendedKey);
-            NativeMethods.Osmium_ClientSendKey(_clientHandle, vk, (ushort)e.KeyStatus.ScanCode, 1,
+            ClientSendKeyCounted(_clientHandle, vk, (ushort)e.KeyStatus.ScanCode, 1,
                 e.KeyStatus.IsExtendedKey ? 1 : 0);
             e.Handled = true;
         }
@@ -351,7 +351,7 @@ public sealed partial class RemoteSessionWindow : Window
         if (_clientHandle != IntPtr.Zero)
         {
             ushort vk = ResolveExactVk((ushort)e.Key, (ushort)e.KeyStatus.ScanCode, e.KeyStatus.IsExtendedKey);
-            NativeMethods.Osmium_ClientSendKey(_clientHandle, vk, (ushort)e.KeyStatus.ScanCode, 0,
+            ClientSendKeyCounted(_clientHandle, vk, (ushort)e.KeyStatus.ScanCode, 0,
                 e.KeyStatus.IsExtendedKey ? 1 : 0);
             e.Handled = true;
         }
