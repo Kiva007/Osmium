@@ -1142,23 +1142,60 @@ public sealed partial class P2PCoordinator : IDisposable
                     }
                 }
 
-                // Commit-3 first-frame confirm ordering: the host no longer announces
-                // the session (session_confirm) before any video frame exists. The
-                // controller only sends its confirm after its first decoded frame
-                // (RemoteSessionWindow first-frame gate), and the host ACKs that
-                // confirm in OnSignalingSessionEstablished. Announcing early made the
+                // Rework-3 first-frame confirm ordering, branched on the signaling
+                // channel (lanMode), not on the video transport route:
+                //
+                // LAN: the host no longer announces the session (session_confirm)
+                // before any video frame exists. The controller only sends its
+                // confirm after its first decoded frame (RemoteSessionWindow
+                // first-frame gate), and the host ACKs that confirm in
+                // OnSignalingSessionEstablished. Announcing early made the
                 // controller mark the session established while still waiting for a
                 // first frame, which also skipped its confirm retry, so a lock-screen
                 // host (0 frames produced) could only die on this watchdog.
-                // Cloud and LAN share this flow; the ordering change applies to both.
+                //
+                // Cloud: original flow restored verbatim. The host announces
+                // session_confirm at startup and re-sends it once after 2s if the
+                // controller has not confirmed yet. The cloud server may only
+                // broadcast "established" after collecting confirms from both
+                // peers, so a host that waits for the broadcast before confirming
+                // would deadlock until this watchdog fires; the proactive confirm
+                // is what keeps the cloud handshake moving.
                 string confirmSid = args.SessionId;
                 long hostStartedTickMs = Environment.TickCount64;
+                string confirmBranch = lanMode ? "LAN" : "cloud";
+
+                if (!lanMode)
+                {
+                    await sig.SendSessionConfirmAsync(confirmSid);
+                }
 
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(15), confirmWatchdogCts.Token);
+                        if (!lanMode)
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(2), confirmWatchdogCts.Token);
+                            bool stillPending;
+                            lock (_hostLock)
+                            {
+                                stillPending = _activeHostHandle != IntPtr.Zero &&
+                                               !_hostSessionEstablished &&
+                                               string.Equals(_activeHostSessionId, confirmSid, StringComparison.Ordinal);
+                            }
+
+                            if (stillPending)
+                            {
+                                await sig.SendSessionConfirmAsync(confirmSid);
+                            }
+
+                            await Task.Delay(TimeSpan.FromSeconds(13), confirmWatchdogCts.Token);
+                        }
+                        else
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(15), confirmWatchdogCts.Token);
+                        }
                         bool timedOut;
                         lock (_hostLock)
                         {
@@ -1173,7 +1210,7 @@ public sealed partial class P2PCoordinator : IDisposable
                                 (Environment.TickCount64 - hostStartedTickMs) / 1000.0;
                             long encodedFrames = Interlocked.Read(ref _lastHostEncodedFrames);
                             _log.Warn(
-                                $"Host session {confirmSid} timed out waiting for controller mutual confirmation " +
+                                $"Host session {confirmSid} [{confirmBranch}] timed out waiting for controller mutual confirmation " +
                                 $"after {waitedSeconds:F1}s (encoded frames: {encodedFrames}, " +
                                 $"route: {activeInfo.TransportRoute}, endpoint: {activeInfo.ActiveEndpoint}, " +
                                 $"peer: {args.ClientDeviceId})");
@@ -1320,13 +1357,22 @@ public sealed partial class P2PCoordinator : IDisposable
             }
         }
 
-        if (hostSessionMatches)
+        // Rework-3: ACK the controller's confirm only when this session runs
+        // over LAN signaling. The branch is the signaling channel itself (a LAN
+        // channel registered for this session id), not the video transport route:
+        // on LAN the host never announces first, so this ACK is what lets the
+        // controller mark the session established after its first frame. On cloud
+        // the host already announced proactively at startup (see the confirm
+        // watchdog in HandleIncomingConnectAsync) and the server relays the
+        // controller's confirm, so sending another confirm here would change the
+        // cloud handshake; it is skipped.
+        if (hostSessionMatches && TryGetLanChannel(args.SessionId, out _))
         {
-            // ACK the controller's confirm. The controller only sends its confirm
-            // after its first decoded frame, so this ACK is what lets it mark the
-            // session established; the host never announces first (see the confirm
-            // watchdog in HandleIncomingConnectAsync). A retried confirm gets an
-            // ACK too, so a lost ACK cannot leave the controller retrying forever.
+            // The controller only sends its confirm after its first decoded frame,
+            // so this ACK is what lets it mark the session established; the host
+            // never announces first (see the confirm watchdog in
+            // HandleIncomingConnectAsync). A retried confirm gets an ACK too, so a
+            // lost ACK cannot leave the controller retrying forever.
             _ = SendSessionConfirmForSessionAsync(args.SessionId);
         }
 

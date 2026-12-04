@@ -903,10 +903,12 @@ public sealed partial class RemoteSessionWindow : Window
 
     // First-frame gate invariant: this must only be called after the first video
     // frame has been decoded and rendered (the _startedDel callback, or
-    // RenderedFrames > 0 in the stats callback). The host no longer sends its
-    // session_confirm first, so an early confirm here would leave the host
+    // RenderedFrames > 0 in the stats callback). On LAN the host no longer sends
+    // its session_confirm first, so an early confirm here would leave the host
     // waiting for a frame that may never come (e.g. lock screen) and the
-    // session would die on the host's 15s confirm watchdog.
+    // session would die on the host's 15s confirm watchdog. (On cloud the host
+    // still announces first; the gate stays in force on both branches so the
+    // session is never marked established before the first frame.)
     private void NotifyClientReadyForMutualConfirm()
     {
         if (_isClosed || _remoteSessionEnded || _sessionMutuallyEstablished) return;
