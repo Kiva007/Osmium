@@ -98,7 +98,7 @@ public sealed class RecentSessionRecord
 
 public sealed class OsmiumSettings
 {
-    public const string FixedSignalingServerUrl = "wss://osmium.fufu.skin";
+    public const string FixedSignalingServerUrl = "wss://osmium-test.kivaspace.com";
     public const int MinStreamFps = 10;
     public const int MaxStreamFps = 240;
 

@@ -790,7 +790,7 @@ public sealed partial class SignalingClient : IDisposable
     private TaskCompletionSource<bool>? _pendingRegister;
     private TaskCompletionSource<bool>? _pendingPong;
 
-    private string _serverUrl = "wss://osmium.fufu.skin";
+    private string _serverUrl = "wss://osmium-test.kivaspace.com";
     private string _deviceId = string.Empty;
     private string _deviceSecret = string.Empty;
     private string _pendingFallbackDeviceSecret = string.Empty;
@@ -905,7 +905,7 @@ public sealed partial class SignalingClient : IDisposable
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
-            return "wss://osmium.fufu.skin";
+            return "wss://osmium-test.kivaspace.com";
         }
 
         string trimmed = raw.Trim();
