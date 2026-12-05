@@ -166,7 +166,23 @@ jobs:
         working-directory: mobile
         run: flutter pub get
 
+      - name: Check release signing availability
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Only emit true/false; never print the secret values.
+          if [ -n "${KEYSTORE_BASE64}" ] && [ -n "${KEYSTORE_PASSWORD}" ]; then
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Configure release signing
+        if: ${{ steps.signing.outputs.has_signing == 'true' }}
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -189,12 +205,22 @@ jobs:
             echo "keyPassword=${KEYSTORE_PASSWORD}"
           } > mobile/android/key.properties
 
-      - name: Build Android APK (Release, arm64-v8a + x86_64)
+      - name: Build Android APK
         working-directory: mobile
-        run: flutter build apk --release --target-platform=android-arm64,android-x64
+        shell: bash
+        env:
+          HAS_SIGNING: ${{ steps.signing.outputs.has_signing }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_SIGNING}" = "true" ]; then
+            flutter build apk --release --target-platform=android-arm64,android-x64
+          else
+            # No release signing secrets: build a debug-signed APK for testing.
+            flutter build apk --debug --target-platform=android-arm64,android-x64
+          fi
 
       - name: Build Android App Bundle (Release)
-        if: ${{ inputs.build_aab == true }}
+        if: ${{ inputs.build_aab == true && steps.signing.outputs.has_signing == 'true' }}
         working-directory: mobile
         run: flutter build appbundle --release --target-platform=android-arm64,android-x64
 
@@ -207,6 +233,14 @@ jobs:
           version="${{ needs.prepare.outputs.version }}"
           short_sha="${{ needs.prepare.outputs.short_sha }}"
           apk_src="mobile/build/app/outputs/flutter-apk/app-release.apk"
+          apk_suffix=""
+          artifact_suffix=""
+          if [ ! -f "${apk_src}" ]; then
+            # No release APK (no signing secrets): fall back to the debug APK.
+            apk_src="mobile/build/app/outputs/flutter-apk/app-debug.apk"
+            apk_suffix="-debug"
+            artifact_suffix="-debug"
+          fi
           aab_src="mobile/build/app/outputs/bundle/release/app-release.aab"
           stage_dir="mobile-artifacts"
           mkdir -p "${stage_dir}"
@@ -223,8 +257,8 @@ jobs:
             fi
           done
 
-          apk_name="Osmium-Mobile-v${version}-${short_sha}.apk"
-          artifact_name="Osmium-Mobile-Android-v${version}-${short_sha}"
+          apk_name="Osmium-Mobile-v${version}-${short_sha}${apk_suffix}.apk"
+          artifact_name="Osmium-Mobile-Android-v${version}-${short_sha}${artifact_suffix}"
 
           cp "${apk_src}" "${stage_dir}/${apk_name}"
 

@@ -1,8 +1,8 @@
 class OsmiumConstants {
   OsmiumConstants._();
 
-  static const String defaultSignalingUrl = 'wss://osmium.fufu.skin';
-  static const String defaultApiBaseUrl = 'https://osmium.fufu.skin';
+  static const String defaultSignalingUrl = 'wss://osmium-test.kivaspace.com';
+  static const String defaultApiBaseUrl = 'https://osmium-test.kivaspace.com';
   static const String protocolVersion = '1.1.2';
   static const String minimumSupportedVersion = '1.1.1';
   static const String userAgent = 'Osmium-Mobile/1.1.2';
